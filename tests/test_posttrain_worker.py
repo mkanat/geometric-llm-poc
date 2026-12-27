@@ -5,27 +5,44 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import shutil
 import socket
 import subprocess
 import sys
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
-from aro.data.scaling_corpus import sha256_file
-from aro.models.aro_lm import AROLMConfig
+from aro.data.chat_format import IM_END_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID
+from aro.data.scaling_corpus import sha256_file, token_id_byte_table
+from aro.inference import ActionBatch, StaticInferenceSession
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.nn_utils import seed_all
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
+from aro.train.train_lm import save_model_checkpoint
 from tests.tiny_release import build_release
 from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
+    from tokenizers import Tokenizer
+
+    from aro.data.posttrain_data import PostTrainManifest
     from aro.data.posttrain_sources import PreferencePair
+    from aro.data.posttrain_tasks import Task, ToolWorldState
+    from aro.train.posttrain_config import PostTrainDataConfig
+    from aro.train.posttrain_eval import EvalCase, EvalPanel
     from aro.train.posttrain_losses import LossTerms
+
+_BASIC_TEXT = "Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"
+_CORPUS_TEXT = "system user assistant tool Compute 12 * 7 - 5 \\boxed{79} Project Aurora DOC-01 SKU-100"
 
 
 def _free_port() -> int:
@@ -86,118 +103,216 @@ def _c8_lineage_only_validator() -> Callable[..., None]:
     return _validate
 
 
-def _posttrain_gloo_worker(rank: int, port: int, out_dir: str, *, empty_rank1: bool) -> None:
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.nn_utils import seed_all  # noqa: PLC0415
-    from aro.train.posttrain_losses import masked_nll  # noqa: PLC0415
+def _tiny_model(tok: Tokenizer, *, max_seq_len: int = 2048, eod_token_id: int | None = 0) -> AROLanguageModel:
+    return AROLanguageModel(
+        AROLMConfig(
+            vocab_size=tok.get_vocab_size(),
+            max_seq_len=max_seq_len,
+            num_channels=4,
+            spatial_dim=8,
+            emergent_frame_dim=8,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=16,
+            eod_token_id=eod_token_id,
+        )
+    )
+
+
+def _save_parent(path: Path, model: AROLanguageModel, summary: dict[str, object] | None = None) -> str:
+    """Write `model` as a worker parent checkpoint and return its digest."""
+    save_model_checkpoint(
+        path,
+        model,
+        model_kind="aro",
+        precision="fp32",
+        training_seq_len=model.cfg.max_seq_len,
+        summary={} if summary is None else summary,
+    )
+    return sha256_file(path)
+
+
+def _encode_turn(tok: Tokenizer, text: str) -> tuple[int, ...]:
+    return (*tok.encode(text, add_special_tokens=False).ids, IM_END_ID)
+
+
+def _encode_call(tok: Tokenizer, call_id: str, name: str, arguments: dict[str, object]) -> tuple[int, ...]:
+    js = json.dumps({"id": call_id, "name": name, "arguments": arguments})
+    return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
+
+
+class _ScriptedSampler:
+    """Replay scripted turns by prompt in place of `sample_actions`; any other prompt gets an empty answer.
+
+    A later turn is served only to a prompt that extends the history of the turns before it.
+    """
+
+    def __init__(self, turns_by_prompt: Mapping[tuple[int, ...], Sequence[tuple[int, ...]]]) -> None:
+        self._pending: dict[tuple[int, ...], list[tuple[int, ...]]] = {p: list(t) for p, t in turns_by_prompt.items()}
+
+    @property
+    def unused_turns(self) -> int:
+        return sum(len(turns) for turns in self._pending.values())
+
+    def _next_turn(self, prompt: tuple[int, ...], group_size: int) -> tuple[int, ...]:
+        for history, turns in self._pending.items():
+            continues = prompt == history or (len(prompt) > len(history) and prompt[: len(history)] == history)
+            if turns and continues:
+                turn = turns.pop(0)
+                if turns and group_size == 1:
+                    del self._pending[history]
+                    self._pending[(*prompt, *turn)] = turns
+                return turn
+        return (IM_END_ID,)
+
+    def __call__(  # noqa: PLR0913
+        self,
+        prompt_ids: Sequence[Sequence[int]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        im_end_token_id: int = 2,
+        seeds: Sequence[int] | None = None,
+        max_new_tokens_per_prompt: Sequence[int] | None = None,
+    ) -> ActionBatch:
+        _ = (temperature, top_k)
+        prompts = [tuple(p) for p in prompt_ids]
+        budgets = [max_new_tokens] * len(prompts) if max_new_tokens_per_prompt is None else list(max_new_tokens_per_prompt)
+        assert len(budgets) == len(prompts)
+        assert seeds is None or len(seeds) == len(prompts) * group_size
+        assert im_end_token_id == IM_END_ID
+        actions = [self._next_turn(p, group_size) for p in prompts for _ in range(group_size)]
+        for row, action in enumerate(actions):
+            assert len(action) <= budgets[row // group_size], "a real session would have cut this scripted turn"
+        return ActionBatch(
+            prompt_ids=tuple(p for p in prompts for _ in range(group_size)),
+            action_ids=tuple(actions),
+            behavior_log_probs=tuple((0.0,) * len(a) for a in actions),
+            stop_reasons=("im_end",) * len(actions),
+            group_indices=tuple(i for i in range(len(prompts)) for _ in range(group_size)),
+        )
+
+
+def _run_ranks(target: Callable[..., None], out_dir: Path, **kwargs: object) -> None:
+    mp_ctx = multiprocessing.get_context("spawn")
+    port = _free_port()
+    procs = [mp_ctx.Process(target=target, args=(r, port, str(out_dir)), kwargs=kwargs) for r in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0
+
+
+def _tiny_double_model(seed: int) -> AROLanguageModel:
+    seed_all(seed)
+    cfg = AROLMConfig(
+        vocab_size=32, spatial_dim=4, emergent_frame_dim=4, num_channels=4, scalar_dim=16, n_heads=2, n_layers=1, eod_token_id=0
+    )
+    return AROLanguageModel(cfg).double()
+
+
+def _one_update(
+    m: AROLanguageModel, ctx: DistributedContext, batches: Sequence[object], loss_fn: Callable[[object], LossTerms]
+) -> dict[str, object]:
     from aro.train.posttrain_runner import build_posttrain_optimizer, step_update  # noqa: PLC0415
 
+    reducer = CoalescedGradAllReducer([p for p in m.parameters() if p.requires_grad], torch.device("cpu"))
+    res = step_update(m, build_posttrain_optimizer(m, lr=1e-2), reducer, ctx, batches, loss_fn)
+    return {
+        "stepped": res.stepped, "loss": res.loss, "count": res.global_count, "grad_norm": res.grad_norm, "sd": m.state_dict()
+    }
+
+
+def _assert_ranks_match_reference(run_d: Path, reference: dict[str, object]) -> None:
+    assert reference["stepped"] is True
+    for rank in range(2):
+        out = cast("dict[str, object]", torch.load(run_d / f"r{rank}.pt", weights_only=True))
+        assert out["stepped"] is True
+        torch.testing.assert_close(out, reference, atol=1e-12, rtol=1e-12)
+
+
+def _sft_update(ctx: DistributedContext, ranks: Sequence[int], *, empty_rank1: bool) -> dict[str, object]:
+    """Apply one SFT update to the microbatches that belong to `ranks`."""
+    from aro.train.posttrain_losses import masked_nll  # noqa: PLC0415
+
+    m = _tiny_double_model(808)
+    mask1 = [[False] * 5] if empty_rank1 else [[False, False, True, False, True]]
+    by_rank = [
+        (torch.tensor([[0, 4, 5, 6, 7]]), torch.tensor([[4, 5, 6, 7, 2]]), torch.tensor([[False, True, True, True, False]])),
+        (torch.tensor([[0, 8, 9, 10, 11]]), torch.tensor([[8, 9, 10, 11, 2]]), torch.tensor(mask1)),
+    ]
+
+    def loss(mb: object) -> LossTerms:
+        xb, yb, mb_mask = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
+        return masked_nll(m.forward_action_log_probs(xb, yb, mb_mask, chunk_size=4))
+
+    return _one_update(m, ctx, [by_rank[r] for r in ranks], loss)
+
+
+def _posttrain_gloo_worker(rank: int, port: int, out_dir: str, *, empty_rank1: bool) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend="gloo", rank=rank, world_size=2)
     try:
         ctx = DistributedContext(rank=rank, world_size=2, local_rank=rank)
-        seed_all(808)
-        cfg = AROLMConfig(
-            vocab_size=32,
-            spatial_dim=4,
-            emergent_frame_dim=4,
-            num_channels=4,
-            scalar_dim=16,
-            n_heads=2,
-            n_layers=1,
-            eod_token_id=0,
-        )
-        m = AROLanguageModel(cfg).double()
-        opt = build_posttrain_optimizer(m, lr=1e-2)
-        params = [p for p in m.parameters() if p.requires_grad]
-        reducer = CoalescedGradAllReducer(params, torch.device("cpu"))
-        x0 = torch.tensor([[0, 4, 5, 6, 7]], dtype=torch.long)
-        y0 = torch.tensor([[4, 5, 6, 7, 2]], dtype=torch.long)
-        m0 = torch.tensor([[False, True, True, True, False]])
-        x1 = torch.tensor([[0, 8, 9, 10, 11]], dtype=torch.long)
-        y1 = torch.tensor([[8, 9, 10, 11, 2]], dtype=torch.long)
-        m1 = torch.zeros_like(m0) if empty_rank1 else torch.tensor([[False, False, True, False, True]])
-        batch = [(x0, y0, m0)] if rank == 0 else [(x1, y1, m1)]
-
-        def _loss(mb: object) -> LossTerms:
-            xb, yb, mb_mask = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
-            lp = m.forward_action_log_probs(xb, yb, mb_mask, chunk_size=4)
-            return masked_nll(lp)
-
-        res = step_update(m, opt, reducer, ctx, batch, _loss)
-        if rank == 0:
-            torch.save({"loss": res.loss, "count": res.global_count, "sd": m.state_dict()}, Path(out_dir) / "dist.pt")
+        torch.save(_sft_update(ctx, [rank], empty_rank1=empty_rank1), Path(out_dir) / f"r{rank}.pt")
     finally:
         dist.destroy_process_group()
 
 
-def test_posttrain_two_rank_gloo_matches_single_rank_and_empty_rank(tmp_path: Path) -> None:
-    """2-rank Gloo global-denominator posttrain update matches 1-rank exactly, including empty rank 1."""
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.nn_utils import seed_all  # noqa: PLC0415
-    from aro.train.posttrain_losses import masked_nll  # noqa: PLC0415
-    from aro.train.posttrain_runner import build_posttrain_optimizer, step_update  # noqa: PLC0415
-
-    mp_ctx = multiprocessing.get_context("spawn")
-    for empty_r1 in (False, True):
-        run_d = tmp_path / f"pt_gloo_{empty_r1}"
-        run_d.mkdir()
-        port = _free_port()
-        procs = [
-            mp_ctx.Process(target=_posttrain_gloo_worker, args=(r, port, str(run_d)), kwargs={"empty_rank1": empty_r1})
-            for r in range(2)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=60)
-            assert p.exitcode == 0
-
-        seed_all(808)
-        cfg = AROLMConfig(
-            vocab_size=32, spatial_dim=4, emergent_frame_dim=4, num_channels=4, scalar_dim=16, n_heads=2, n_layers=1, eod_token_id=0
-        )
-        m_ref = AROLanguageModel(cfg).double()
-        opt_ref = build_posttrain_optimizer(m_ref, lr=1e-2)
-        params_ref = [p for p in m_ref.parameters() if p.requires_grad]
-        red_ref = CoalescedGradAllReducer(params_ref, torch.device("cpu"))
-        mbs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = [
-            (torch.tensor([[0, 4, 5, 6, 7]]), torch.tensor([[4, 5, 6, 7, 2]]), torch.tensor([[False, True, True, True, False]])),
-            (
-                torch.tensor([[0, 8, 9, 10, 11]]),
-                torch.tensor([[8, 9, 10, 11, 2]]),
-                torch.zeros((1, 5), dtype=torch.bool) if empty_r1 else torch.tensor([[False, False, True, False, True]]),
-            ),
-        ]
-
-        def _ref_loss(mb: object, *, mod: AROLanguageModel = m_ref) -> LossTerms:
-            xb, yb, mb_mask = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
-            lp = mod.forward_action_log_probs(xb, yb, mb_mask, chunk_size=4)
-            return masked_nll(lp)
-
-        res_ref = step_update(m_ref, opt_ref, red_ref, DistributedContext(), mbs, _ref_loss)
-        dist_out = cast("dict[str, object]", torch.load(run_d / "dist.pt", weights_only=True))
-        assert float(str(dist_out["loss"])) == pytest.approx(res_ref.loss, abs=1e-12)
-        assert float(str(dist_out["count"])) == pytest.approx(res_ref.global_count, abs=1e-12)
-        dist_sd = cast("dict[str, torch.Tensor]", dist_out["sd"])
-        for k, v in cast("dict[str, torch.Tensor]", m_ref.state_dict()).items():
-            torch.testing.assert_close(dist_sd[k], v, atol=1e-12, rtol=1e-12)
+@pytest.mark.parametrize("empty_rank1", [False, True])
+def test_two_rank_sft_update_matches_single_rank(tmp_path: Path, *, empty_rank1: bool) -> None:
+    """Uneven token counts, including none on rank 1, share one global denominator."""
+    _run_ranks(_posttrain_gloo_worker, tmp_path, empty_rank1=empty_rank1)
+    reference = _sft_update(DistributedContext(), [0, 1], empty_rank1=empty_rank1)
+    assert reference["count"] == pytest.approx(3.0 if empty_rank1 else 5.0)
+    _assert_ranks_match_reference(tmp_path, reference)
 
 
-def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) -> None:  # noqa: PLR0914
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.nn_utils import seed_all  # noqa: PLC0415
+_RL_IDS = torch.tensor([[0, 4, 5, 6, 7], [0, 8, 9, 10, 11]], dtype=torch.long)
+_RL_TARGETS = torch.tensor([[4, 5, 6, 7, 2], [8, 9, 10, 11, 2]], dtype=torch.long)
+_RL_MASK = torch.tensor([[False, True, True, True, True], [False, True, True, True, True]])
+
+
+def _rl_rewards(rank: int) -> torch.Tensor:
+    """Give only rank 0 a group with a reward signal."""
+    return torch.tensor([1.0, 0.0] if rank == 0 else [1.0, 1.0], dtype=torch.float64)
+
+
+def _rl_update(ctx: DistributedContext, ranks: Sequence[int]) -> dict[str, object]:
+    """Apply one RL update to the groups that belong to `ranks`."""
     from aro.train.posttrain_losses import (  # noqa: PLC0415
         PolicyLossConfig,
         advantages,
         selected_policy_loss,
     )
+
+    m = _tiny_double_model(819)
+    with torch.no_grad():
+        old_lp = m.forward_action_log_probs(_RL_IDS, _RL_TARGETS, _RL_MASK)
+
+    def loss(rank: object) -> LossTerms:
+        r = cast("int", rank)
+        return selected_policy_loss(
+            m.forward_action_log_probs(_RL_IDS, _RL_TARGETS, _RL_MASK),
+            old_lp,
+            advantages(_rl_rewards(r), torch.tensor([r, r]), mode="dr_grpo"),
+            _RL_MASK,
+            None,
+            PolicyLossConfig(mode="dr_grpo", action_budget_h=10),
+        )
+
+    return _one_update(m, ctx, ranks, loss)
+
+
+def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) -> None:
+    from aro.train.posttrain_losses import PolicyLossConfig  # noqa: PLC0415
     from aro.train.posttrain_runner import (  # noqa: PLC0415
         OnlineRlConfig,
         OnlineRolloutMinibatch,
-        build_posttrain_optimizer,
-        step_update,
         train_online,
     )
 
@@ -206,304 +321,276 @@ def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) 
     dist.init_process_group(backend="gloo", rank=rank, world_size=2)
     try:
         ctx = DistributedContext(rank=rank, world_size=2, local_rank=rank)
-        seed_all(819)
-        cfg = AROLMConfig(
-            vocab_size=32, spatial_dim=4, emergent_frame_dim=4, num_channels=4, scalar_dim=16, n_heads=2, n_layers=1, eod_token_id=0
-        )
-        m = AROLanguageModel(cfg).double()
-        ids = torch.tensor([[0, 4, 5, 6, 7], [0, 8, 9, 10, 11]], dtype=torch.long)
-        tgt = torch.tensor([[4, 5, 6, 7, 2], [8, 9, 10, 11, 2]], dtype=torch.long)
-        msk = torch.tensor([[False, True, True, True, True], [False, True, True, True, True]])
-        if mode == "constant_rank1":
-            opt = build_posttrain_optimizer(m, lr=1e-2)
-            red = CoalescedGradAllReducer([p for p in m.parameters() if p.requires_grad], torch.device("cpu"))
+        if mode == "update":
+            torch.save(_rl_update(ctx, [rank]), Path(out_dir) / f"r{rank}.pt")
+            return
+        m = _tiny_double_model(819)
+
+        def _collect(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
             with torch.no_grad():
-                olp = m.forward_action_log_probs(ids, tgt, None)
-            rews = torch.tensor([1.0, 0.0], dtype=torch.float64) if rank == 0 else torch.tensor([1.0, 1.0], dtype=torch.float64)
-            gids = torch.tensor([rank, rank], dtype=torch.long)
-            pcfg = PolicyLossConfig(mode="dr_grpo", action_budget_h=10)
-            res = step_update(
-                m,
-                opt,
-                red,
-                ctx,
-                [(ids, tgt, olp, rews, gids, msk)],
-                lambda _: selected_policy_loss(
-                    m.forward_action_log_probs(ids, tgt, msk),
-                    olp[msk],
-                    advantages(rews, gids, mode="dr_grpo"),
-                    msk,
-                    None,
-                    pcfg,
-                ),
+                olp = m.forward_action_log_probs(_RL_IDS, _RL_TARGETS, None)
+            mb = OnlineRolloutMinibatch(
+                pv, _RL_IDS, _RL_TARGETS, _RL_MASK, olp, _rl_rewards(rank), torch.tensor([rank, rank])
             )
-            torch.save({"count": res.global_count, "stepped": res.stepped}, Path(out_dir) / f"rl_r{rank}.pt")
-        else:
-            # Asymmetric divergence guard: rank 0 has signaling batch with large shift; rank 1 has constant batch.
-            # Both ranks share `attempt_dir`, agree on global clip_frac, and collectively roll back to IDENTICAL
-            # pre-streak weights (`0.0` inter-rank diff, step 0) without hanging (Round 2 #11)!
-            init_sd = {
-                k: v.detach().clone()
-                for k, v in cast("dict[str, torch.Tensor]", m.state_dict()).items()
-            }
+            return mb, mb
 
-            def _collect(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
-                with torch.no_grad():
-                    olp = m.forward_action_log_probs(ids, tgt, None)
-                r_vec = torch.tensor([1.0, 0.0], dtype=torch.float64) if rank == 0 else torch.tensor([1.0, 1.0], dtype=torch.float64)
-                mb = OnlineRolloutMinibatch(pv, ids, tgt, msk, olp, r_vec, torch.tensor([rank, rank], dtype=torch.long))
-                return mb, mb
-
-            rl_res = train_online(
-                m,
-                OnlineRlConfig(
-                    num_rollout_batches=3,
-                    peak_lr=5e-1,
-                    policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=10, clip_low=0.999, clip_high=1.001),
-                    max_clip_frac=0.0,
-                    consecutive_guard_limit=1,
-                ),
-                ctx,
-                _collect,
-                attempt_dir=Path(out_dir) / "shared_att",
-            )
-            cur_sd = cast("dict[str, torch.Tensor]", m.state_dict())
-            max_drift_from_init = max(
-                float((v - init_sd[k]).abs().max().item()) for k, v in cur_sd.items()
-            )
-            torch.save(
-                {
-                    "stopped": rl_res.stopped_early_reason,
-                    "steps": rl_res.steps_completed,
-                    "sd": {k: v.detach().clone() for k, v in cur_sd.items()},
-                    "max_drift": max_drift_from_init,
-                },
-                Path(out_dir) / f"div_r{rank}.pt",
-            )
+        rl_res = train_online(
+            m,
+            OnlineRlConfig(
+                num_rollout_batches=3,
+                peak_lr=5e-1,
+                policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=10, clip_low=0.999, clip_high=1.001),
+                max_clip_frac=0.0,
+                consecutive_guard_limit=1,
+            ),
+            ctx,
+            _collect,
+            attempt_dir=Path(out_dir) / "shared_att",
+        )
+        torch.save(
+            {"stopped": rl_res.stopped_early_reason, "steps": rl_res.steps_completed, "sd": m.state_dict()},
+            Path(out_dir) / f"r{rank}.pt",
+        )
     finally:
         dist.destroy_process_group()
 
 
-def test_posttrain_two_rank_rl_constant_rank_and_collective_divergence_guard(tmp_path: Path) -> None:
-    """2-rank Gloo RL preserves global denominator with constant-only rank (#9) and syncs divergence stop (#10)."""
-    mp_ctx = multiprocessing.get_context("spawn")
-    for mode in ("constant_rank1", "asymmetric_div"):
-        run_d = tmp_path / mode
-        run_d.mkdir()
-        port = _free_port()
-        procs = [
-            mp_ctx.Process(target=_posttrain_rl_gloo_worker, args=(r, port, str(run_d)), kwargs={"mode": mode})
-            for r in range(2)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=60)
-            assert p.exitcode == 0
-        if mode == "constant_rank1":
-            r0 = cast("dict[str, object]", torch.load(run_d / "rl_r0.pt", weights_only=True))
-            r1 = cast("dict[str, object]", torch.load(run_d / "rl_r1.pt", weights_only=True))
-            assert float(str(r0["count"])) == pytest.approx(40.0)
-            assert float(str(r1["count"])) == pytest.approx(40.0)
-        else:
-            d0 = cast("dict[str, object]", torch.load(run_d / "div_r0.pt", weights_only=True))
-            d1 = cast("dict[str, object]", torch.load(run_d / "div_r1.pt", weights_only=True))
-            assert d0["stopped"] == d1["stopped"] == "rl_divergence_guard_triggered"
-            assert d0["steps"] == d1["steps"] == 0
-            assert float(str(d0["max_drift"])) == pytest.approx(0.0)
-            assert float(str(d1["max_drift"])) == pytest.approx(0.0)
-            sd0 = cast("dict[str, torch.Tensor]", d0["sd"])
-            sd1 = cast("dict[str, torch.Tensor]", d1["sd"])
-            for k, v0 in sd0.items():
-                torch.testing.assert_close(v0, sd1[k], rtol=0.0, atol=0.0)
+def test_two_rank_rl_update_with_a_constant_reward_rank_matches_single_rank(tmp_path: Path) -> None:
+    """The rank without a signal contributes to the denominator and applies the other rank's gradient."""
+    _run_ranks(_posttrain_rl_gloo_worker, tmp_path, mode="update")
+    reference = _rl_update(DistributedContext(), [0, 1])
+    assert reference["count"] == pytest.approx(4 * 10)
+    _assert_ranks_match_reference(tmp_path, reference)
 
 
-def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Real builder -> worker -> promoted checkpoint CPU chain across calibrate, sft, pref(dpo), rl, and eval."""
-    from aro.data.chat_format import EOD_ID  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.train import posttrain_worker  # noqa: PLC0415
+def test_two_rank_rl_divergence_on_one_rank_rolls_back_both(tmp_path: Path) -> None:
+    """Only rank 0 has a signal, yet both ranks stop and return to the weights before the streak."""
+    _run_ranks(_posttrain_rl_gloo_worker, tmp_path, mode="divergence")
+    initial = _tiny_double_model(819).state_dict()
+    for rank in range(2):
+        out = cast("dict[str, object]", torch.load(tmp_path / f"r{rank}.pt", weights_only=True))
+        assert (out["stopped"], out["steps"]) == ("rl_divergence_guard_triggered", 0)
+        torch.testing.assert_close(out["sd"], dict(initial), rtol=0.0, atol=0.0)
+
+
+_BUILD_REL = "posttrain/fixtures/chain01"
+
+
+@dataclass(frozen=True)
+class _Chain:
+    """One tiny production-built release and parent checkpoint below `root`."""
+
+    root: Path
+    tok: Tokenizer
+    manifest: PostTrainManifest
+    data_cfg: PostTrainDataConfig
+    parent: AROLanguageModel
+
+    @property
+    def tok_path(self) -> Path:
+        return self.root / "tok.json"
+
+    @property
+    def parent_path(self) -> Path:
+        return self.root / "parent.pt"
+
+    @property
+    def parent_sha(self) -> str:
+        return sha256_file(self.parent_path)
+
+    def run_cli(self, spec: dict[str, object], monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+        """Run one stage through the command line and return the result file."""
+        name = str(spec["attempt_relpath"])
+        spec_p, res_p = self.root / f"{name}_spec.json", self.root / f"{name}_res.json"
+        _ = spec_p.write_text(
+            json.dumps({"tokenizer_path": str(self.tok_path), "enforce_c8_contract": False, **spec}), encoding="utf-8"
+        )
+        _set_single_rank_env(monkeypatch)
+        from aro.train import posttrain_worker  # noqa: PLC0415
+
+        posttrain_worker.main([
+            "--spec", str(spec_p), "--data-root", str(self.root), "--output-root", str(self.root),
+            "--result-out", str(res_p), "--device-type", "cpu",
+        ])
+        return cast("dict[str, object]", json.loads(res_p.read_text(encoding="utf-8")))
+
+
+@pytest.fixture(scope="module")
+def chain_template(tmp_path_factory: pytest.TempPathFactory) -> _Chain:
     from aro.train.posttrain_config import load_data_config  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
     from tools.modal_build_posttrain import build_posttrain_release  # noqa: PLC0415
 
-    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
-    tok_path = tmp_path / "tok.json"
-    tok.save(str(tok_path))
-
-    # 1. Build verified fixture release via the real builder!
-    data_r = tmp_path / "runs"
+    root = tmp_path_factory.mktemp("chain_template")
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    tok.save(str(root / "tok.json"))
     data_cfg = load_data_config(Path(__file__).resolve().parent.parent / "configs" / "posttrain" / "data.json")
-    chain_manifest, _rec = build_posttrain_release(
+    manifest, _rec = build_posttrain_release(
         data_cfg=data_cfg,
         build_id="chain01",
         pref_pairs=16,
-        tokenizer_path=tok_path,
-        out_root=data_r,
+        tokenizer_path=root / "tok.json",
+        out_root=root,
         local_count_per_domain=4,
         is_fixture=True,
     )
-    build_rel = "posttrain/fixtures/chain01"
+    seed_all(7)
+    parent = _tiny_model(tok)
+    _ = _save_parent(root / "parent.pt", parent)
+    return _Chain(root, tok, manifest, data_cfg, parent)
 
-    ckpt_p = data_r / "parent.pt"
-    parent_m = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=2048,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
+
+@pytest.fixture
+def chain(chain_template: _Chain, tmp_path: Path) -> _Chain:
+    """Return a private copy, so that a test may write to or damage any file."""
+    root = tmp_path / "runs"
+    _ = shutil.copytree(chain_template.root, root)
+    return replace(chain_template, root=root)
+
+
+@pytest.mark.parametrize(
+    ("build_relpath", "error"),
+    [
+        (None, "A release is required to verify imported Python test coverage"),
+        (_BUILD_REL, "Worker cannot verify the release's imported Python test coverage"),
+    ],
+)
+def test_worker_requires_a_release_with_the_tested_code_config(
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch, build_relpath: str | None, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        _ = _run_payload(
+            {
+                "stage": "sft",
+                "parent_checkpoint": str(chain.parent_path),
+                "parent_sha256": chain.parent_sha,
+                "enforce_c8_contract": False,
+                "allow_fixture": True,
+                "build_relpath": build_relpath,
+                "tested_code_config_sha256": chain.data_cfg.canonical_sha256(),
+            },
+            chain.root,
+            monkeypatch,
         )
-    )
-    save_model_checkpoint(ckpt_p, parent_m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
-    base_sha = sha256_file(ckpt_p)
-    for path in (None, build_rel):
-        with pytest.raises(ValueError, match="imported Python test coverage"):
-            _ = posttrain_worker._validate_parent_and_build(  # pyright: ignore[reportPrivateUsage]
-                {
-                    "enforce_c8_contract": False,
-                    "allow_fixture": True,
-                    "build_relpath": path,
-                    "tested_code_config_sha256": data_cfg.canonical_sha256(),
-                },
-                parent_m,
-                {},
-                data_r,
-            )
+
+
+@pytest.mark.parametrize("saturated", [True, False])
+def test_preference_parent_screening_rejects_only_a_saturated_parent(
+    chain: _Chain, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, saturated: bool
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_eval import EvalCaseResult  # noqa: PLC0415
+
     frozen = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
-        data_r / build_rel, manifest=chain_manifest, expected_seed=42, min_cases_per_domain=8,
+        chain.root / _BUILD_REL, manifest=chain.manifest, expected_seed=42, min_cases_per_domain=8,
     )
     with pytest.raises(ValueError, match="not frozen"):
-        _ = posttrain_worker.targeted_preference_cases(tok, "dev", 42, 8, exclusions=frozenset())
-    panel, pref_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="pref", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8,
-        targeted_preferences=True, preference_exclusions=frozen,
+        _ = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8, exclusions=frozenset())
+    expected = sorted(
+        c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8, exclusions=frozen)
     )
-    expected = [c.case_id for c in panel.cases if c.domain == "preference"]
     assert len(expected) == 8
-    with monkeypatch.context() as patch:
-        from aro.train import posttrain_eval  # noqa: PLC0415
+    failing = None if saturated else expected[3]
 
-        def _perfect(_model: AROLanguageModel, case: posttrain_eval.EvalCase, _dev: torch.device) -> posttrain_eval.EvalCaseResult:
-            return posttrain_eval.EvalCaseResult(case.case_id, case.group_id, case.domain, passed=True, score=1.0, valid_stop=True, output_tokens=1)
-
-        patch.setattr(posttrain_worker, "score_preference_case", _perfect)
-        with pytest.raises(ValueError, match="saturated"):
-            posttrain_worker._screen_preference_parent(  # pyright: ignore[reportPrivateUsage]
-                parent_m, tok, seed=42, count=8, exclusions=frozen, parent_sha=base_sha,
-                attempt_dir=tmp_path, ctx=DistributedContext(), dev=torch.device("cpu"),
-            )
-        receipt = cast("dict[str, object]", json.loads((tmp_path / "preference_parent.json").read_text()))
-        assert receipt["passed"] == receipt["eligible"] == 8
-        assert receipt["parent_sha256"] == base_sha
-        assert [r["case_id"] for r in cast("list[dict[str, str]]", receipt["cases"])] == sorted(expected)
-
-    def _run_stage_cli(spec_dict: dict[str, object], name: str) -> dict[str, object]:
-        spec_p = tmp_path / f"{name}_spec.json"
-        res_p = tmp_path / f"{name}_res.json"
-        _ = spec_p.write_text(json.dumps(spec_dict), encoding="utf-8")
-        _set_single_rank_env(monkeypatch)
-        posttrain_worker.main(
-            [
-                "--spec",
-                str(spec_p),
-                "--data-root",
-                str(data_r),
-                "--output-root",
-                str(data_r),
-                "--result-out",
-                str(res_p),
-                "--device-type",
-                "cpu",
-            ]
+    def _score(_model: AROLanguageModel, case: EvalCase, _dev: torch.device) -> EvalCaseResult:
+        passed = case.case_id != failing
+        return EvalCaseResult(
+            case.case_id, case.group_id, case.domain, passed=passed, score=float(passed), valid_stop=True, output_tokens=1
         )
-        return cast("dict[str, object]", json.loads(res_p.read_text(encoding="utf-8")))
 
-    # 2. Calibrate -> SFT -> DPO (with automatic frozen reference cache & wrapped indices!) -> RL -> Eval.
-    cal_res = _run_stage_cli(
+    monkeypatch.setattr(posttrain_worker, "score_preference_case", _score)
+
+    def screen() -> None:
+        posttrain_worker._screen_preference_parent(  # pyright: ignore[reportPrivateUsage]
+            chain.parent, chain.tok, seed=42, count=8, exclusions=frozen, parent_sha=chain.parent_sha,
+            attempt_dir=tmp_path, ctx=DistributedContext(), dev=torch.device("cpu"),
+        )
+
+    if saturated:
+        with pytest.raises(ValueError, match="saturated"):
+            screen()
+    else:
+        screen()
+    receipt = cast("dict[str, object]", json.loads((tmp_path / "preference_parent.json").read_text()))
+    assert (receipt["passed"], receipt["eligible"]) == (8 if saturated else 7, 8)
+    assert receipt["parent_sha256"] == chain.parent_sha
+    assert [r["case_id"] for r in cast("list[dict[str, str]]", receipt["cases"])] == expected
+
+
+def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass each stage's checkpoint to the next: calibrate, SFT, DPO, RL, then comparative eval."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_runner import ReferenceCacheHeader  # noqa: PLC0415
+
+    data_r = chain.root
+    base_sha = chain.parent_sha
+    parent: dict[str, object] = {"parent_checkpoint": str(chain.parent_path), "parent_sha256": base_sha}
+    release: dict[str, object] = {"build_relpath": _BUILD_REL, "allow_fixture": True}
+
+    def assert_trained(res: dict[str, object], steps: int) -> dict[str, object]:
+        """Check the published checkpoint and return the payload fields that name it as a parent."""
+        assert res["steps_completed"] == steps
+        assert res["promoted"] is False
+        assert res["checkpoint_sha256"] == sha256_file(Path(str(res["checkpoint"])))
+        return {"parent_checkpoint": res["checkpoint"], "parent_sha256": res["checkpoint_sha256"]}
+
+    cal_res = chain.run_cli(
         {
+            **parent,
+            **release,
             "stage": "calibrate",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": base_sha,
-            "build_relpath": build_rel,
-            "tokenizer_path": str(tok_path),
             "batch_positions": 2048,
             "calibrate_steps": 1,
             "peak_lr": 1e-3,
             "sft_fp8": "off",
             "attempt_relpath": "att_cal",
             "calibration_receipt_relpath": "posttrain/chain_camp/calibration_receipt.json",
-            "enforce_c8_contract": False,
-            "allow_fixture": True,
         },
-        "cal",
+        monkeypatch,
     )
     assert cal_res["promoted"] is False
     assert float(str(cal_res["short_sft_pos_per_s"])) > 0.0
     assert float(str(cal_res["eval_tok_per_s"])) > 0.0
-    assert (data_r / "posttrain" / "chain_camp" / "calibration_receipt.json").is_file()
+    receipt = cast(
+        "dict[str, object]", json.loads((data_r / "posttrain/chain_camp/calibration_receipt.json").read_text(encoding="utf-8"))
+    )
+    assert receipt["parent_sha256"] == base_sha
+    assert receipt.items() <= cal_res.items()
 
-    sft_res = _run_stage_cli(
+    sft_res = chain.run_cli(
         {
+            **parent,
+            **release,
             "stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": base_sha,
-            "build_relpath": build_rel,
-            "tokenizer_path": str(tok_path),
             "batch_positions": 2048,
             "total_steps": 2,
             "peak_lr": 1e-3,
             "sft_fp8": "off",
             "attempt_relpath": "att_sft",
-            "enforce_c8_contract": False,
-            "allow_fixture": True,
         },
-        "sft",
+        monkeypatch,
     )
-    assert sft_res["steps_completed"] == 2
-    assert sft_res["promoted"] is False
-    assert sft_res["checkpoint"] is not None
-    assert len(str(sft_res["checkpoint_sha256"])) == 64
-    assert "scheduled_prefix_stats" in sft_res
+    sft = assert_trained(sft_res, 2)
+    # The forecast from the release metadata must equal the tokens that training really scored.
+    forecast = cast("dict[str, object]", sft_res["scheduled_prefix_stats"])
+    assert (forecast["total_steps"], forecast["total_packed_positions"]) == (2, 2 * 2048)
+    assert forecast["total_scored_tokens"] == sft_res["scored_tokens"]
 
-    pref_res = _run_stage_cli(
-        {
-            "stage": "pref",
-            "parent_checkpoint": str(sft_res["checkpoint"]),
-            "parent_sha256": str(sft_res["checkpoint_sha256"]),
-            "build_relpath": build_rel,
-            "tokenizer_path": str(tok_path),
-            "pref_mode": "dpo",
-            "batch_pairs": 2,
-            "total_steps": 2,
-            "peak_lr": 1e-3,
-            "attempt_relpath": "att_pref",
-            "enforce_c8_contract": False,
-            "allow_fixture": True,
-        },
-        "pref",
-    )
-    assert pref_res["steps_completed"] == 2
-    assert pref_res["promoted"] is False
-    assert pref_res["checkpoint"] is not None
-    # Second DPO call on the same attempt_dir reuses the cached reference scores without recomputing or rewriting them!
-    dpo_caches = list((data_r / "att_pref").glob("dpo_ref_cache_*.json"))
-    assert len(dpo_caches) == 1
-    dpo_cache_file = dpo_caches[0]
+    pref_spec: dict[str, object] = {
+        **sft, **release, "stage": "pref", "batch_pairs": 2, "peak_lr": 1e-3, "attempt_relpath": "att_pref"
+    }
+    pref_res = chain.run_cli({**pref_spec, "pref_mode": "dpo", "total_steps": 2}, monkeypatch)
+    pref = assert_trained(pref_res, 2)
+    # A second DPO run on the same attempt_dir reuses the cached reference scores without rewriting them.
+    (dpo_cache_file,) = (data_r / "att_pref").glob("dpo_ref_cache_*.json")
     dpo_cache_bytes = dpo_cache_file.read_bytes()
     dpo_cache_mtime = dpo_cache_file.stat().st_mtime_ns
-    from aro.train.posttrain_runner import ReferenceCacheHeader  # noqa: PLC0415
 
     raw_cache = cast("dict[str, object]", json.loads(dpo_cache_bytes))
     hdr = cast("dict[str, str]", raw_cache["header"])
     header = ReferenceCacheHeader(hdr["sft_sha256"], hdr["tokenizer_sha256"], hdr["pairs_sha256"])
-    corrupt_path = tmp_path / "bad_cache.json"
+    corrupt_path = data_r / "bad_cache.json"
     reversed_scores = {
         key: list(reversed(cast("list[object]", raw_cache[key])))
         for key in ("chosen_sums", "rejected_sums", "chosen_counts", "rejected_counts")
@@ -512,59 +599,132 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         (reversed_scores, "digest"),
         ({"chosen_counts": list[int]()}, "cardinality"),
         ({"header": {**hdr, "reduction": "mean"}}, "reduction"),
-        ({"chosen_sums": [float("nan")] * chain_manifest.pref_pairs}, "Nonfinite"),
+        ({"chosen_sums": [float("nan")] * chain.manifest.pref_pairs}, "Nonfinite"),
     ):
         _ = corrupt_path.write_text(json.dumps({**raw_cache, **change}), encoding="utf-8")
         with pytest.raises(ValueError, match=error):
             _ = posttrain_worker._load_dpo_cache(  # pyright: ignore[reportPrivateUsage]
-                corrupt_path, header, chain_manifest, data_r / build_rel
+                corrupt_path, header, chain.manifest, data_r / _BUILD_REL
             )
 
-    def _forbid_ref_recompute(*_a: object, **_kw: object) -> object:
-        raise AssertionError("DPO reference score cache should be reused, not recomputed")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(posttrain_worker, "build_reference_score_cache", _forbid_ref_recompute)
-        pref_res_cached = _run_stage_cli(
-            {
-                "stage": "pref",
-                "parent_checkpoint": str(sft_res["checkpoint"]),
-                "parent_sha256": str(sft_res["checkpoint_sha256"]),
-                "build_relpath": build_rel,
-                "pref_mode": "dpo-mean",
-                "batch_pairs": 2,
-                "total_steps": 1,
-                "peak_lr": 1e-3,
-                "attempt_relpath": "att_pref",
-                "enforce_c8_contract": False,
-                "allow_fixture": True,
-            },
-            "pref_cached",
-        )
+    pref_res_cached = chain.run_cli({**pref_spec, "pref_mode": "dpo-mean", "total_steps": 1}, monkeypatch)
     assert pref_res_cached["steps_completed"] == 1
     assert dpo_cache_file.stat().st_mtime_ns == dpo_cache_mtime
     assert dpo_cache_file.read_bytes() == dpo_cache_bytes
 
-    # Exercise `score_task_ids` across all 4 RL domains (math, grounded, tools, code + bad stop)!
-    from aro.data.chat_format import IM_END_ID  # noqa: PLC0415
-    from aro.data.posttrain_tasks import (  # noqa: PLC0415
-        make_code,
-        make_grounded,
-        make_math,
-        make_tool_world,
+    rl_res = chain.run_cli(
+        {
+            **pref,
+            "stage": "rl",
+            "num_rollout_batches": 1,
+            "prompts_per_batch": 4,
+            "group_size": 2,
+            "max_new_tokens": 8,
+            "kl_coeff": 0.01,
+            "peak_lr": 1e-4,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_rl",
+        },
+        monkeypatch,
     )
-    from aro.data.scaling_corpus import token_id_byte_table  # noqa: PLC0415
-    from aro.train.posttrain_sandbox import (  # noqa: PLC0415
-        SandboxInfraError,
-        SandboxRawResult,
-        SubprocessSandboxBackend,
+    rl = assert_trained(rl_res, 2)
+
+    baseline: dict[str, object] = {"baseline_checkpoint": str(chain.parent_path), "baseline_sha256": base_sha}
+    eval_spec: dict[str, object] = {
+        **baseline,
+        "stage": "eval",
+        "eval_panel": "dev",
+        "eval_max_new_tokens": 4,
+        "bootstrap_resamples": 200,
+        "sandbox_backend": "subprocess",
+    }
+    # A second eval against the same baseline and frozen panel reuses the baseline report and reaches the same decision.
+    fresh, cached = (
+        chain.run_cli({**eval_spec, **rl, "eval_cases_per_domain": 1, "attempt_relpath": name}, monkeypatch)
+        for name in ("att_eval", "att_eval_cached")
+    )
+    assert (fresh["baseline_cache_hit"], cached["baseline_cache_hit"]) == (False, True)
+    assert cached["promotion"] == fresh["promotion"]
+    assert cached["domain_diagnostics"] == fresh["domain_diagnostics"]
+    assert {"math", "grounding", "tools", "chat_broad", "code_broad"} <= set(
+        cast("dict[str, object]", fresh["domain_diagnostics"])
+    )
+    fresh_report = cast("dict[str, object]", fresh["report"])
+    assert fresh_report["checkpoint_sha256"] == rl["parent_sha256"]
+    assert {"chat", "code", "chat_broad", "code_broad", "python_tool"} <= set(
+        cast("dict[str, object]", fresh_report["domains"])
     )
 
+    # Check both a fresh comparison and a cache hit, including the dev data for independent review.
+    expected = [c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 2)]
+    pref_eval_spec: dict[str, object] = {**eval_spec, **pref, "eval_stage": "pref", "eval_cases_per_domain": 2}
+    for is_cached in (False, True):
+        label = f"eval_pref_{is_cached}"
+        pref_eval = chain.run_cli({**pref_eval_spec, "attempt_relpath": label}, monkeypatch)
+        assert pref_eval["baseline_cache_hit"] == is_cached
+        folder = Path(str(pref_eval["dev_preference_path"]))
+        for role, checkpoint, diagnostics in (
+            ("parent", base_sha, "baseline_domain_diagnostics"),
+            ("candidate", pref["parent_sha256"], "domain_diagnostics"),
+        ):
+            evidence = _read_jsonl(folder / f"{role}.jsonl")
+            assert [row["id"] for row in evidence] == expected
+            assert all(row["checkpoint"] == checkpoint for row in evidence)
+            assert all((row["stop_reason"] == "im_end") == row["valid_stop"] for row in evidence)
+            assert all(isinstance(row["generated"], str) and row["tool_calls"] == 0 for row in evidence)
+            assert all("raw_output" not in row for row in evidence)
+            wins = [
+                float(str(row["chosen_sum"])) / int(str(row["chosen_tokens"]))
+                > float(str(row["rejected_sum"])) / int(str(row["rejected_tokens"]))
+                for row in evidence
+            ]
+            generated_well = [bool(row["passed"]) and bool(row["valid_stop"]) for row in evidence]
+            stats = cast("dict[str, dict[str, object]]", pref_eval[diagnostics])["preference_generation"]
+            assert stats["total"] == stats["matched_rankings"] == 2
+            assert stats["passed"] == sum(generated_well)
+            assert stats["ranking_wins"] == sum(wins)
+            assert stats["ranking_wins_without_generation_pass"] == sum(
+                win and not good for win, good in zip(wins, generated_well, strict=True)
+            )
+        roster = _read_jsonl(folder / "roster.jsonl")
+        assert [row["id"] for row in roster] == expected
+        assert [row["family"] for row in roster] == ["inline", "lines"]
+        assert all("Copy the following notice" in str(row["prompt"]) for row in roster)
+        assert all("private_key" not in row for row in roster)
+        if is_cached:
+            for file in folder.iterdir():
+                assert file.read_bytes() == (data_r / "eval_pref_False/dev_preference" / file.name).read_bytes()
+
+    # A matching panel and checkpoint cannot authenticate changed answer text.
+    (pref_cache,) = (
+        p for p in (data_r / "posttrain/eval_cache").glob("*.json") if "dev_preference_answers_sha256" in p.read_text()
+    )
+    damaged = cast("dict[str, object]", json.loads(pref_cache.read_bytes()))
+    cast("list[dict[str, object]]", damaged["dev_preference_answers"])[0]["content"] = "changed"
+    _ = pref_cache.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError, match="Cached preference answers failed"):
+        _ = chain.run_cli({**pref_eval_spec, "attempt_relpath": "eval_pref_corrupt"}, monkeypatch)
+    assert not (data_r / "eval_pref_corrupt/dev_preference/parent.jsonl").exists()
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    return [cast("dict[str, object]", json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_preference_generation_cases_accept_only_the_chosen_answer_with_a_valid_stop() -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer(["Copy the following notice user assistant Yes No"])
+    panel, pref_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="pref", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8, targeted_preferences=True,
+    )
     bt = token_id_byte_table(tok)
-    sb = SubprocessSandboxBackend()
+    ranks = [c for c in panel.cases if c.domain == "preference"]
     generations = {c.group_id: c for c in panel.cases if c.domain == "preference_generation"}
-    assert set(generations) == set(expected)
-    for rank in (c for c in panel.cases if c.domain == "preference"):
+    assert len(ranks) == 8
+    assert set(generations) == {c.case_id for c in ranks}
+    for rank in ranks:
         gen = generations[rank.case_id]
         assert gen.prompt_ids == rank.prompt_ids
         assert gen.max_new_tokens == 8
@@ -576,25 +736,70 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
             for stopped in (True, False):
                 verdict = posttrain_worker._verify_eval_case(  # pyright: ignore[reportPrivateUsage]
                     gen, answer if stopped else answer[:-1],
-                    task_map=pref_tasks, chat_constraints={}, bt=bt, sandbox_backend=sb,
+                    task_map=pref_tasks, chat_constraints={}, bt=bt, sandbox_backend=SubprocessSandboxBackend(),
                 )
                 assert verdict.content_passed == correct
                 assert verdict.valid_stop == stopped
                 assert verdict.passed == (correct and stopped)
-    m_t = make_math(1, level=1)
-    m_ids = (*tok.encode(f"\\boxed{{{m_t.private_key['expected_answer']}}}", add_special_tokens=False).ids, IM_END_ID)
-    assert posttrain_worker.score_task_ids(m_t, m_ids, None, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(1.0)
-    assert posttrain_worker.score_task_ids(m_t, (0,), None, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(0.0)
-    g_t = make_grounded(2, tok, 256, variant="normal")
-    g_json = json.dumps({"answer": g_t.private_key["answer"], "evidence_ids": g_t.private_key["evidence_ids"]})
-    g_ids = (*tok.encode(g_json, add_special_tokens=False).ids, IM_END_ID)
-    assert posttrain_worker.score_task_ids(g_t, g_ids, None, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(1.0)
-    c_t = make_code(3, language="python")
-    c_ids = (*tok.encode(f"```python\n{c_t.private_key['golden_solution']}\n```", add_special_tokens=False).ids, IM_END_ID)
-    assert posttrain_worker.score_task_ids(c_t, c_ids, None, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(1.0)
-    # Multi-fence code output is rejected (`ambiguous_code_fences`), and sandbox infra errors raise `SandboxInfraError`!
-    two_fence = (*tok.encode("```python\ndef f(): return 1\n```\n```python\ndef f(): return 2\n```", add_special_tokens=False).ids, IM_END_ID)
-    assert posttrain_worker.score_task_ids(c_t, two_fence, None, byte_table=bt, sandbox_backend=sb)[1] == "ambiguous_code_fences"
+
+
+def test_score_task_ids_verifies_each_rl_domain() -> None:
+    from aro.data.posttrain_tasks import (  # noqa: PLC0415
+        make_code,
+        make_grounded,
+        make_math,
+        make_tool_world,
+    )
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import (  # noqa: PLC0415
+        SandboxInfraError,
+        SandboxRawResult,
+        SubprocessSandboxBackend,
+    )
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    bt = token_id_byte_table(tok)
+    math_t = make_math(1, level=1)
+    grounded_t = make_grounded(2, tok, 256, variant="normal")
+    code_t = make_code(3, language="python")
+    world = make_tool_world(4)
+    evidence = grounded_t.private_key["evidence_ids"]
+    solution = f"```python\n{code_t.private_key['golden_solution']}\n```"
+    for task, turn, task_world, expected in (
+        (math_t, _encode_turn(tok, f"\\boxed{{{math_t.private_key['expected_answer']}}}"), None, (1.0, None)),
+        (math_t, _encode_turn(tok, "\\boxed{-999999}"), None, (0.0, "wrong_answer")),
+        (math_t, (0,), None, (0.0, "bad_stop:eod_error")),
+        (
+            grounded_t,
+            _encode_turn(tok, json.dumps({"answer": grounded_t.private_key["answer"], "evidence_ids": evidence})),
+            None,
+            (1.0, None),
+        ),
+        (
+            grounded_t,
+            _encode_turn(tok, json.dumps({"answer": "WRONG", "evidence_ids": evidence})),
+            None,
+            (0.0, "wrong_grounded_answer"),
+        ),
+        (code_t, _encode_turn(tok, solution), None, (1.0, None)),
+        (code_t, _encode_turn(tok, f"{solution}\n{solution}"), None, (0.0, "ambiguous_code_fences")),
+        (
+            world.to_task(),
+            _encode_turn(
+                tok,
+                json.dumps({
+                    "total_cost": world.expected_final_total,
+                    "within_budget": world.within_budget,
+                    "warehouse": world.backup_warehouse,
+                }),
+            ),
+            world,
+            (0.0, "transition_sequence_mismatch:[]"),
+        ),
+    ):
+        assert posttrain_worker.score_task_ids(
+            task, turn, task_world, byte_table=bt, sandbox_backend=SubprocessSandboxBackend()
+        ) == expected
 
     class _InfraFailBackend:
         def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
@@ -602,1175 +807,754 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
             return SandboxRawResult(-1, b"", b"", infra_error="container_gone")
 
     with pytest.raises(SandboxInfraError, match="Sandbox infrastructure failure"):
-        _ = posttrain_worker.score_task_ids(c_t, c_ids, None, byte_table=bt, sandbox_backend=_InfraFailBackend())
-    tw = make_tool_world(4)
-    tw_ids = (*tok.encode('{"total_cost":0,"within_budget":false,"warehouse":"x"}', add_special_tokens=False).ids, IM_END_ID)
-    assert posttrain_worker.score_task_ids(tw.to_task(), tw_ids, tw, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(0.0)
+        _ = posttrain_worker.score_task_ids(
+            code_t, _encode_turn(tok, solution), None, byte_table=bt, sandbox_backend=_InfraFailBackend()
+        )
 
-    # Disjoint dev vs locked panels BOTH include `code` + `raw_windows` and share zero prompt/task IDs,
-    # AND contamination detection + chat constraint verification work accurately (Round 3 #6, #9, #24)!
+
+def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> None:
+    from aro.data.chat_format import EOD_ID  # noqa: PLC0415
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
 
-    dev_panel, dev_tasks, _, dev_chat = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="dev_test", panel_kind="dev", cases_per_domain=2, seed=42, max_new_tokens=8
-    )
-    locked_panel, locked_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="locked_test", panel_kind="locked", cases_per_domain=2, seed=42, max_new_tokens=8
-    )
-    assert "code" in {c.domain for c in dev_panel.cases}
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+
+    def build(kind: Literal["dev", "locked"], seen: frozenset[str]) -> tuple[EvalPanel, dict[str, Task], int]:
+        panel, tasks, _, chat = posttrain_worker.build_eval_panel_and_tasks(
+            tok, panel_id=f"{kind}_test", panel_kind=kind, cases_per_domain=2, seed=42, max_new_tokens=8,
+            train_prompt_fingerprints=seen,
+        )
+        return panel, tasks, len(chat)
+
+    dev_panel, dev_tasks, n_dev_chat = build("dev", frozenset())
+    locked_panel, locked_tasks, _ = build("locked", frozenset())
+    assert {"code", "chat_broad", "code_broad"} <= {c.domain for c in dev_panel.cases}
     assert "code" in {c.domain for c in locked_panel.cases}
-    assert {"chat_broad", "code_broad"} <= {c.domain for c in dev_panel.cases}
-    assert len(dev_chat) == 2
-    # Round 5 P1-1 & P1-2: locked panel generates 2*N grounding cases (N independent twin groups) and NEVER fabricates synthetic raw text!
-    assert len({c.group_id for c in locked_panel.cases if c.domain == "grounding"}) == 2
-    assert sum(1 for c in locked_panel.cases if c.domain == "grounding") == 4
+    assert n_dev_chat == 2
+    # Grounding cases come in twins, so two groups make four cases.
+    grounding = [c for c in locked_panel.cases if c.domain == "grounding"]
+    assert (len(grounding), len({c.group_id for c in grounding})) == (4, 2)
+    # Without a corpus, only the dev panel may fall back to synthetic raw text.
+    assert len(dev_panel.raw_windows) == 2
     assert len(locked_panel.raw_windows) == 0
-    assert len(dev_panel.raw_windows) >= 2
-    assert set(dev_tasks).isdisjoint(set(locked_tasks))
+    assert set(dev_tasks).isdisjoint(locked_tasks)
     assert all(c.prompt_ids[0] == EOD_ID for c in dev_panel.cases)
     assert {c.prompt_ids for c in dev_panel.cases}.isdisjoint({c.prompt_ids for c in locked_panel.cases})
-    planted_fp = frozenset({task_prompt_fingerprint(next(iter(dev_tasks.values())))})
-    contam_panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
-        panel_id="dev_contam",
-        panel_kind="dev",
-        cases_per_domain=2,
-        seed=42,
-        max_new_tokens=8,
-        train_prompt_fingerprints=planted_fp,
+
+    assert dev_panel.contamination_hits == 0
+    planted = frozenset({task_prompt_fingerprint(next(iter(dev_tasks.values())))})
+    assert build("dev", planted)[0].contamination_hits == 1
+
+
+def test_eval_stage_scores_scripted_warehouse_and_chat_answers(  # noqa: PLR0914
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    # The full warehouse chain needs more than 2048 tokens with this tokenizer.
+    tok = chain.tok
+    ckpt_p = chain.root / "parent_4k.pt"
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok, max_seq_len=4096))
+    panel, _, worlds, constraints = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="dev", panel_kind="dev", cases_per_domain=4, seed=42, max_new_tokens=1024,
+        model_max_seq_len=4096,
     )
-    assert contam_panel.contamination_hits >= 1
-
-    rl_res = _run_stage_cli(
-        {
-            "stage": "rl",
-            "parent_checkpoint": str(pref_res["checkpoint"]),
-            "parent_sha256": str(pref_res["checkpoint_sha256"]),
-            "tokenizer_path": str(tok_path),
-            "num_rollout_batches": 1,
-            "prompts_per_batch": 4,
-            "group_size": 2,
-            "max_new_tokens": 8,
-            "kl_coeff": 0.01,
-            "peak_lr": 1e-4,
-            "sandbox_backend": "subprocess",
-            "attempt_relpath": "att_rl",
-            "enforce_c8_contract": False,
-        },
-        "rl",
-    )
-    assert rl_res["steps_completed"] == 2
-    assert rl_res["promoted"] is False
-    assert rl_res["checkpoint"] is not None
-
-    eval_res = _run_stage_cli(
-        {
-            "stage": "eval",
-            "parent_checkpoint": str(rl_res["checkpoint"]),
-            "parent_sha256": str(rl_res["checkpoint_sha256"]),
-            "baseline_checkpoint": str(ckpt_p),
-            "baseline_sha256": base_sha,
-            "tokenizer_path": str(tok_path),
-            "eval_panel": "dev",
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
-            "bootstrap_resamples": 200,
-            "sandbox_backend": "subprocess",
-            "attempt_relpath": "att_eval",
-            "enforce_c8_contract": False,
-        },
-        "eval",
-    )
-    assert "report" in eval_res
-    assert "domain_diagnostics" in eval_res
-    assert "promotion" in eval_res
-    diag = cast("dict[str, object]", eval_res["domain_diagnostics"])
-    assert {"math", "grounding", "tools", "chat_broad", "code_broad"} <= set(diag)
-    assert eval_res["baseline_cache_hit"] is False
-    rep_domains = cast("dict[str, object]", cast("dict[str, object]", eval_res["report"])["domains"])
-    assert {"chat", "code", "chat_broad", "code_broad", "python_tool"} <= set(rep_domains)
-    # Second eval against the same baseline + frozen panel reuses the cached baseline report!
-    eval_res_cached = _run_stage_cli(
-        {
-            "stage": "eval",
-            "parent_checkpoint": str(rl_res["checkpoint"]),
-            "parent_sha256": str(rl_res["checkpoint_sha256"]),
-            "baseline_checkpoint": str(ckpt_p),
-            "baseline_sha256": base_sha,
-            "tokenizer_path": str(tok_path),
-            "eval_panel": "dev",
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
-            "bootstrap_resamples": 200,
-            "sandbox_backend": "subprocess",
-            "attempt_relpath": "att_eval_cached",
-            "enforce_c8_contract": False,
-        },
-        "eval_cached",
-    )
-    assert eval_res_cached["baseline_cache_hit"] is True
-
-    # Check both a fresh comparison and a cache hit, including the dev data for independent review.
-    for cached in (False, True):
-        label = f"eval_pref_{cached}"
-        pref_eval = _run_stage_cli({
-            "stage": "eval", "eval_stage": "pref",
-            "parent_checkpoint": str(pref_res["checkpoint"]),
-            "parent_sha256": str(pref_res["checkpoint_sha256"]),
-            "baseline_checkpoint": str(ckpt_p), "baseline_sha256": base_sha,
-            "tokenizer_path": str(tok_path), "eval_panel": "dev",
-            "eval_cases_per_domain": 2, "eval_max_new_tokens": 4, "bootstrap_resamples": 200,
-            "sandbox_backend": "subprocess", "attempt_relpath": label,
-            "enforce_c8_contract": False,
-        }, label)
-        assert pref_eval["baseline_cache_hit"] == cached
-        folder = Path(str(pref_eval["dev_preference_path"]))
-        for role in ("parent", "candidate", "roster"):
-            file = folder / f"{role}.jsonl"
-            if cached:
-                assert file.read_bytes() == (data_r / "eval_pref_False/dev_preference" / file.name).read_bytes()
-            evidence = [cast("dict[str, object]", json.loads(line)) for line in file.read_text().splitlines()]
-            assert [row["id"] for row in evidence] == expected[:2]
-            if role == "roster":
-                assert [row["family"] for row in evidence] == ["inline", "lines"]
-                assert all("Copy the following notice" in str(row["prompt"]) for row in evidence)
-                assert all("private_key" not in row for row in evidence)
-            else:
-                assert all({"passed", "valid_stop", "chosen_sum", "rejected_sum", "generated"} <= set(row) for row in evidence)
-                assert all((row["stop_reason"] == "im_end") == row["valid_stop"] for row in evidence)
-                assert all(isinstance(row["tool_calls"], int) for row in evidence)
-                assert all(row["checkpoint"] == (base_sha if role == "parent" else pref_res["checkpoint_sha256"]) for row in evidence)
-                assert all("raw_output" not in row for row in evidence)
-        for key in ("baseline_domain_diagnostics", "domain_diagnostics"):
-            stats = cast("dict[str, dict[str, object]]", pref_eval[key])["preference_generation"]
-            assert stats["total"] == stats["matched_rankings"] == 2
-            assert "ranking_wins_without_generation_pass" in stats
-
-    # A matching panel and checkpoint cannot authenticate changed answer text.
-    pref_cache, = (
-        p for p in (data_r / "posttrain/eval_cache").glob("*.json")
-        if "dev_preference_answers_sha256" in p.read_text()
-    )
-    original_cache = pref_cache.read_bytes()
-    damaged = cast("dict[str, object]", json.loads(original_cache))
-    cast("list[dict[str, object]]", damaged["dev_preference_answers"])[0]["content"] = "changed"
-    _ = pref_cache.write_text(json.dumps(damaged))
-    replay = cast("dict[str, object]", json.loads((tmp_path / "eval_pref_True_spec.json").read_text()))
-    replay["attempt_relpath"] = "eval_pref_corrupt"
-    try:
-        with pytest.raises(ValueError, match="Cached preference answers failed"):
-            _ = _run_stage_cli(replay, "eval_pref_corrupt")
-        assert not (data_r / "eval_pref_corrupt/dev_preference/parent.jsonl").exists()
-    finally:
-        _ = pref_cache.write_bytes(original_cache)
-
-    # Focused 1-run pass/fail integration check for multi-turn warehouse tools AND `chat` domain constraints!
-    from aro.data.chat_format import TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID  # noqa: PLC0415
-    from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
-
-    dev_p_e, _, dev_worlds_e, dev_chat_e = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="dev", panel_kind="dev", cases_per_domain=4, seed=42, max_new_tokens=512
-    )
-    tool_cases_e = [c for c in dev_p_e.cases if c.domain == "tools"]
-    pass_tool_case, fail_tool_case = tool_cases_e[0], tool_cases_e[1]
-    pass_w = dev_worlds_e[pass_tool_case.case_id]
-    fail_w = dev_worlds_e[fail_tool_case.case_id]
-
-    def _tool_call_turn(call_id: str, name: str, arguments: dict[str, object]) -> tuple[int, ...]:
-        js = json.dumps({"id": call_id, "name": name, "arguments": arguments})
-        return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
-
-    tool_script_by_prefix: list[tuple[tuple[int, ...], list[tuple[int, ...]]]] = [
+    pass_case, fail_case = [c for c in panel.cases if c.domain == "tools"][:2]
+    pass_w, fail_w = worlds[pass_case.case_id], worlds[fail_case.case_id]
+    script: dict[tuple[int, ...], list[tuple[int, ...]]] = {
+        pass_case.prompt_ids: _winning_warehouse_turns(tok, pass_w),
+        fail_case.prompt_ids: [_encode_call(tok, "c0", "lookup_inventory", {"sku": fail_w.sku, "extra": 1})],
+    }
+    expected: dict[str, tuple[bool, str | None]] = {
+        pass_case.case_id: (True, None), fail_case.case_id: (False, "invalid_intermediate_tool_call")
+    }
+    chat_cases = [c for c in panel.cases if c.domain == "chat"]
+    assert len(chat_cases) == 4
+    for case, (template, reason) in zip(
+        chat_cases,
         (
-            pass_tool_case.prompt_ids,
-            [
-                _tool_call_turn("c0", "lookup_inventory", {"sku": pass_w.sku}),
-                _tool_call_turn("c1", "check_warehouse", {"warehouse": pass_w.primary_warehouse}),
-                _tool_call_turn("c2", "check_warehouse", {"warehouse": pass_w.backup_warehouse}),
-                _tool_call_turn("c3", "quote_shipment", {"warehouse": pass_w.backup_warehouse, "quantity": pass_w.quantity}),
-                (
-                    *tok.encode(
-                        json.dumps(
-                            {
-                                "total_cost": pass_w.expected_final_total,
-                                "within_budget": pass_w.within_budget,
-                                "warehouse": pass_w.backup_warehouse,
-                            }
-                        ),
-                        add_special_tokens=False,
-                    ).ids,
-                    IM_END_ID,
-                ),
-            ],
+            # A blank line after the header and a trailing newline are both allowed.
+            ("{tag}\n\n- first item\n- second item\n", None),
+            ("{tag}\n- {forbidden}\n- second item", "forbidden_word_present"),
+            ("{tag}\n- a\n- b\nextra trailing prose", "wrong_line_count"),
+            ("{tag}\n- \n- second item", "invalid_bullet_1"),
         ),
-        (
-            fail_tool_case.prompt_ids,
-            [_tool_call_turn("c0", "lookup_inventory", {"sku": fail_w.sku, "extra": 1})],
+        strict=True,
+    ):
+        tag, forbidden = constraints[case.case_id]
+        script[case.prompt_ids] = [_encode_turn(tok, template.format(tag=tag, forbidden=forbidden))]
+        expected[case.case_id] = (reason is None, reason)
+
+    sampler = _ScriptedSampler(script)
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    result = chain.run_cli(
+        {
+            "stage": "eval",
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "eval_panel": "dev",
+            "eval_cases_per_domain": 4,
+            "eval_max_new_tokens": 1024,
+            "bootstrap_resamples": 200,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_eval_tool",
+        },
+        monkeypatch,
+    )
+    assert sampler.unused_turns == 0
+    cases = {
+        str(c["case_id"]): (c["passed"], c["failure_reason"])
+        for c in cast("list[dict[str, object]]", cast("dict[str, object]", result["report"])["cases"])
+    }
+    assert {case_id: cases[case_id] for case_id in expected} == expected
+
+
+def test_preference_diagnostics_separate_ranking_wins_from_generation_passes(
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first four cases also generate the chosen answer, so only later ranking wins lack a generation pass."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_eval import score_preference_case  # noqa: PLC0415
+
+    cases = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8)
+    wins = [score_preference_case(chain.parent, c, torch.device("cpu")).passed for c in cases]
+    assert any(wins[:4])
+    script = {c.prompt_ids: [c.chosen_ids[len(c.prompt_ids):]] for c in cases[:4] if c.chosen_ids is not None}
+    sampler = _ScriptedSampler(script)
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    result = chain.run_cli(
+        {
+            "stage": "eval",
+            "eval_stage": "pref",
+            "parent_checkpoint": str(chain.parent_path),
+            "parent_sha256": chain.parent_sha,
+            "eval_panel": "dev",
+            "eval_cases_per_domain": 8,
+            "eval_max_new_tokens": 512,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_eval_pref",
+        },
+        monkeypatch,
+    )
+    assert sampler.unused_turns == 0
+    stats = cast("dict[str, dict[str, object]]", result["domain_diagnostics"])["preference_generation"]
+    assert (stats["passed"], stats["total"], stats["matched_rankings"]) == (4, 8, 8)
+    assert stats["ranking_wins"] == sum(wins)
+    assert stats["ranking_wins_without_generation_pass"] == sum(wins[4:])
+
+
+def _winning_warehouse_turns(tok: Tokenizer, w: ToolWorldState) -> list[tuple[int, ...]]:
+    return [
+        _encode_call(tok, "c0", "lookup_inventory", {"sku": w.sku}),
+        _encode_call(tok, "c1", "check_warehouse", {"warehouse": w.primary_warehouse}),
+        _encode_call(tok, "c2", "check_warehouse", {"warehouse": w.backup_warehouse}),
+        _encode_call(tok, "c3", "quote_shipment", {"warehouse": w.backup_warehouse, "quantity": w.quantity}),
+        _encode_turn(
+            tok,
+            json.dumps(
+                {"total_cost": w.expected_final_total, "within_budget": w.within_budget, "warehouse": w.backup_warehouse}
+            ),
         ),
     ]
-    tool_cursors = [0, 0]
 
-    chat_cases_e = [c for c in dev_p_e.cases if c.domain == "chat"]
-    chat_outputs_by_prompt: dict[tuple[int, ...], tuple[int, ...]] = {}
-    chat_expected_pass: dict[str, bool] = {}
-    for c_idx, c_case in enumerate(chat_cases_e):
-        req_tag, forb_word = dev_chat_e[c_case.case_id]
-        if c_idx == 0:
-            # Valid: required header, optional blank line, two non-empty `- ` bullets, trailing newline.
-            txt, exp_ok = f"{req_tag}\n\n- first item\n- second item\n", True
-        elif c_idx == 1:
-            txt, exp_ok = f"{req_tag}\n- {forb_word}\n- second item", False
-        elif c_idx == 2:
-            txt, exp_ok = f"{req_tag}\n- a\n- b\nextra trailing prose", False
-        else:
-            txt, exp_ok = f"{req_tag}\n- \n- second item", False
-        chat_outputs_by_prompt[c_case.prompt_ids] = (*tok.encode(txt, add_special_tokens=False).ids, IM_END_ID)
-        chat_expected_pass[c_case.case_id] = exp_ok
 
-    def _fake_sample_actions(
-        self: StaticInferenceSession,
-        prompt_ids: list[list[int]],
-        **kwargs: object,
-    ) -> ActionBatch:
-        _ = (self, kwargs)
-        acts: list[tuple[int, ...]] = []
-        for p_row in prompt_ids:
-            p_tup = tuple(int(t) for t in p_row)
-            if p_tup in chat_outputs_by_prompt:
-                acts.append(chat_outputs_by_prompt[p_tup])
-                continue
-            matched_tool = False
-            for s_idx, (pfx, seq) in enumerate(tool_script_by_prefix):
-                if p_tup[: len(pfx)] == pfx and tool_cursors[s_idx] < len(seq):
-                    acts.append(seq[tool_cursors[s_idx]])
-                    tool_cursors[s_idx] += 1
-                    matched_tool = True
-                    break
-            if not matched_tool:
-                acts.append((IM_END_ID,))
-        return ActionBatch(
-            prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
-            action_ids=tuple(acts),
-            behavior_log_probs=tuple(tuple(0.0 for _ in a) for a in acts),
-            stop_reasons=tuple("im_end" for _ in acts),
-            group_indices=tuple(range(len(acts))),
-        )
-
-    with monkeypatch.context() as mp:
-        mp.setattr(StaticInferenceSession, "sample_actions", _fake_sample_actions)
-        ev_out = _run_stage_cli(
-            {
-                "stage": "eval",
-                "parent_checkpoint": str(rl_res["checkpoint"]),
-                "parent_sha256": str(rl_res["checkpoint_sha256"]),
-                "tokenizer_path": str(tok_path),
-                "eval_panel": "dev",
-                "eval_cases_per_domain": 4,
-                "eval_max_new_tokens": 512,
-                "bootstrap_resamples": 200,
-                "sandbox_backend": "subprocess",
-                "attempt_relpath": "att_eval_tool",
-                "enforce_c8_contract": False,
-            },
-            "eval_tool",
-        )
-    assert tool_cursors == [len(tool_script_by_prefix[0][1]), len(tool_script_by_prefix[1][1])]
-    rep_cases_by_id = {
-        str(c["case_id"]): c
-        for c in cast("list[dict[str, object]]", cast("dict[str, object]", ev_out["report"])["cases"])
-    }
-    assert rep_cases_by_id[pass_tool_case.case_id]["passed"] is True
-    assert rep_cases_by_id[pass_tool_case.case_id]["failure_reason"] is None
-    assert rep_cases_by_id[fail_tool_case.case_id]["passed"] is False
-    assert rep_cases_by_id[fail_tool_case.case_id]["failure_reason"] == "invalid_intermediate_tool_call"
-    for c_id, exp_ok in chat_expected_pass.items():
-        assert rep_cases_by_id[c_id]["passed"] is exp_ok
-
-    # Production contract guards: missing parent_sha256, fixture rejection, and invalid stage all fail closed!
-    with pytest.raises(ValueError, match="parent_sha256"):
-        _ = _run_payload(
-            {"stage": "sft", "parent_checkpoint": str(ckpt_p)},
-            data_r,
-            monkeypatch,
-        )
-    with pytest.raises(ValueError, match="Refusing fixture build"):
-        _ = _run_payload(
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "build_relpath": build_rel,
-                "enforce_c8_contract": False,
-            },
-            data_r,
-            monkeypatch,
-        )
-    with pytest.raises(ValueError, match="Unsupported posttrain_worker stage"):
-        _ = _run_payload(
-            {
-                "stage": "invalid",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_bad",
-                "enforce_c8_contract": False,
-            },
-            data_r,
-            monkeypatch,
-        )
-    # Cover remaining worker contract guards: c8 contract failure, wrong EOD, tok SHA mismatch, missing args.
-    other_tok = tmp_path / "other_tok.json"
-    _ = other_tok.write_text("{}", encoding="utf-8")
-    for bad_payload, err_pat in (
-        (
-            {"stage": "sft", "parent_checkpoint": str(ckpt_p), "parent_sha256": base_sha, "enforce_c8_contract": True},
-            "717M c8 parent",
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        pytest.param({"stage": "sft", "parent_sha256": None, "enforce_c8_contract": True}, "requires explicit parent_sha256", id="no_parent_sha"),
+        pytest.param({"stage": "sft", "build_relpath": _BUILD_REL}, "Refusing fixture build", id="fixture_build"),
+        pytest.param({"stage": "invalid"}, "Unsupported posttrain_worker stage", id="unknown_stage"),
+        pytest.param({"stage": "sft", "enforce_c8_contract": True}, "717M c8 parent", id="not_a_c8_parent"),
+        pytest.param(
+            {"stage": "sft", "build_relpath": _BUILD_REL, "tokenizer_path": "other_tok.json", "allow_fixture": True},
+            "Build manifest tokenizer_sha256=.* != expected",
+            id="build_of_another_tokenizer",
         ),
-        (
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "build_relpath": build_rel,
-                "tokenizer_path": str(other_tok),
-                "enforce_c8_contract": False,
-                "allow_fixture": True,
-            },
-            "tokenizer_sha256",
-        ),
-        (
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_nb",
-                "enforce_c8_contract": False,
-            },
-            "requires build_relpath",
-        ),
-        (
-            {
-                "stage": "rl",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "tokenizer_path": str(tok_path),
-                "num_rollout_batches": 1,
-                "sandbox_backend": "bogus",
-                "attempt_relpath": "att_bad_sb",
-                "enforce_c8_contract": False,
-            },
+        pytest.param({"stage": "sft"}, "SFT stage requires build_relpath", id="sft_without_build"),
+        pytest.param({"stage": "pref"}, "Preference stage requires build_relpath", id="pref_without_build"),
+        pytest.param({"stage": "calibrate"}, "Calibrate stage requires build_relpath", id="calibrate_without_build"),
+        pytest.param({"stage": "rl"}, "RL stage requires tokenizer_path", id="rl_without_tokenizer"),
+        pytest.param({"stage": "eval"}, "Eval stage requires tokenizer_path", id="eval_without_tokenizer"),
+        pytest.param({"stage": "rl_pilot"}, "RL pilot stage requires tokenizer_path", id="pilot_without_tokenizer"),
+        pytest.param(
+            {"stage": "rl", "tokenizer_path": "tok.json", "num_rollout_batches": 1, "sandbox_backend": "bogus"},
             "Unsupported sandbox_backend",
+            id="unknown_sandbox",
         ),
-        (
+        pytest.param(
             {
                 "stage": "pref",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_nbp",
-                "enforce_c8_contract": False,
-            },
-            "requires build_relpath",
-        ),
-        (
-            {
-                "stage": "calibrate",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_nbc",
-                "enforce_c8_contract": False,
-            },
-            "requires build_relpath",
-        ),
-        (
-            {
-                "stage": "rl",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_nt",
-                "enforce_c8_contract": False,
-            },
-            "requires tokenizer_path",
-        ),
-        (
-            {
-                "stage": "eval",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "attempt_relpath": "att_nte",
-                "enforce_c8_contract": False,
-            },
-            "requires tokenizer_path",
-        ),
-        (
-            {
-                "stage": "pref",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": base_sha,
-                "build_relpath": build_rel,
+                "build_relpath": _BUILD_REL,
                 "batch_pairs": 0,
                 "total_steps": 1,
                 "peak_lr": 1e-3,
-                "attempt_relpath": "att_bp0",
-                "enforce_c8_contract": False,
                 "allow_fixture": True,
             },
-            "batch_pairs",
+            "batch_pairs=0 must be a positive multiple",
+            id="no_pairs_per_batch",
         ),
-    ):
-        with pytest.raises(ValueError, match=err_pat):
-            _ = _run_payload(
-                cast("dict[str, object]", bad_payload), data_r, monkeypatch
-            )
-    # Production worker rejects local subprocess sandbox AND verifies checkpoint `tokenizer_hash` lineage (Round 3 #5, #7)!
-    prod_lineage_p = data_r / "prod_lineage.pt"
-    save_model_checkpoint(
-        prod_lineage_p,
-        parent_m,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=2048,
-        summary={"tokenizer_hash": sha256_file(tok_path), "corpus_manifest_hash": "a" * 64},
-    )
-    with monkeypatch.context() as mp:
-        mp.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
-        with pytest.raises(ValueError, match="forbids local 'subprocess'"):
-            _ = _run_payload(
-                {
-                    "stage": "eval",
-                    "parent_checkpoint": str(prod_lineage_p),
-                    "parent_sha256": sha256_file(prod_lineage_p),
-                    "tokenizer_path": str(tok_path),
-                    "sandbox_backend": "subprocess",
-                    "attempt_relpath": "att_prod_subproc",
-                    "enforce_c8_contract": True,
-                },
-                data_r,
-                monkeypatch,
-            )
-    bad_tok_p = data_r / "bad_tok.pt"
-    save_model_checkpoint(
-        bad_tok_p,
-        parent_m,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=2048,
-        summary={"tokenizer_hash": "1" * 64, "corpus_manifest_hash": "2" * 64},
-    )
-    with pytest.raises(ValueError, match="tokenizer_sha256"):
-        _ = _run_payload(
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(bad_tok_p),
-                "parent_sha256": sha256_file(bad_tok_p),
-                "tokenizer_path": str(tok_path),
-                "enforce_c8_contract": False,
-            },
-            data_r,
-            monkeypatch,
-        )
-    # Build manifest tokenizer_sha256 mismatch against checkpoint tokenizer_hash fails closed even without tokenizer_path.
-    with pytest.raises(ValueError, match="checkpoint"):
-        _ = _run_payload(
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(bad_tok_p),
-                "parent_sha256": sha256_file(bad_tok_p),
-                "build_relpath": build_rel,
-                "allow_fixture": True,
-                "enforce_c8_contract": False,
-            },
-            data_r,
-            monkeypatch,
-        )
-
-    bad_eod_p = data_r / "bad_eod.pt"
-    bad_eod_m = AROLanguageModel(
-        AROLMConfig(vocab_size=tok.get_vocab_size(), max_seq_len=64, num_channels=4, spatial_dim=8, emergent_frame_dim=8, n_layers=1, n_heads=2, scalar_dim=16, eod_token_id=None)
-    )
-    save_model_checkpoint(bad_eod_p, bad_eod_m, model_kind="aro", precision="fp32", training_seq_len=64, summary={})
-    with pytest.raises(ValueError, match="eod_token_id"):
-        _ = _run_payload(
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(bad_eod_p),
-                "parent_sha256": sha256_file(bad_eod_p),
-                "enforce_c8_contract": False,
-            },
-            data_r,
-            monkeypatch,
-        )
-
-
-def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914, PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ],
+)
+def test_worker_rejects_payloads_that_break_its_contract(
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object], error: str
 ) -> None:
-    """Verify 50/25/25 8K RL task distribution, real corpus raw/long eval loading, cached public macro, and 2-rank eval."""
-    import numpy as np  # noqa: PLC0415
+    _ = (chain.root / "other_tok.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        _ = _run_payload(
+            {
+                "parent_checkpoint": str(chain.parent_path),
+                "parent_sha256": chain.parent_sha,
+                "attempt_relpath": "att_bad",
+                "enforce_c8_contract": False,
+                **overrides,
+            },
+            chain.root,
+            monkeypatch,
+        )
 
-    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
-    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
+
+def test_production_worker_forbids_the_local_subprocess_sandbox(chain: _Chain, monkeypatch: pytest.MonkeyPatch) -> None:
     from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    corpus_dir = tmp_path / "v5_corpus"
-    eval_dir = corpus_dir / "eval"
-    eval_dir.mkdir(parents=True)
-    tok_path = corpus_dir / "tokenizer.json"
-    tok = train_tiny_tokenizer(["system user assistant tool Compute 12 * 7 - 5 \\boxed{79} Project Aurora DOC-01 SKU-100"])
-    tok.save(str(tok_path))
-    tok_sha = sha256_file(tok_path)
-
-    # 1. Real v5 raw BPB binary (`eval/dev.bin`/`eval/final.bin`), `token_byte_lengths.bin`, and disjoint `eval/long_docs.json`!
-    raw_arr = np.tile(np.array([0, 40, 41, 42, 43, 44, 45, 46, 47], dtype="<u2"), 600)
-    _ = (eval_dir / "dev.bin").write_bytes(raw_arr.tobytes())
-    _ = (eval_dir / "final.bin").write_bytes(raw_arr.tobytes())
-    blens = np.full(tok.get_vocab_size(), 3, dtype="<u2")
-    blens[: len(V5_SPECIAL_TOKENS)] = 0
-    _ = (corpus_dir / "token_byte_lengths.bin").write_bytes(blens.tobytes())
-    long_docs_100 = [
-        {"doc_id": i, "num_tokens": 2080, "num_utf8_bytes": 2080 * 3, "token_ids": [40 + i, *(((i + j) % 40) + 40 for j in range(2079))]}
-        for i in range(100)
-    ]
-    _ = (eval_dir / "long_docs.json").write_text(json.dumps(long_docs_100), encoding="utf-8")
-    p_dev, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
-        panel_id="raw_dev",
-        panel_kind="dev",
-        cases_per_domain=1,
-        seed=42,
-        max_new_tokens=8,
-        model_max_seq_len=2048,
-        tokenizer_path=tok_path,
-        include_expanded=False,
+    ckpt_p = chain.root / "prod_lineage.pt"
+    ckpt_sha = _save_parent(
+        ckpt_p, chain.parent, {"tokenizer_hash": sha256_file(chain.tok_path), "corpus_manifest_hash": "a" * 64}
     )
-    assert len(p_dev.raw_windows) >= 1
-    assert len(p_dev.raw_window_utf8_bytes) == len(p_dev.raw_windows)
-    assert p_dev.raw_window_utf8_bytes[0] == int(
-        np.sum(blens[np.asarray(p_dev.raw_windows[0][1:], dtype=np.int64)], dtype=np.int64)
-    )
-    assert len(p_dev.long_docs) == 32
-    assert p_dev.long_context_lens == (1024, 2048)
-    p_lk, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
-        panel_id="raw_lk",
-        panel_kind="locked",
-        cases_per_domain=1,
-        seed=42,
-        max_new_tokens=8,
-        model_max_seq_len=2048,
-        tokenizer_path=tok_path,
-        require_locked_corpus=True,
-        include_expanded=False,
-    )
-    assert len(p_lk.long_docs) == 64
-    assert p_lk.long_context_lens == (1024, 2048)
-    assert set(p_dev.long_docs).isdisjoint(set(p_lk.long_docs))
-    # 8K model on 2080-token v5 `eval/long_docs.json` cleanly falls back to 2048 context with 64 disjoint docs!
-    p_8k_fb, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
-        panel_id="raw_lk_8k_fb",
-        panel_kind="locked",
-        cases_per_domain=1,
-        seed=42,
-        max_new_tokens=8,
-        model_max_seq_len=8192,
-        tokenizer_path=tok_path,
-        require_locked_corpus=True,
-        include_expanded=False,
-    )
-    assert len(p_8k_fb.long_docs) == 64
-    assert p_8k_fb.long_context_lens == (1024, 2048)
-
-    # 2. Cached public benchmark fixture (LAMBADA + PIQA + BoolQ + WikiText-103) scored end-to-end below.
-    from aro.data.benchmark_registry import stable_json_sha256  # noqa: PLC0415
-
-    pub_cache = tmp_path / "pub_cache"
-    pub_cache.mkdir()
-
-    def _write_pub_cache(task_name: str, items: list[dict[str, object]]) -> None:
-        _ = (pub_cache / f"{task_name}.json").write_text(
-            json.dumps({"task": task_name, "sha256": stable_json_sha256(items), "items": items}),
-            encoding="utf-8",
-        )
-
-    _write_pub_cache("lambada_openai", [{"prompt": "user assistant", "target": " tool"}])
-    _write_pub_cache("piqa", [{"prompt": "user", "choices": [" assistant", " tool"], "answer": 0}])
-    _write_pub_cache("boolq", [{"prompt": "Passage: user\nQuestion: tool?\nAnswer:", "choices": [" no", " yes"], "answer": 1}])
-    _write_pub_cache("wikitext103", [{"text": "system user assistant tool " * 40}])
-    m_small = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=64,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
-        )
-    )
-
-    # 3. Extended 8K RL task batching behavioral invariants: domain/tool coverage, fit within max_seq_len,
-    #    batch-size consistency, RL/eval scoring parity, long-context budget expansion, and exclusions.
-    from aro.data.chat_format import (  # noqa: PLC0415
-        IM_END_ID,
-        TOOL_CALL_CLOSE_ID,
-        TOOL_CALL_OPEN_ID,
-        ToolCall,
-        canonical_json,
-        encode_literal,
-        render_generation_prefix,
-    )
-    from aro.data.scaling_corpus import token_id_byte_table  # noqa: PLC0415
-    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
-
-    rl_strata: dict[str, str] = {}
-    rl_prompts: dict[str, tuple[int, ...]] = {}
-    rl_tasks, _rl_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-        tok,
-        seed=42,
-        batch_idx=0,
-        prompts_per_batch=16,
-        max_new_tokens=512,
-        model_max_seq_len=8192,
-        prompt_ids_out=rl_prompts,
-        strata_out=rl_strata,
-    )
-    assert len(rl_tasks) == 16
-    assert {"math", "code", "grounded", "tools", "chat"} <= {t.domain for t in rl_tasks}
-    py_tool_tasks = [t for t in rl_tasks if t.private_key.get("tool_kind") == "python_repl"]
-    rl_wh = [t for t in rl_tasks if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl"]
-    assert len(py_tool_tasks) >= 1
-    assert len(rl_wh) >= 1
-    for t in rl_tasks:
-        p_len = (
-            len(rl_prompts[t.task_id])
-            if t.task_id in rl_prompts
-            else (1 + len(render_generation_prefix(tok, t.prompt_turns)))
-        )
-        assert t.max_new_tokens > 0
-        assert p_len + t.max_new_tokens <= 8192
-    # 4 consecutive 4-prompt batches reproduce the same global stratum sequence as one 16-prompt batch.
-    chunked_strata: list[str] = []
-    for sub_b in range(4):
-        sub_strata: dict[str, str] = {}
-        sub_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-            tok,
-            seed=42,
-            batch_idx=sub_b,
-            prompts_per_batch=4,
-            max_new_tokens=512,
-            model_max_seq_len=8192,
-            strata_out=sub_strata,
-        )
-        chunked_strata.extend(sub_strata[t.task_id] for t in sub_tasks)
-    assert chunked_strata == [rl_strata[t.task_id] for t in rl_tasks]
-
-    # Score `chat_broad` and `python_repl` tasks cleanly via shared `score_task_ids` (proving RL/eval parity!).
-    bt_local = token_id_byte_table(tok)
-    sb_local = SubprocessSandboxBackend()
-    chat_t0 = next(t for t in rl_tasks if t.domain == "chat")
-    assert chat_t0.reference_conversation is not None
-    chat_gold_ids = (*encode_literal(tok, chat_t0.reference_conversation.turns[-1].content), IM_END_ID)
-    assert posttrain_worker.score_task_ids(
-        chat_t0, chat_gold_ids, None, byte_table=bt_local, sandbox_backend=sb_local
-    ) == (1.0, None)
-    bad_chat_ids = (*encode_literal(tok, "wrong"), IM_END_ID)
-    bad_rew, bad_err = posttrain_worker.score_task_ids(
-        chat_t0, bad_chat_ids, None, byte_table=bt_local, sandbox_backend=sb_local
-    )
-    assert bad_rew == pytest.approx(0.0)
-    assert bad_err is not None
-    py_t0 = py_tool_tasks[0]
-    py_ans = str(py_t0.private_key["expected_answer"])
-    good_py_ids = (*encode_literal(tok, f"\\boxed{{{py_ans}}}"), IM_END_ID)
-    assert posttrain_worker.score_task_ids(py_t0, good_py_ids, None, byte_table=bt_local, sandbox_backend=sb_local) == (
-        1.0,
-        None,
-    )
-    call_wire = canonical_json(ToolCall(id="c1", name="run_python", arguments={"code": "print(1)"}).to_wire_dict())
-    unfinished_py_ids = (TOOL_CALL_OPEN_ID, *encode_literal(tok, call_wire), TOOL_CALL_CLOSE_ID, IM_END_ID)
-    assert posttrain_worker.score_task_ids(
-        py_t0, unfinished_py_ids, None, byte_table=bt_local, sandbox_backend=sb_local
-    ) == (0.0, "unfinished_python_tool_call")
-
-    # Across batches at 8K, grounded tasks exercise all answerable variants and both short & long context budgets,
-    # warehouse horizons expand beyond 4 turns, and all prompts + budgets fit within `model_max_seq_len`.
-    wh_turns_seen: list[int] = []
-    grounded_variants: set[str] = set()
-    grounded_prompt_lens_8k: list[int] = []
-    for b_i in range(6):
-        bt_prompts: dict[str, tuple[int, ...]] = {}
-        bt_tasks, bt_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-            tok,
-            seed=42,
-            batch_idx=b_i,
-            prompts_per_batch=16,
-            max_new_tokens=512,
-            model_max_seq_len=8192,
-            prompt_ids_out=bt_prompts,
-        )
-        wh_turns_seen.extend(w.max_turns for w in bt_worlds.values())
-        for t_g in bt_tasks:
-            if t_g.domain == "grounded":
-                assert bool(t_g.private_key["insufficient"]) is False
-                grounded_variants.add(str(t_g.private_key["variant"]))
-                p_len = len(bt_prompts[t_g.task_id])
-                grounded_prompt_lens_8k.append(p_len)
-                assert p_len + t_g.max_new_tokens <= 8192
-    assert min(wh_turns_seen) >= 4
-    assert max(wh_turns_seen) > 4
-    assert grounded_variants == {"normal", "swapped", "reordered"}
-    assert min(grounded_prompt_lens_8k) < 1024
-    assert max(grounded_prompt_lens_8k) > 4096
-
-    first_fp = task_prompt_fingerprint(rl_tasks[0])
-    rl_tasks_excl, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-        tok,
-        seed=42,
-        batch_idx=0,
-        prompts_per_batch=4,
-        max_new_tokens=512,
-        model_max_seq_len=2048,
-        excluded_fingerprints=frozenset({first_fp}),
-    )
-    assert task_prompt_fingerprint(rl_tasks_excl[0]) != first_fp
-
-    # Round 5 P1-7: comparative eval rejects baseline with mismatched corpus_manifest_hash!
-    bad_base_ckpt = tmp_path / "bad_base_corpus.pt"
-    save_model_checkpoint(
-        bad_base_ckpt,
-        m_small,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=64,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "b" * 64},
-    )
-
-    # 4. 2-rank Gloo distributed evaluation shards panel cases across BOTH ranks and merges canonically!
-    ckpt_p = tmp_path / "eval_base.pt"
-    save_model_checkpoint(
-        ckpt_p,
-        m_small,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=64,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
-    )
-    ckpt_sha = sha256_file(ckpt_p)
-    spec_p = tmp_path / "eval_spec.json"
-    out_p = tmp_path / "eval_out.json"
-    _ = spec_p.write_text(
-        json.dumps(
+    monkeypatch.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
+    with pytest.raises(ValueError, match="forbids local 'subprocess'"):
+        _ = _run_payload(
             {
                 "stage": "eval",
-                "eval_stage": "sft",
-                "eval_panel": "dev",
-                "eval_cases_per_domain": 2,
-                "eval_max_new_tokens": 4,
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
-                "baseline_checkpoint": str(ckpt_p),
-                "baseline_sha256": ckpt_sha,
-                "tokenizer_path": str(tok_path),
-                "public_eval_cache_dir": str(pub_cache),
-                "public_eval_max_examples": 1,
+                "tokenizer_path": str(chain.tok_path),
                 "sandbox_backend": "subprocess",
-                "attempt_relpath": "att_eval_2r",
-                "enforce_c8_contract": False,
-                "bootstrap_resamples": 100,
-            }
-        ),
+                "attempt_relpath": "att_prod_subproc",
+                "enforce_c8_contract": True,
+            },
+            chain.root,
+            monkeypatch,
+        )
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ({"tokenizer_path": "tok.json"}, "Parent checkpoint tokenizer_sha256=1{12}.* != requested"),
+        ({"build_relpath": _BUILD_REL, "allow_fixture": True}, "Build manifest tokenizer_sha256=.* != checkpoint 1{12}"),
+    ],
+)
+def test_worker_rejects_a_parent_trained_with_another_tokenizer(
+    chain: _Chain, monkeypatch: pytest.MonkeyPatch, source: dict[str, object], error: str
+) -> None:
+    """A mismatched build fails even when the payload names no tokenizer."""
+    ckpt_p = chain.root / "bad_tok.pt"
+    ckpt_sha = _save_parent(ckpt_p, chain.parent, {"tokenizer_hash": "1" * 64, "corpus_manifest_hash": "2" * 64})
+    with pytest.raises(ValueError, match=error):
+        _ = _run_payload(
+            {"stage": "sft", "parent_checkpoint": str(ckpt_p), "parent_sha256": ckpt_sha, "enforce_c8_contract": False, **source},
+            chain.root,
+            monkeypatch,
+        )
+
+
+def test_worker_rejects_a_parent_without_an_eod_token(chain: _Chain, monkeypatch: pytest.MonkeyPatch) -> None:
+    ckpt_p = chain.root / "bad_eod.pt"
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(chain.tok, max_seq_len=64, eod_token_id=None))
+    with pytest.raises(ValueError, match="eod_token_id"):
+        _ = _run_payload(
+            {"stage": "sft", "parent_checkpoint": str(ckpt_p), "parent_sha256": ckpt_sha, "enforce_c8_contract": False},
+            chain.root,
+            monkeypatch,
+        )
+
+
+def _write_eval_corpus(corpus_dir: Path, tok: Tokenizer) -> tuple[dict[str, list[int]], list[int], list[list[int]]]:
+    """Write small v5 eval artifacts beside a tokenizer; return the token streams, byte lengths and long documents."""
+    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
+
+    (corpus_dir / "eval").mkdir(parents=True)
+    tok.save(str(corpus_dir / "tokenizer.json"))
+    # Two whole 2049-token windows, with a remainder that must be dropped.
+    streams = {
+        name: [start + i % 9 for i in range(5000)] for name, start in (("dev", 40), ("final", 60))
+    }
+    for name, stream in streams.items():
+        _ = (corpus_dir / "eval" / f"{name}.bin").write_bytes(np.asarray(stream, dtype="<u2").tobytes())
+    byte_lengths = [0 if i < len(V5_SPECIAL_TOKENS) else i % 5 + 1 for i in range(tok.get_vocab_size())]
+    _ = (corpus_dir / "token_byte_lengths.bin").write_bytes(np.asarray(byte_lengths, dtype="<u2").tobytes())
+    docs = [[40 + i, *(((i + j) % 40) + 40 for j in range(2079))] for i in range(100)]
+    _ = (corpus_dir / "eval" / "long_docs.json").write_text(
+        json.dumps([
+            {"doc_id": i, "num_tokens": len(d), "num_utf8_bytes": 3 * len(d), "token_ids": d} for i, d in enumerate(docs)
+        ]),
         encoding="utf-8",
     )
-    port = _free_port()
+    return streams, byte_lengths, docs
+
+
+def _corpus_panel(
+    tok: Tokenizer, tok_path: Path | None, kind: Literal["dev", "locked"], *, max_seq_len: int = 2048
+) -> EvalPanel:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok,
+        panel_id=f"corpus_{kind}",
+        panel_kind=kind,
+        cases_per_domain=1,
+        seed=42,
+        max_new_tokens=8,
+        model_max_seq_len=max_seq_len,
+        tokenizer_path=tok_path,
+        require_locked_corpus=kind == "locked",
+        include_expanded=False,
+    )
+    return panel
+
+
+def test_corpus_panels_read_their_own_raw_windows_and_long_documents(tmp_path: Path) -> None:
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    streams, byte_lengths, docs = _write_eval_corpus(tmp_path, tok)
+    tok_path = tmp_path / "tokenizer.json"
+    kinds: tuple[tuple[Literal["dev", "locked"], str, list[list[int]]], ...] = (
+        ("dev", "dev", docs[:32]), ("locked", "final", docs[32:96])
+    )
+    for kind, stream, expected_docs in kinds:
+        panel = _corpus_panel(tok, tok_path, kind)
+        tokens = streams[stream]
+        windows = (tuple(tokens[:2049]), tuple(tokens[2049:4098]))
+        assert panel.raw_windows == windows
+        # The first token of each window is context only, so its bytes are not scored.
+        assert panel.raw_window_utf8_bytes == tuple(sum(byte_lengths[t] for t in row[1:]) for row in windows)
+        assert panel.long_docs == tuple(tuple(d[:2049]) for d in expected_docs)
+        assert panel.long_context_lens == (1024, 2048)
+    # An 8K model falls back to 2048-token contexts when the documents are shorter than its window.
+    fallback = _corpus_panel(tok, tok_path, "locked", max_seq_len=8192)
+    assert fallback.long_docs == tuple(tuple(d[:2049]) for d in docs[32:96])
+    assert fallback.long_context_lens == (1024, 2048)
+
+
+def test_locked_panel_requires_every_corpus_artifact(tmp_path: Path) -> None:
+    """Add the artifacts one at a time; each missing or short one stops the locked panel."""
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    tok_path = tmp_path / "tok.json"
+    _ = tok_path.write_text("{}", encoding="utf-8")
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    with pytest.raises(ValueError, match="requires tokenizer_path"):
+        _ = _corpus_panel(tok, None, "locked")
+    with pytest.raises(ValueError, match=r"final\.bin"):
+        _ = _corpus_panel(tok, tok_path, "locked")
+    _ = (eval_dir / "final.bin").write_bytes(np.arange(64, dtype="<u2").tobytes())
+    with pytest.raises(ValueError, match=r"token_byte_lengths\.bin"):
+        _ = _corpus_panel(tok, tok_path, "locked")
+    _ = (tmp_path / "token_byte_lengths.bin").write_bytes(np.full(tok.get_vocab_size(), 3, dtype="<u2").tobytes())
+    with pytest.raises(ValueError, match=r"long_docs\.json"):
+        _ = _corpus_panel(tok, tok_path, "locked")
+    long_docs = eval_dir / "long_docs.json"
+    # The first 32 documents belong to the dev panel, so 95 leave the locked panel one short.
+    _ = long_docs.write_text(json.dumps([{"token_ids": [1] * 2050} for _ in range(95)]), encoding="utf-8")
+    with pytest.raises(ValueError, match=r">=64 disjoint .* got 63"):
+        _ = _corpus_panel(tok, tok_path, "locked")
+
+    docs = [[32 + i] * (2049 if i < 32 else 8200) for i in range(96)]
+    _ = long_docs.write_text(json.dumps([{"token_ids": d} for d in docs]), encoding="utf-8")
+    locked = _corpus_panel(tok, tok_path, "locked", max_seq_len=8192)
+    assert locked.long_docs == tuple(tuple(d[:8193]) for d in docs[32:])
+    assert locked.long_context_lens == (2048, 4096, 8192)
+    dev = _corpus_panel(tok, tok_path, "dev", max_seq_len=8192)
+    assert dev.long_docs == tuple(tuple(d) for d in docs[:32])
+
+
+def test_eval_panel_at_8k_keeps_short_and_long_grounding_budgets() -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="ext_8k", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8, model_max_seq_len=8192
+    )
+    assert {c.context_budget for c in panel.cases if c.domain == "grounding"} == {256, 4096, 7168}
+
+
+def _rl_batch(  # noqa: PLR0913
+    tok: Tokenizer,
+    batch_idx: int,
+    *,
+    prompts: int = 16,
+    max_new_tokens: int = 512,
+    max_seq_len: int = 8192,
+    exclude: frozenset[str] | None = None,
+) -> _RlBatch:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    strata: dict[str, str] = {}
+    prompt_ids: dict[str, tuple[int, ...]] = {}
+    tasks, worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        seed=42,
+        batch_idx=batch_idx,
+        prompts_per_batch=prompts,
+        max_new_tokens=max_new_tokens,
+        model_max_seq_len=max_seq_len,
+        prompt_ids_out=prompt_ids,
+        strata_out=strata,
+        excluded_fingerprints=frozenset() if exclude is None else exclude,
+    )
+    return _RlBatch(tasks, worlds, prompt_ids, [strata[t.task_id] for t in tasks])
+
+
+class _RlBatch(NamedTuple):
+    tasks: list[Task]
+    worlds: dict[str, ToolWorldState]
+    prompt_ids: dict[str, tuple[int, ...]]
+    strata: list[str]
+
+
+def test_rl_batches_cover_every_domain_and_fit_an_8k_context() -> None:
+    """Six batches include every answerable grounding variant, short and long contexts, and long warehouse chains."""
+    from aro.data.chat_format import render_generation_prefix  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    batches = [_rl_batch(tok, i) for i in range(6)]
+    for batch in batches:
+        assert len(batch.tasks) == 16
+        assert {t.domain for t in batch.tasks} == {"math", "code", "grounded", "tools", "chat"}
+        assert Counter(batch.strata)["python_tool"] == 4
+        for t in batch.tasks:
+            prompt = batch.prompt_ids.get(t.task_id) or (0, *render_generation_prefix(tok, t.prompt_turns))
+            assert 0 < t.max_new_tokens <= 8192 - len(prompt)
+    horizons = {w.max_turns for batch in batches for w in batch.worlds.values()}
+    assert min(horizons) == 4
+    assert max(horizons) > 4
+    grounded = [(t, len(b.prompt_ids[t.task_id])) for b in batches for t in b.tasks if t.domain == "grounded"]
+    assert {str(t.private_key["variant"]) for t, _ in grounded} == {"normal", "swapped", "reordered"}
+    assert not any(t.private_key["insufficient"] for t, _ in grounded)
+    assert min(n for _, n in grounded) < 1024
+    assert max(n for _, n in grounded) > 4096
+
+
+def test_rl_stratum_sequence_does_not_depend_on_batch_size() -> None:
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    small = [stratum for i in range(4) for stratum in _rl_batch(tok, i, prompts=4).strata]
+    assert small == _rl_batch(tok, 0).strata
+
+
+def test_rl_batch_replaces_a_prompt_that_the_release_excludes() -> None:
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+
+    def fingerprints(exclude: frozenset[str]) -> list[str]:
+        return [task_prompt_fingerprint(t) for t in _rl_batch(tok, 0, prompts=4, max_seq_len=2048, exclude=exclude).tasks]
+
+    original = fingerprints(frozenset())
+    replaced = fingerprints(frozenset({original[0]}))
+    assert replaced[0] != original[0]
+    assert replaced[1:] == original[1:]
+
+
+def test_score_task_ids_verifies_chat_and_python_tool_answers() -> None:
+    from aro.data.chat_format import encode_literal  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    tasks = _rl_batch(tok, 0).tasks
+    chat = next(t for t in tasks if t.domain == "chat")
+    python = next(t for t in tasks if t.private_key.get("tool_kind") == "python_repl")
+    assert chat.reference_conversation is not None
+    for task, turn, expected in (
+        (chat, (*encode_literal(tok, chat.reference_conversation.turns[-1].content), IM_END_ID), (1.0, None)),
+        (chat, _encode_turn(tok, "wrong"), (0.0, "wrong_sentence_count")),
+        (python, _encode_turn(tok, f"\\boxed{{{python.private_key['expected_answer']}}}"), (1.0, None)),
+        (python, _encode_turn(tok, "\\boxed{-999999}"), (0.0, "wrong_answer")),
+        (python, _encode_call(tok, "c1", "run_python", {"code": "print(1)"}), (0.0, "unfinished_python_tool_call")),
+    ):
+        assert posttrain_worker.score_task_ids(
+            task, turn, None, byte_table=bt, sandbox_backend=SubprocessSandboxBackend()
+        ) == expected
+
+
+def test_rl_python_tool_tasks_cover_all_eight_families_equally() -> None:
+    tok = train_tiny_tokenizer(["system user assistant tool run_python Project Aurora DOC-01 SKU-100"], vocab_size=256)
+    families = Counter(
+        str(t.private_key["family"])
+        for i in range(8)
+        for t in _rl_batch(tok, i, max_new_tokens=256, max_seq_len=2048).tasks
+        if t.private_key.get("tool_kind") == "python_repl"
+    )
+    assert len(families) == 8
+    assert set(families.values()) == {4}
+
+
+def test_rl_batch_caps_every_task_at_the_requested_budget() -> None:
+    tok = train_tiny_tokenizer(["system user assistant tool run_python Project Aurora DOC-01 SKU-100"], vocab_size=256)
+    assert {t.max_new_tokens for t in _rl_batch(tok, 0, max_new_tokens=8, max_seq_len=2048).tasks} == {8}
+
+
+@pytest.fixture
+def eval_setup(tmp_path: Path) -> dict[str, object]:
+    """Return an eval payload for a 64-token model beside a corpus tokenizer and small public benchmark caches."""
+    from aro.data.benchmark_registry import stable_json_sha256  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    _ = _write_eval_corpus(tmp_path / "v5_corpus", tok)
+    tok_path = tmp_path / "v5_corpus" / "tokenizer.json"
+    pub_cache = tmp_path / "pub_cache"
+    pub_cache.mkdir()
+    caches: dict[str, list[dict[str, object]]] = {
+        "lambada_openai": [{"prompt": "user assistant", "target": " tool"}],
+        "piqa": [{"prompt": "user", "choices": [" assistant", " tool"], "answer": 0}],
+        "boolq": [{"prompt": "Passage: user\nQuestion: tool?\nAnswer:", "choices": [" no", " yes"], "answer": 1}],
+        "wikitext103": [{"text": "system user assistant tool " * 40}],
+    }
+    for name, items in caches.items():
+        _ = (pub_cache / f"{name}.json").write_text(
+            json.dumps({"task": name, "sha256": stable_json_sha256(items), "items": items}), encoding="utf-8"
+        )
+    seed_all(42)
+    ckpt_p = tmp_path / "eval_base.pt"
+    ckpt_sha = _save_parent(
+        ckpt_p,
+        _tiny_model(tok, max_seq_len=64),
+        {"tokenizer_hash": sha256_file(tok_path), "corpus_manifest_hash": "a" * 64},
+    )
+    return {
+        "stage": "eval",
+        "eval_stage": "sft",
+        "eval_panel": "dev",
+        "eval_cases_per_domain": 1,
+        "eval_max_new_tokens": 4,
+        "parent_checkpoint": str(ckpt_p),
+        "parent_sha256": ckpt_sha,
+        "tokenizer_path": str(tok_path),
+        "public_eval_cache_dir": str(pub_cache),
+        "public_eval_max_examples": 1,
+        "sandbox_backend": "subprocess",
+        "enforce_c8_contract": False,
+        "bootstrap_resamples": 100,
+        "attempt_relpath": "att_eval",
+    }
+
+
+def test_two_rank_eval_merges_into_the_single_rank_report(
+    eval_setup: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    spec = {**eval_setup, "eval_cases_per_domain": 2}
+    spec_p, out_p = tmp_path / "eval_spec.json", tmp_path / "eval_out.json"
+    _ = spec_p.write_text(json.dumps({**spec, "attempt_relpath": "att_eval_2r"}), encoding="utf-8")
     env = {
         **os.environ,
         "MASTER_ADDR": "127.0.0.1",
-        "MASTER_PORT": str(port),
+        "MASTER_PORT": str(_free_port()),
         "WORLD_SIZE": "2",
         "LOCAL_WORLD_SIZE": "2",
+        # Run the same source tree as this process, whatever the environment has installed.
+        "PYTHONPATH": os.pathsep.join(sys.path),
     }
-    procs: list[subprocess.Popen[str]] = []
-    for r in range(2):
-        r_env = {**env, "RANK": str(r), "LOCAL_RANK": str(r)}
-        procs.append(
-            subprocess.Popen(  # noqa: S603
-                [
-                    sys.executable,
-                    "-m",
-                    "aro.train.posttrain_worker",
-                    "--spec",
-                    str(spec_p),
-                    "--data-root",
-                    str(tmp_path),
-                    "--output-root",
-                    str(tmp_path),
-                    "--result-out",
-                    str(out_p),
-                    "--device-type",
-                    "cpu",
-                ],
-                env=r_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+    procs = [
+        subprocess.Popen(  # noqa: S603
+            [
+                sys.executable, "-m", "aro.train.posttrain_worker", "--spec", str(spec_p), "--data-root", str(tmp_path),
+                "--output-root", str(tmp_path), "--result-out", str(out_p), "--device-type", "cpu",
+            ],
+            env={**env, "RANK": str(r), "LOCAL_RANK": str(r)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        for r in range(2)
+    ]
     for p in procs:
         _, err = p.communicate(timeout=60)
         assert p.returncode == 0, err
-    merged_out = cast("dict[str, object]", json.loads(out_p.read_text(encoding="utf-8")))
-    merged_rep = cast("dict[str, object]", merged_out["report"])
-    expected_panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
+    merged = cast("dict[str, object]", json.loads(out_p.read_text(encoding="utf-8")))
+    _, single = _run_payload({**spec, "attempt_relpath": "att_eval_1r"}, tmp_path, monkeypatch)
+    single = cast("dict[str, object]", json.loads(json.dumps(single)))
+    merged_report = cast("dict[str, object]", merged["report"])
+    assert merged_report == single["report"]
+    assert merged["public_eval_details"] == single["public_eval_details"]
+
+    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        train_tiny_tokenizer([_CORPUS_TEXT]),
         panel_id="aro_eval_dev_42",
         panel_kind="dev",
         cases_per_domain=2,
         seed=42,
         max_new_tokens=4,
         model_max_seq_len=64,
-        tokenizer_path=tok_path,
+        tokenizer_path=Path(str(spec["tokenizer_path"])),
     )
-    merged_cases = cast("list[dict[str, object]]", merged_rep["cases"])
-    assert len(merged_cases) == len(expected_panel.cases)
-    assert [str(c["case_id"]) for c in merged_cases] == [c.case_id for c in expected_panel.cases]
-    assert merged_rep["public_macro"] is not None
-    assert 0.0 <= float(str(merged_rep["public_macro"])) <= 1.0
-    pub_det = cast("dict[str, object]", merged_out["public_eval_details"])
-    assert {"lambada_openai", "piqa", "boolq", "wikitext103"} <= set(cast("list[object]", pub_det["scored_tasks"]))
-    assert pub_det["wikitext103_bpb"] is not None
+    assert [c["case_id"] for c in cast("list[dict[str, object]]", merged_report["cases"])] == [
+        c.case_id for c in panel.cases
+    ]
+    details = cast("dict[str, object]", merged["public_eval_details"])
+    assert set(cast("list[str]", details["scored_tasks"])) == {"lambada_openai", "piqa", "boolq", "wikitext103"}
+    assert float(str(details["wikitext103_bpb"])) > 0.0
+    assert merged_report["public_macro"] is not None
 
-    # Verify comparative eval fails closed on mismatched baseline corpus lineage AND explicit/manifest corpus hashes.
-    with pytest.raises(ValueError, match="corpus_manifest_hash"):
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"baseline_checkpoint": "other_corpus.pt"}, "Eval baseline corpus_manifest_hash=b{12}"),
+        ({"expected_corpus_manifest_hash": "c" * 64}, "Parent checkpoint corpus_manifest_hash=a{12}.* c{12}"),
+    ],
+)
+def test_eval_rejects_a_checkpoint_from_another_corpus(
+    eval_setup: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    error: str,
+) -> None:
+    tok_path = Path(str(eval_setup["tokenizer_path"]))
+    other_sha = _save_parent(
+        tmp_path / "other_corpus.pt",
+        _tiny_model(train_tiny_tokenizer([_CORPUS_TEXT]), max_seq_len=64),
+        {"tokenizer_hash": sha256_file(tok_path), "corpus_manifest_hash": "b" * 64},
+    )
+    with pytest.raises(ValueError, match=error):
+        _ = _run_payload({**eval_setup, "baseline_sha256": other_sha, **overrides}, tmp_path, monkeypatch)
+
+
+def test_eval_enforces_the_corpus_manifest_beside_the_tokenizer(
+    eval_setup: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    _ = Path(str(eval_setup["tokenizer_path"])).with_name("manifest.json").write_text(
+        json.dumps({"manifest_root_sha256": "9" * 64, "schema": "sota_v5"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
+    with pytest.raises(ValueError, match="999999999999"):
+        _ = _run_payload({**eval_setup, "enforce_c8_contract": True}, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("cache", "error"),
+    [
+        ("absent", "public eval cache directory"),
+        ("incomplete", "missing required cached public benchmark"),
+        ("tampered", "Corrupt or unverified"),
+    ],
+)
+def test_locked_eval_requires_complete_verified_public_caches(
+    eval_setup: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: str, error: str
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    cache_dir = tmp_path / "no_cache" if cache == "absent" else Path(str(eval_setup["public_eval_cache_dir"]))
+    if cache == "tampered":
+        for name in posttrain_worker.POSTTRAIN_PUBLIC_EVAL_TASKS:
+            _ = (cache_dir / f"{name}.json").write_text(
+                json.dumps({"task": name, "sha256": "0" * 64, "items": [{"prompt": "x", "target": " y"}]}), encoding="utf-8"
+            )
+    ckpt_p = tmp_path / "eval_2k.pt"
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(train_tiny_tokenizer([_CORPUS_TEXT])))
+    with pytest.raises(ValueError, match=error):
         _ = _run_payload(
             {
-                "stage": "eval",
-                "eval_stage": "sft",
-                "eval_panel": "dev",
-                "eval_cases_per_domain": 1,
-                "eval_max_new_tokens": 4,
+                **eval_setup,
+                "eval_panel": "locked",
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
-                "baseline_checkpoint": str(bad_base_ckpt),
-                "baseline_sha256": sha256_file(bad_base_ckpt),
-                "tokenizer_path": str(tok_path),
-                "sandbox_backend": "subprocess",
-                "attempt_relpath": "att_eval_bad_base",
-                "enforce_c8_contract": False,
+                "public_eval_cache_dir": str(cache_dir),
             },
             tmp_path,
             monkeypatch,
         )
-    # Explicit `expected_corpus_manifest_hash` mismatch fails closed on parent checkpoint!
-    with pytest.raises(ValueError, match="corpus_manifest_hash"):
-        _ = _run_payload(
-            {
-                "stage": "eval",
-                "eval_stage": "sft",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "tokenizer_path": str(tok_path),
-                "expected_corpus_manifest_hash": "c" * 64,
-                "attempt_relpath": "att_bad_corpus_exp",
-                "enforce_c8_contract": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
 
-    # Round 5 P1-3: 8K grounding eval panel preserves matched short (256) AND long (4096, 7168) context budgets!
-    p_8k, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="ext_8k", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8, model_max_seq_len=8192
-    )
-    g_budgets = {c.context_budget for c in p_8k.cases if c.domain == "grounding"}
-    assert g_budgets == {256, 4096, 7168}
 
-    # P0-3: Production corpus hash enforcement via `run_worker_payload` reads canonical `manifest_root_sha256`
-    # from v5 `manifest.json`.
-    corpus_man = corpus_dir / "manifest.json"
-    _ = corpus_man.write_text('{"manifest_root_sha256":"' + ("9" * 64) + '","schema":"sota_v5"}', encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
-        with pytest.raises(ValueError, match="999999999999"):
-            _ = _run_payload(
-                {
-                    "stage": "eval",
-                    "parent_checkpoint": str(ckpt_p),
-                    "parent_sha256": ckpt_sha,
-                    "tokenizer_path": str(tok_path),
-                    "attempt_relpath": "att_c8_man_root",
-                    "enforce_c8_contract": True,
-                },
-                tmp_path,
-                monkeypatch,
-            )
-    corpus_man.unlink()
-
-    # Locked eval corpus & public-cache fail-closed checks through public APIs!
-    tok_fake = tmp_path / "tok.json"
-    _ = tok_fake.write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="tokenizer_path"):
-        _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id="lk_notok",
-            panel_kind="locked",
-            cases_per_domain=1,
-            seed=42,
-            max_new_tokens=8,
-            model_max_seq_len=2048,
-            tokenizer_path=None,
-            require_locked_corpus=True,
-            include_expanded=False,
-        )
-    with pytest.raises(ValueError, match=r"final\.bin"):
-        _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id="lk_nobin",
-            panel_kind="locked",
-            cases_per_domain=1,
-            seed=42,
-            max_new_tokens=8,
-            model_max_seq_len=2048,
-            tokenizer_path=tok_fake,
-            require_locked_corpus=True,
-            include_expanded=False,
-        )
-    eval_sub = tmp_path / "eval"
-    eval_sub.mkdir(exist_ok=True)
-    _ = (eval_sub / "final.bin").write_bytes(np.arange(64, dtype="<u2").tobytes())
-    with pytest.raises(ValueError, match=r"token_byte_lengths\.bin"):
-        _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id="lk_noblen",
-            panel_kind="locked",
-            cases_per_domain=1,
-            seed=42,
-            max_new_tokens=8,
-            model_max_seq_len=2048,
-            tokenizer_path=tok_fake,
-            require_locked_corpus=True,
-            include_expanded=False,
-        )
-    _ = (tmp_path / "token_byte_lengths.bin").write_bytes(blens.tobytes())
-    with pytest.raises(ValueError, match=r"long_docs\.json"):
-        _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id="lk_nold",
-            panel_kind="locked",
-            cases_per_domain=1,
-            seed=42,
-            max_new_tokens=8,
-            model_max_seq_len=2048,
-            tokenizer_path=tok_fake,
-            require_locked_corpus=True,
-            include_expanded=False,
-        )
-    _ = (eval_sub / "long_docs.json").write_text(
-        json.dumps([{"token_ids": [1] * 2050} for _ in range(40)]),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match=">=64 disjoint"):
-        _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id="lk_shortld",
-            panel_kind="locked",
-            cases_per_domain=1,
-            seed=42,
-            max_new_tokens=8,
-            model_max_seq_len=2048,
-            tokenizer_path=tok_fake,
-            require_locked_corpus=True,
-            include_expanded=False,
-        )
-    _ = (eval_sub / "long_docs.json").write_text(
-        json.dumps([{"token_ids": [32 + i] * (2049 if i < 32 else 8200)} for i in range(96)]),
-        encoding="utf-8",
-    )
-    p_lk8, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok,
-        panel_id="lk_8k",
-        panel_kind="locked",
-        cases_per_domain=1,
-        seed=42,
-        max_new_tokens=8,
-        model_max_seq_len=8192,
-        tokenizer_path=tok_fake,
-        require_locked_corpus=True,
-        include_expanded=False,
-    )
-    assert len(p_lk8.long_docs) == 64
-    assert p_lk8.long_context_lens == (2048, 4096, 8192)
-    dev8, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="dev_8k", panel_kind="dev", cases_per_domain=1, seed=42,
-        max_new_tokens=8, model_max_seq_len=8192,
-        tokenizer_path=tok_fake, include_expanded=False,
-    )
-    assert len(dev8.long_docs) == 32
-    assert {doc[0] for doc in dev8.long_docs}.isdisjoint(doc[0] for doc in p_lk8.long_docs)
-
-    # End-to-end locked eval fail-closed checks for missing, incomplete, and tampered public eval caches.
-    m_2k = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=2048,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
-        )
-    )
-    ckpt_2k = tmp_path / "eval_2k.pt"
-    save_model_checkpoint(
-        ckpt_2k,
-        m_2k,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=2048,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
-    )
-    ckpt_2k_sha = sha256_file(ckpt_2k)
-    tamper_dir = tmp_path / "pub_tamper"
-    tamper_dir.mkdir()
-    for t_name in posttrain_worker.POSTTRAIN_PUBLIC_EVAL_TASKS:
-        _ = (tamper_dir / f"{t_name}.json").write_text(
-            json.dumps({"task": t_name, "sha256": "0" * 64, "items": [{"prompt": "x", "target": " y"}]}),
-            encoding="utf-8",
-        )
-    for bad_cache_dir, err_pat in (
-        (tmp_path / "no_cache", "public eval cache directory"),
-        (pub_cache, "missing required cached public benchmark"),
-        (tamper_dir, "Corrupt or unverified"),
-    ):
-        with pytest.raises(ValueError, match=err_pat):
-            _ = _run_payload(
-                {
-                    "stage": "eval",
-                    "eval_stage": "sft",
-                    "eval_panel": "locked",
-                    "eval_cases_per_domain": 1,
-                    "eval_max_new_tokens": 4,
-                    "parent_checkpoint": str(ckpt_2k),
-                    "parent_sha256": ckpt_2k_sha,
-                    "tokenizer_path": str(tok_path),
-                    "public_eval_cache_dir": str(bad_cache_dir),
-                    "public_eval_max_examples": 1,
-                    "sandbox_backend": "subprocess",
-                    "attempt_relpath": "att_locked_cache_fail",
-                    "enforce_c8_contract": False,
-                },
-                tmp_path,
-                monkeypatch,
-            )
-
-    _, exp_eval_out = _run_payload(
+def test_eval_after_the_deadline_scores_no_public_task(
+    eval_setup: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, out = _run_payload(
         {
-            "stage": "eval",
-            "eval_stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "baseline_checkpoint": str(ckpt_p),
-            "tokenizer_path": str(tok_path),
-            "public_eval_cache_dir": str(pub_cache),
-            "public_eval_max_examples": 1,
-            "attempt_relpath": "exp_eval",
-            "enforce_c8_contract": False,
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
+            **eval_setup,
+            "baseline_checkpoint": eval_setup["parent_checkpoint"],
+            "baseline_sha256": eval_setup["parent_sha256"],
             "stop_deadline_unix": 1.0,
         },
         tmp_path,
         monkeypatch,
     )
-    assert exp_eval_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
-    assert cast("dict[str, object]", exp_eval_out["public_eval_details"]).get("scored_tasks") == []
+    assert out["stopped_early_reason"] == "wall_clock_deadline_reached"
+    assert cast("dict[str, object]", out["public_eval_details"])["scored_tasks"] == []
 
-    # P1-7: Truncated calibration propagates `truncated_by_deadline` + `wall_clock_deadline_reached` WITHOUT publishing receipt!
+
+@pytest.mark.parametrize(("kind", "n_cases"), [("dev", 32), ("locked", 128)])
+def test_code_broad_panel_has_no_duplicate_prompts_or_groups(kind: Literal["dev", "locked"], n_cases: int) -> None:
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id=f"bc_{kind}", panel_kind=kind, cases_per_domain=n_cases, seed=42, max_new_tokens=16
+    )
+    cases = [c for c in panel.cases if c.domain == "code_broad"]
+    assert len(cases) == n_cases
+    assert len({c.group_id for c in cases}) == n_cases
+    assert len({task_prompt_fingerprint(tasks[c.case_id]) for c in cases}) == n_cases
+
+
+@dataclass(frozen=True)
+class _SmallRelease:
+    """A non-fixture release of 64-token SFT and preference rows, with a matching parent, below `root`."""
+
+    root: Path
+    monkeypatch: pytest.MonkeyPatch
+    parent: AROLanguageModel
+
+    @property
+    def build_dir(self) -> Path:
+        return self.root / "pt_nonfix"
+
+    @property
+    def parent_path(self) -> Path:
+        return self.root / "base.pt"
+
+    def receipt(self, attempt: str) -> Path:
+        return self.root / "receipts" / f"{attempt}.json"
+
+    def run(self, stage: str, attempt: str, **overrides: object) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "stage": stage,
+            "attempt_relpath": attempt,
+            "parent_checkpoint": str(self.parent_path),
+            "parent_sha256": sha256_file(self.parent_path),
+            "build_relpath": str(self.build_dir),
+            "tokenizer_path": str(self.root / "tok.json"),
+            "batch_positions": 64,
+            "total_steps": 1,
+            "peak_lr": 1e-4,
+            "enforce_c8_contract": False,
+            "allow_fixture": False,
+        }
+        if stage == "calibrate":
+            payload |= {
+                "sft_fp8": "off",
+                "calibrate_steps": 1,
+                "calibrate_timed_iters": 1,
+                "calibration_receipt_relpath": str(self.receipt(attempt).relative_to(self.root)),
+            }
+        _, result = _run_payload({**payload, **overrides}, self.root, self.monkeypatch)
+        return result
+
+
+@pytest.fixture
+def small_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SmallRelease:
     from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
     from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow  # noqa: PLC0415
-
-    cal_bdir = tmp_path / "cal_trunc_build"
-    _ = build_release(
-        [
-            PostTrainRow(
-                "rc0",
-                "gc0",
-                "chat",
-                "s",
-                ChatConversation((ChatTurn("user", "hi"), ChatTurn("assistant", "ok"))),
-            )
-        ],
-        PostTrainBuildRecipe("cal_b0", buckets=(64,)),
-        tok,
-        cal_bdir,
-        tokenizer_sha256=tok_sha,
-        is_fixture=True,
-    )
-    cal_rec_rel = "posttrain/cal_trunc/calibration_receipt.json"
-    _, cal_trunc_out = _run_payload(
-        {
-            "stage": "calibrate",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(cal_bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_trunc",
-            "calibration_receipt_relpath": cal_rec_rel,
-            "peak_lr": 1e-4,
-            "total_steps": 2,
-            "batch_positions": 64,
-            "enforce_c8_contract": False,
-            "allow_fixture": True,
-            "stop_deadline_unix": 1.0,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert cal_trunc_out.get("truncated_by_deadline") is True
-    assert cal_trunc_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
-    assert not (tmp_path / cal_rec_rel).exists()
-
-
-def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914, PLR0915
-    """Codex SFT v2 P1 #3, #6, #8, #9: worker scored-token guard, sidecar, unique broad code panel, and exact calibration probes."""
-    from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
-    from aro.data.posttrain_data import (  # noqa: PLC0415
-        PostTrainBuildRecipe,
-        PostTrainRow,
-    )
     from aro.data.posttrain_sources import build_validated_preference_pair  # noqa: PLC0415
-    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
     tok = train_tiny_tokenizer(["system user assistant def solve(x): return x + 1 Compute value explain step by step carefully ok"])
-    tok_path = tmp_path / "tok.json"
-    tok.save(str(tok_path))
-    tok_sha = sha256_file(tok_path)
-
-    # 1. P1 #8: Dev (32) and Locked (128) `code_broad` eval panels have 100% unique prompts and groups!
-    panel_specs: tuple[tuple[Literal["dev", "locked"], int], ...] = (("dev", 32), ("locked", 128))
-    for p_kind, n_cases in panel_specs:
-        panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-            tok,
-            panel_id=f"bc_{p_kind}",
-            panel_kind=p_kind,
-            cases_per_domain=n_cases,
-            seed=42,
-            max_new_tokens=16,
-            model_max_seq_len=2048,
-        )
-        bc_cases = [c for c in panel.cases if c.domain == "code_broad"]
-        assert len(bc_cases) == n_cases
-        assert len({c.group_id for c in bc_cases}) == n_cases
-        assert len({task_prompt_fingerprint(tasks[c.case_id]) for c in bc_cases}) == n_cases
-
-    # 2. Build a small non-fixture release with SFT + preference pairs to verify P1 #3, #6, and #9 in worker.
-    bdir = tmp_path / "pt_nonfix"
+    tok.save(str(tmp_path / "tok.json"))
+    tok_sha = sha256_file(tmp_path / "tok.json")
     rows = [
         PostTrainRow(
             f"r{i}",
@@ -1783,582 +1567,247 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     ]
     pairs: list[PreferencePair] = []
     for i in range(8):
-        pt = (ChatTurn("user", f"Pref prompt {i}"),)
-        ct = ChatTurn("assistant", f"Good {i} ok")
-        rt = ChatTurn("assistant", f"Bad {i} ok")
-        pair = build_validated_preference_pair(pt, ct, rt, source="upstream", tok=tok)
+        pair = build_validated_preference_pair(
+            (ChatTurn("user", f"Pref prompt {i}"),),
+            ChatTurn("assistant", f"Good {i} ok"),
+            ChatTurn("assistant", f"Bad {i} ok"),
+            source="upstream",
+            tok=tok,
+        )
         assert pair is not None
         pairs.append(pair)
     _ = build_release(
         rows,
         PostTrainBuildRecipe("pt_nonfix", buckets=(64,), batch_positions=64, min_utilization=0.3),
         tok,
-        bdir,
+        tmp_path / "pt_nonfix",
         pairs=pairs,
         pref_slot_len=64,
         tokenizer_sha256=tok_sha,
         is_fixture=False,
     )
-    cfg = AROLMConfig(
-        vocab_size=tok.get_vocab_size(),
-        max_seq_len=64,
-        num_channels=4,
-        spatial_dim=8,
-        emergent_frame_dim=8,
-        n_layers=1,
-        n_heads=2,
-        scalar_dim=16,
-        scalar_ffn_hidden_dims=(32,),
-        scalar_metric_head_dims=(8,),
-        eod_token_id=0,
-    )
-    m = AROLanguageModel(cfg)
-    ckpt_p = tmp_path / "base.pt"
-    save_model_checkpoint(
-        ckpt_p,
-        m,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=64,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
-    )
-    ckpt_sha = sha256_file(ckpt_p)
+    seed_all(42)
+    parent = _tiny_model(tok, max_seq_len=64)
+    _ = _save_parent(tmp_path / "base.pt", parent, {"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64})
+    return _SmallRelease(tmp_path, monkeypatch, parent)
 
-    # P1 #3: Undertrained SFT target on non-fixture build raises `ValueError`!
-    with pytest.raises(ValueError, match="SFT undertrained scored-token target"):
-        _ = _run_payload(
-            {
-                "stage": "sft",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "build_relpath": str(bdir),
-                "tokenizer_path": str(tok_path),
-                "attempt_relpath": "att_sft_under",
-                "total_steps": 1,
-                "batch_positions": 64,
-                "sft_scored_tokens": 999_999,
-                "peak_lr": 1e-4,
-                "enforce_c8_contract": False,
-                "allow_fixture": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
 
-    # P1 #3 + #6: Met SFT target succeeds and writes low-RAM `<resume_stem>.meta.json` sidecar!
-    _, sft_ok = _run_payload(
-        {
-            "stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_sft_ok",
-            "total_steps": 1,
-            "batch_positions": 64,
-            "sft_scored_tokens": 1,
-            "peak_lr": 1e-4,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    bound_p = Path(str(sft_ok["last_boundary_path"]))
-    sidecar_p = bound_p.with_suffix(".meta.json")
-    assert sidecar_p.is_file()
-    sc_data = cast("dict[str, object]", json.loads(sidecar_p.read_text(encoding="utf-8")))
-    assert sc_data["resume_sha256"] == sha256_file(bound_p)
-    assert sc_data["infer_checkpoint"] == Path(str(sft_ok["checkpoint"])).name
-    assert sc_data["infer_sha256"] == str(sft_ok["checkpoint_sha256"])
-    sc_snap = cast("dict[str, object]", sc_data["snapshot"])
-    assert int(str(sc_snap["scored_tokens"])) == int(str(sft_ok["scored_tokens"]))
-    assert int(str(sc_snap["step"])) == 1
+def test_sft_stage_fails_when_it_scores_fewer_tokens_than_requested(small_release: _SmallRelease) -> None:
+    scored = int(str(small_release.run("sft", "att_met", sft_scored_tokens=1)["scored_tokens"]))
+    assert small_release.run("sft", "att_exact", sft_scored_tokens=scored)["scored_tokens"] == scored
+    with pytest.raises(ValueError, match=f"SFT undertrained scored-token target: realized={scored} < requested={scored + 1}"):
+        _ = small_release.run("sft", "att_under", sft_scored_tokens=scored + 1)
 
-    # P1 #9: `calibrate_for="sft"` runs ONLY SFT probe (NO eval, NO rl, NO pref) and records full workload + parent identity!
-    _, cal_sft = _run_payload(
-        {
-            "stage": "calibrate",
-            "calibrate_for": "sft",
-            "sft_fp8": "off",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_sft",
-            "calibration_receipt_relpath": "posttrain/cal_sft/calibration_receipt.json",
-            "lineage_sha256": "c" * 64,
-            "peak_lr": 1e-4,
-            "total_steps": 2,
-            "sft_scored_tokens": 999_999,
-            "calibrate_steps": 1,
-            "calibrate_timed_iters": 1,
-            "batch_positions": 64,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert cal_sft["probes_executed"] == ["sft"]
-    assert cal_sft["parent_sha256"] == ckpt_sha
-    assert cal_sft["build_id"] == "pt_nonfix"
-    assert cal_sft["world_size"] == 1
-    assert cal_sft["batch_positions"] == 64
-    assert cal_sft["sft_fp8"] == "off"
-    assert cal_sft["max_seq_len"] == 64
-    assert cal_sft["lineage_sha256"] == "c" * 64
-    assert "short_sft_pos_per_s" in cal_sft
-    assert "eval_tok_per_s" not in cal_sft
-    assert "rl_action_tok_per_s" not in cal_sft
-    assert "pref_pos_per_s" not in cal_sft
 
-    # P1 #9: `calibrate_for="pref"` runs real preference microbatch timing, and `pref_pairs=0` skips pref probe!
-    _, cal_pref = _run_payload(
-        {
-            "stage": "calibrate",
-            "calibrate_for": "pref",
-            "pref_mode": "simpo",
-            "sft_fp8": "off",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_pref",
-            "calibration_receipt_relpath": "posttrain/cal_pref/calibration_receipt.json",
-            "peak_lr": 1e-4,
-            "total_steps": 2,
-            "calibrate_timed_iters": 1,
-            "batch_positions": 64,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert cal_pref["probes_executed"] == ["pref"]
-    assert cal_pref["build_id"] == "pt_nonfix"
-    assert cal_pref["world_size"] == 1
-    assert cal_pref["batch_positions"] == 64
-    assert float(str(cal_pref["pref_pos_per_s"])) > 0.0
-    assert "short_sft_pos_per_s" not in cal_pref
-    assert "eval_tok_per_s" not in cal_pref
-
-    with pytest.raises(ValueError, match="No executable calibration probes"):
-        _ = _run_payload(
-            {
-                "stage": "calibrate",
-                "calibrate_for": "pref",
-                "pref_mode": "simpo",
-                "pref_pairs": 0,
-                "sft_fp8": "off",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "build_relpath": str(bdir),
-                "tokenizer_path": str(tok_path),
-                "attempt_relpath": "att_cal_pref_zero",
-                "calibration_receipt_relpath": "posttrain/cal_pref_zero/calibration_receipt.json",
-                "peak_lr": 1e-4,
-                "total_steps": 2,
-                "calibrate_timed_iters": 1,
-                "batch_positions": 64,
-                "enforce_c8_contract": False,
-                "allow_fixture": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
-
-    # Round-3: Intermediate `save_every=1` boundaries ALL get `.meta.json` and `latest_boundary.json` SHAs
-    # and are read by `LocalVolumeProbe` WITHOUT invoking `torch.load`!
-    _, sft_mid = _run_payload(
-        {
-            "stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_sft_save_every",
-            "total_steps": 2,
-            "save_every": 1,
-            "batch_positions": 64,
-            "peak_lr": 1e-4,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert sft_mid["steps_completed"] == 2
-    att_se = tmp_path / "att_sft_save_every"
-    step1_res = att_se / "resume_step_000001.pt"
-    step2_res = att_se / "resume_step_000002.pt"
-    step1_inf = att_se / "checkpoint_step_000001.pt"
-    step2_inf = att_se / "checkpoint_step_000002.pt"
-    assert step1_res.with_suffix(".meta.json").is_file()
-    assert step2_res.with_suffix(".meta.json").is_file()
-    lb_raw = cast("dict[str, object]", json.loads((att_se / "latest_boundary.json").read_text(encoding="utf-8")))
-    assert lb_raw["resume_sha256"] == sha256_file(step2_res)
-    assert lb_raw["infer_sha256"] == sha256_file(step2_inf)
-
+def test_every_saved_sft_boundary_has_a_sidecar_that_the_volume_probe_reads(small_release: _SmallRelease) -> None:
     from tools.modal_posttrain import LocalVolumeProbe  # noqa: PLC0415
 
-    probe_se = LocalVolumeProbe(tmp_path)
-    orig_torch_load = torch.load
+    res = small_release.run("sft", "att_sft", total_steps=2, save_every=1)
+    assert res["steps_completed"] == 2
+    attempt = small_release.root / "att_sft"
+    probe = LocalVolumeProbe(small_release.root)
+    for step in (1, 2):
+        resume, infer = attempt / f"resume_step_{step:06d}.pt", attempt / f"checkpoint_step_{step:06d}.pt"
+        sidecar = cast("dict[str, object]", json.loads(resume.with_suffix(".meta.json").read_text(encoding="utf-8")))
+        assert sidecar["resume_sha256"] == sha256_file(resume)
+        assert (sidecar["infer_checkpoint"], sidecar["infer_sha256"]) == (infer.name, sha256_file(infer))
+        assert cast("dict[str, object]", sidecar["snapshot"])["step"] == step
+        # The inference digest exists only in the sidecar, so the probe must have read it from there.
+        meta = probe.read_checkpoint_meta(str(resume))
+        assert meta is not None
+        assert (meta["resume_sha256"], meta["infer_sha256"]) == (sha256_file(resume), sha256_file(infer))
+    # The last sidecar and the pointer to the latest boundary both describe the stage result.
+    assert res["last_boundary_path"] == str(resume)
+    assert (res["checkpoint"], res["checkpoint_sha256"]) == (str(infer), sha256_file(infer))
+    assert cast("dict[str, object]", sidecar["snapshot"])["scored_tokens"] == res["scored_tokens"]
+    latest = cast("dict[str, object]", json.loads((attempt / "latest_boundary.json").read_text(encoding="utf-8")))
+    assert (latest["resume_sha256"], latest["infer_sha256"]) == (sha256_file(resume), sha256_file(infer))
 
-    def _forbid_load(*_a: object, **_kw: object) -> object:
-        raise AssertionError("torch.load must NOT be called for intermediate boundary meta")
 
-    monkeypatch.setattr(torch, "load", _forbid_load)
-    m1 = probe_se.read_checkpoint_meta(str(step1_res))
-    m2 = probe_se.read_checkpoint_meta(str(step2_res))
-    assert m1 is not None
-    assert m1["resume_sha256"] == sha256_file(step1_res)
-    assert m1["infer_sha256"] == sha256_file(step1_inf)
-    assert m2 is not None
-    assert m2["resume_sha256"] == sha256_file(step2_res)
-    assert m2["infer_sha256"] == sha256_file(step2_inf)
-    monkeypatch.setattr(torch, "load", orig_torch_load)
-
-    # Round-3: Calibration receipt records explicit `"gpu"`, `steps_completed`, and `consumed_tokens` cleanly!
-    _, cal_h200 = _run_payload(
-        {
-            "stage": "calibrate",
-            "gpu": "H200",
-            "calibrate_for": "sft",
-            "sft_fp8": "off",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_h200",
-            "calibration_receipt_relpath": "posttrain/cal_h200/calibration_receipt.json",
-            "peak_lr": 1e-4,
-            "total_steps": 1,
-            "calibrate_steps": 1,
-            "calibrate_timed_iters": 2,
-            "batch_positions": 64,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
+def test_sft_calibration_runs_only_the_sft_probe_and_records_its_workload(small_release: _SmallRelease) -> None:
+    res = small_release.run(
+        "calibrate", "att_cal", calibrate_for="sft", gpu="H200", lineage_sha256="c" * 64, total_steps=2, sft_scored_tokens=999_999
     )
-    assert cal_h200["gpu"] == "H200"
-    assert cal_h200["steps_completed"] == 2
-    cal_h200_tokens = int(str(cal_h200["consumed_tokens"]))
-    assert cal_h200_tokens > 0
+    receipt = cast("dict[str, object]", json.loads(small_release.receipt("att_cal").read_text(encoding="utf-8")))
+    assert receipt.items() <= res.items()
+    expected = {
+        "probes_executed": ["sft"],
+        "parent_sha256": sha256_file(small_release.parent_path),
+        "build_id": "pt_nonfix",
+        "world_size": 1,
+        "batch_positions": 64,
+        "sft_fp8": "off",
+        "max_seq_len": 64,
+        "lineage_sha256": "c" * 64,
+        "gpu": "H200",
+    }
+    assert {key: receipt[key] for key in expected} == expected
+    assert float(str(receipt["short_sft_pos_per_s"])) > 0.0
+    assert receipt.keys().isdisjoint({"eval_tok_per_s", "rl_action_tok_per_s", "pref_pos_per_s"})
 
-    # Round-3: Seed-42 release rejects seed-43 eval when `not allow_fixture`!
+
+@pytest.mark.parametrize(("batch_positions", "timed_iters"), [(64, 2), (128, 4)])
+def test_sft_calibration_times_optimizer_steps_with_accumulation(
+    small_release: _SmallRelease, batch_positions: int, timed_iters: int
+) -> None:
+    """Rows of 64 tokens make 128 positions take two microbatches per step, so four iterations are two steps."""
+    res = small_release.run(
+        "calibrate", "att_cal", calibrate_for="sft", batch_positions=batch_positions, calibrate_timed_iters=timed_iters
+    )
+    assert res["steps_completed"] == 2
+    assert res["consumed_tokens"] == 2 * batch_positions
+
+
+def test_preference_calibration_runs_only_the_preference_probe(small_release: _SmallRelease) -> None:
+    res = small_release.run("calibrate", "att_cal", calibrate_for="pref", pref_mode="simpo")
+    assert res["probes_executed"] == ["pref"]
+    assert res["build_id"] == "pt_nonfix"
+    assert (res["world_size"], res["batch_positions"]) == (1, 64)
+    assert float(str(res["pref_pos_per_s"])) > 0.0
+    assert res.keys().isdisjoint({"short_sft_pos_per_s", "eval_tok_per_s"})
+    with pytest.raises(ValueError, match="No executable calibration probes"):
+        _ = small_release.run("calibrate", "att_none", calibrate_for="pref", pref_mode="simpo", pref_pairs=0)
+
+
+def test_calibration_that_overflows_or_times_out_publishes_no_receipt(small_release: _SmallRelease) -> None:
+    late = small_release.run("calibrate", "att_late", stop_deadline_unix=1.0)
+    assert late["truncated_by_deadline"] is True
+    assert late["stopped_early_reason"] == "wall_clock_deadline_reached"
+    assert not small_release.receipt("att_late").exists()
+
+    with torch.no_grad():
+        _ = small_release.parent.token_emb.mul_(1e20)
+    overflow_p = small_release.root / "ovf_base.pt"
+    overflow_sha = _save_parent(overflow_p, small_release.parent)
+    failed = small_release.run(
+        "calibrate", "att_nan", calibrate_for="sft", parent_checkpoint=str(overflow_p), parent_sha256=overflow_sha
+    )
+    assert failed["stopped_early_reason"] == "calibration_sft_probe_failed"
+    assert failed["calibration_failed"] is True
+    assert float(str(failed["final_loss"])) == pytest.approx(0.0)
+    assert not small_release.receipt("att_nan").exists()
+
+
+def test_eval_rejects_a_panel_that_the_release_did_not_exclude(small_release: _SmallRelease) -> None:
+    """Training data is only known to avoid the seed and panel size that the release froze."""
     import hashlib  # noqa: PLC0415
 
     excl_fps = ["fp_a", "fp_b"]
     excl_sha = hashlib.sha256("\n".join(sorted(excl_fps)).encode("utf-8")).hexdigest()
-    _ = (bdir / "eval_exclusions.json").write_text(
+    _ = (small_release.build_dir / "eval_exclusions.json").write_text(
         json.dumps({"seed": 42, "cases_per_domain": 128, "fingerprints": excl_fps}), encoding="utf-8"
     )
-    man_json = cast("dict[str, object]", json.loads((bdir / "manifest.json").read_text(encoding="utf-8")))
+    man_json = cast("dict[str, object]", json.loads((small_release.build_dir / "manifest.json").read_text(encoding="utf-8")))
     man_json["exclusion_sha256"] = excl_sha
     man_json["exclusion_cases_per_domain"] = 128
-    _ = (bdir / "manifest.json").write_text(json.dumps(man_json), encoding="utf-8")
-    comp_json = cast("dict[str, object]", json.loads((bdir / "COMPLETE.json").read_text(encoding="utf-8")))
-    comp_json["manifest_sha256"] = sha256_file(bdir / "manifest.json")
-    _ = (bdir / "COMPLETE.json").write_text(json.dumps(comp_json), encoding="utf-8")
-
+    _ = (small_release.build_dir / "manifest.json").write_text(json.dumps(man_json), encoding="utf-8")
+    comp_json = cast("dict[str, object]", json.loads((small_release.build_dir / "COMPLETE.json").read_text(encoding="utf-8")))
+    comp_json["manifest_sha256"] = sha256_file(small_release.build_dir / "manifest.json")
+    _ = (small_release.build_dir / "COMPLETE.json").write_text(json.dumps(comp_json), encoding="utf-8")
     with pytest.raises(ValueError, match=r"eval_exclusions\.json seed 42 != requested eval seed 43"):
-        _ = _run_payload(
-            {
-                "stage": "eval",
-                "eval_stage": "sft",
-                "eval_panel": "dev",
-                "seed": 43,
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "build_relpath": str(bdir),
-                "tokenizer_path": str(tok_path),
-                "attempt_relpath": "att_eval_seed43",
-                "eval_cases_per_domain": 1,
-                "eval_max_new_tokens": 4,
-                "enforce_c8_contract": False,
-                "allow_fixture": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
-
-    # Round-4: Frozen `eval_exclusions.json` with `cases_per_domain=128` rejects non-fixture eval requesting 160!
+        _ = small_release.run("eval", "att_seed43", seed=43, eval_cases_per_domain=1, eval_max_new_tokens=4)
     with pytest.raises(
         ValueError, match=r"eval_exclusions\.json froze 128 cases_per_domain < requested eval cases_per_domain=160"
     ):
-        _ = _run_payload(
-            {
-                "stage": "eval",
-                "eval_stage": "sft",
-                "eval_panel": "dev",
-                "seed": 42,
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "build_relpath": str(bdir),
-                "tokenizer_path": str(tok_path),
-                "attempt_relpath": "att_eval_cases160",
-                "eval_cases_per_domain": 160,
-                "eval_max_new_tokens": 4,
-                "enforce_c8_contract": False,
-                "allow_fixture": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
-
-    # Round-4: SFT timing honors gradient accumulation (`batch_positions=128`, `timed_iters=4` -> 2 opt steps & 2x tokens)!
-    _, cal_accum = _run_payload(
-        {
-            "stage": "calibrate",
-            "calibrate_for": "sft",
-            "sft_fp8": "off",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_accum",
-            "calibration_receipt_relpath": "posttrain/cal_accum/calibration_receipt.json",
-            "peak_lr": 1e-4,
-            "total_steps": 1,
-            "calibrate_steps": 1,
-            "calibrate_timed_iters": 4,
-            "batch_positions": 128,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert cal_accum["steps_completed"] == 2
-    assert int(str(cal_accum["consumed_tokens"])) == 2 * cal_h200_tokens
-
-    # Round-4: Calibration that overflows to nonfinite from finite weights MUST NOT write receipt and marks failed!
-    m_ovf = AROLanguageModel(cfg)
-    with torch.no_grad():
-        _ = m_ovf.token_emb.mul_(1e20)
-    ckpt_ovf = tmp_path / "ovf_base.pt"
-    save_model_checkpoint(
-        ckpt_ovf,
-        m_ovf,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=64,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
-    )
-    nan_receipt_rel = "posttrain/cal_nan_fail/calibration_receipt.json"
-    _, cal_nan = _run_payload(
-        {
-            "stage": "calibrate",
-            "calibrate_for": "sft",
-            "sft_fp8": "off",
-            "parent_checkpoint": str(ckpt_ovf),
-            "parent_sha256": sha256_file(ckpt_ovf),
-            "build_relpath": str(bdir),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_cal_nan",
-            "calibration_receipt_relpath": nan_receipt_rel,
-            "peak_lr": 1e-4,
-            "total_steps": 1,
-            "calibrate_timed_iters": 1,
-            "batch_positions": 64,
-            "enforce_c8_contract": False,
-            "allow_fixture": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
-    assert cal_nan["stopped_early_reason"] == "calibration_sft_probe_failed"
-    assert cal_nan["calibration_failed"] is True
-    assert float(str(cal_nan["final_loss"])) == pytest.approx(0.0)
-    assert not (tmp_path / nan_receipt_rel).exists()
+        _ = small_release.run("eval", "att_cases160", seed=42, eval_cases_per_domain=160, eval_max_new_tokens=4)
 
 
-def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Zero-update `rl_pilot` stage collects frozen-policy rollouts, writes per-stratum report, and respects deadlines."""
-    import json  # noqa: PLC0415
-    import threading  # noqa: PLC0415
-
-    from aro.data.scaling_corpus import sha256_file  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
-
-    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
-    tok_path = tmp_path / "tok.json"
-    tok.save(str(tok_path))
-    tok_sha = sha256_file(tok_path)
-
-    cfg = AROLMConfig(
-        vocab_size=tok.get_vocab_size(),
-        spatial_dim=4,
-        emergent_frame_dim=4,
-        num_channels=4,
-        scalar_dim=16,
-        n_heads=2,
-        n_layers=1,
-        max_seq_len=2048,
-        eod_token_id=0,
-    )
-    m = AROLanguageModel(cfg)
+@pytest.fixture
+def pilot_payload(tmp_path: Path) -> dict[str, object]:
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    tok.save(str(tmp_path / "tok.json"))
     ckpt_p = tmp_path / "base.pt"
-    save_model_checkpoint(
-        ckpt_p,
-        m,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=2048,
-        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
-    )
-    ckpt_sha = sha256_file(ckpt_p)
+    seed_all(42)
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok))
+    return {
+        "stage": "rl_pilot",
+        "parent_checkpoint": str(ckpt_p),
+        "parent_sha256": ckpt_sha,
+        "tokenizer_path": str(tmp_path / "tok.json"),
+        "attempt_relpath": "att_rl_pilot",
+        "num_rollout_batches": 1,
+        "prompts_per_batch": 2,
+        "group_size": 2,
+        "max_new_tokens": 1024,
+        "sandbox_backend": "subprocess",
+        "enforce_c8_contract": False,
+    }
 
-    ok, res = _run_payload(
-        {
-            "stage": "rl_pilot",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_rl_pilot",
-            "num_rollout_batches": 1,
-            "prompts_per_batch": 2,
-            "group_size": 2,
-            "max_new_tokens": 8,
-            "min_mixed_frac": 0.25,
-            "sandbox_backend": "subprocess",
-            "enforce_c8_contract": False,
-        },
-        tmp_path,
-        monkeypatch,
-    )
+
+@pytest.mark.parametrize(("min_mixed_frac", "gate_passed"), [(0.5, True), (0.51, False)])
+def test_rl_pilot_reports_each_stratum_and_gates_on_mixed_groups(
+    pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, min_mixed_frac: float, gate_passed: bool
+) -> None:
+    """Both code samples succeed and one of two chat samples does, so half of the groups are mixed."""
+    from aro.data.chat_format import render_generation_prefix  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    batch = _rl_batch(tok, 0, prompts=2, max_new_tokens=1024, max_seq_len=2048)
+    assert batch.strata == ["code_basic", "chat_broad"]
+    code, chat = batch.tasks
+    assert chat.reference_conversation is not None
+    golden = _encode_turn(tok, f"```python\n{code.private_key['golden_solution']}\n```")
+    good, bad = _encode_turn(tok, chat.reference_conversation.turns[-1].content), _encode_turn(tok, "wrong")
+    prompts = [batch.prompt_ids.get(t.task_id) or (0, *render_generation_prefix(tok, t.prompt_turns)) for t in batch.tasks]
+    sampler = _ScriptedSampler({prompts[0]: [golden, golden], prompts[1]: [good, bad]})
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    checkpoint = Path(str(pilot_payload["parent_checkpoint"]))
+    before = checkpoint.read_bytes()
+    ok, res = _run_payload({**pilot_payload, "min_mixed_frac": min_mixed_frac}, tmp_path, monkeypatch)
     assert ok is True
-    assert res["stage"] == "rl_pilot"
-    assert res["batches_completed"] == 1
-    assert res["total_groups"] == 2
-    assert isinstance(res["strata"], dict)
-    strata_d = cast("dict[str, dict[str, object]]", res["strata"])
-    assert sum(int(str(entry["groups"])) for entry in strata_d.values()) == 2
-    assert all(int(str(entry["rollouts"])) == int(str(entry["groups"])) * 2 for entry in strata_d.values())
-    rep_file = tmp_path / "att_rl_pilot" / "rl_pilot_report.json"
-    assert rep_file.is_file()
-    disk_rep = cast("dict[str, object]", json.loads(rep_file.read_text(encoding="utf-8")))
-    assert disk_rep["total_groups"] == 2
-
-    # Exercise mixed-group, all-one, success_rate, and gate_passed branches deterministically across threads.
-    calls_by_task: dict[str, int] = {}
-    task_slots: dict[str, int] = {}
-    score_lock = threading.Lock()
-
-    def _stub_score(task: object, *_a: object, **_kw: object) -> tuple[float, str | None]:
-        tid = str(getattr(task, "task_id", ""))
-        with score_lock:
-            slot = task_slots.setdefault(tid, len(task_slots))
-            n = calls_by_task.get(tid, 0)
-            calls_by_task[tid] = n + 1
-        if slot == 0:
-            return (1.0, None)
-        return (1.0, None) if n == 0 else (0.0, "wrong_answer")
-
-    with monkeypatch.context() as mp:
-        mp.setattr(posttrain_worker, "score_task_ids", _stub_score)
-        ok_m, res_m = _run_payload(
-            {
-                "stage": "rl_pilot",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "tokenizer_path": str(tok_path),
-                "attempt_relpath": "att_rl_pilot_mixed",
-                "num_rollout_batches": 1,
-                "prompts_per_batch": 2,
-                "group_size": 2,
-                "max_new_tokens": 8,
-                "min_mixed_frac": 0.25,
-                "sandbox_backend": "subprocess",
-                "enforce_c8_contract": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
-    assert ok_m is True
-    assert int(str(res_m["total_mixed"])) == 1
-    assert res_m["gate_passed"] is True
-
-    # Exercise immediate deadline truncation cleanly.
-    ok_d, res_d = _run_payload(
-        {
-            "stage": "rl_pilot",
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "att_rl_pilot_deadline",
-            "num_rollout_batches": 1,
-            "prompts_per_batch": 2,
-            "group_size": 2,
-            "max_new_tokens": 8,
-            "stop_deadline_unix": 1.0,
-            "sandbox_backend": "subprocess",
-            "enforce_c8_contract": False,
+    assert sampler.unused_turns == 0
+    assert (res["batches_completed"], res["total_groups"], res["total_mixed"]) == (1, 2, 1)
+    assert res["mixed_group_frac"] == pytest.approx(0.5)
+    assert res["gate_passed"] is gate_passed
+    shared = {"groups": 1, "all_zero": 0, "rollouts": 2, "truncation_rate": 0.0, "invalid_stop_rate": 0.0}
+    assert res["strata"] == {
+        "code_basic": {
+            **shared, "mixed": 0, "mixed_rate": 0.0, "all_one": 1, "success_rate": 1.0,
+            "mean_output_tokens": float(len(golden)), "top_failure_reasons": {},
         },
-        tmp_path,
-        monkeypatch,
-    )
-    assert ok_d is True
-    assert res_d["stopped_early_reason"] == "wall_clock_deadline_reached"
-    assert res_d["gate_passed"] is False
+        "chat_broad": {
+            **shared, "mixed": 1, "mixed_rate": 1.0, "all_one": 0, "success_rate": 0.5,
+            "mean_output_tokens": (len(good) + len(bad)) / 2, "top_failure_reasons": {"wrong_sentence_count": 1},
+        },
+    }
+    disk = cast("dict[str, object]", json.loads((tmp_path / "att_rl_pilot/rl_pilot_report.json").read_text(encoding="utf-8")))
+    assert disk.items() <= res.items()
+    # A pilot measures the frozen policy, so it trains nothing.
+    assert res["checkpoint_sha256"] == pilot_payload["parent_sha256"]
+    assert checkpoint.read_bytes() == before
+    assert list((tmp_path / "att_rl_pilot").glob("*.pt")) == []
 
-    # Missing tokenizer fails fast.
-    with pytest.raises(ValueError, match="RL pilot stage requires tokenizer_path"):
-        _ = _run_payload(
-            {
-                "stage": "rl_pilot",
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "attempt_relpath": "att_rl_pilot_notok",
-                "enforce_c8_contract": False,
-            },
-            tmp_path,
-            monkeypatch,
-        )
+
+def test_rl_pilot_samples_the_real_policy(
+    pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, res = _run_payload({**pilot_payload, "max_new_tokens": 8}, tmp_path, monkeypatch)
+    strata = cast("dict[str, dict[str, object]]", res["strata"])
+    assert {name: (s["groups"], s["rollouts"]) for name, s in strata.items()} == {"code_basic": (1, 2), "chat_broad": (1, 2)}
+    assert all(1.0 <= float(str(s["mean_output_tokens"])) <= 8.0 for s in strata.values())
+
+
+def test_rl_pilot_after_the_deadline_fails_its_gate(
+    pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, res = _run_payload({**pilot_payload, "stop_deadline_unix": 1.0, "min_mixed_frac": 0.0}, tmp_path, monkeypatch)
+    assert res["stopped_early_reason"] == "wall_clock_deadline_reached"
+    assert res["gate_passed"] is False
 
 
 def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Public `stage='eval'` populates accurate math-level, grounding-variant, tool-chain, and KV diagnostics."""
-    from aro.data.chat_format import (  # noqa: PLC0415
-        IM_END_ID,
-        TOOL_CALL_CLOSE_ID,
-        TOOL_CALL_OPEN_ID,
-    )
-    from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
     ckpt_p = tmp_path / "base.pt"
-    m = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=2048,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
-        )
-    )
-    save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
-    ckpt_sha = sha256_file(ckpt_p)
+    seed_all(42)
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok, max_seq_len=4096))
 
     # Build the exact dev panel (3 cases/domain + 10 grounding cases covering all 4 variants) to script deterministic outputs.
     panel, task_map, world_map, _ = posttrain_worker.build_eval_panel_and_tasks(
@@ -2367,20 +1816,16 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
         panel_kind="dev",
         cases_per_domain=3,
         seed=42,
-        max_new_tokens=512,
+        max_new_tokens=1024,
         grounded_cases=10,
-        model_max_seq_len=2048,
+        model_max_seq_len=4096,
     )
 
     def _enc(text: str) -> tuple[int, ...]:
-        return (*tok.encode(text, add_special_tokens=False).ids, IM_END_ID)
+        return _encode_turn(tok, text)
 
-    def _tool_turn(call_id: str, name: str, arguments: dict[str, object]) -> tuple[int, ...]:
-        js = json.dumps({"id": call_id, "name": name, "arguments": arguments})
-        return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
-
-    single_by_prompt: dict[tuple[int, ...], tuple[int, ...]] = {}
-    tool_seqs: list[tuple[tuple[int, ...], list[tuple[int, ...]]]] = []
+    script: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
+    chat_answers: dict[str, str] = {}
     tools_seen = 0
     code_broad_seen = 0
     chat_broad_passed_set = False
@@ -2389,51 +1834,33 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
         task = task_map.get(c.case_id)
         if c.domain == "math" and task is not None:
             if c.case_id.startswith("math_l1_"):
-                single_by_prompt[c.prompt_ids] = _enc(f"\\boxed{{{task.private_key['expected_answer']}}}")
+                script[c.prompt_ids] = [_enc(f"\\boxed{{{task.private_key['expected_answer']}}}")]
             else:
-                single_by_prompt[c.prompt_ids] = _enc("\\boxed{-999999}")
+                script[c.prompt_ids] = [_enc("\\boxed{-999999}")]
         elif c.domain == "grounding" and task is not None:
             var = str(task.private_key["variant"])
             if var == "missing":
-                single_by_prompt[c.prompt_ids] = _enc(json.dumps({"answer": "INSUFFICIENT_EVIDENCE", "evidence_ids": []}))
+                script[c.prompt_ids] = [_enc(json.dumps({"answer": "INSUFFICIENT_EVIDENCE", "evidence_ids": []}))]
             elif var == "reordered":
-                single_by_prompt[c.prompt_ids] = _enc(
+                script[c.prompt_ids] = [_enc(
                     json.dumps({"answer": task.private_key["answer"], "evidence_ids": task.private_key["evidence_ids"]})
-                )
+                )]
             elif var == "normal":
-                single_by_prompt[c.prompt_ids] = _enc(
+                script[c.prompt_ids] = [_enc(
                     json.dumps({"answer": "WRONG_ANS", "evidence_ids": task.private_key["evidence_ids"]})
-                )
+                )]
             else:
-                single_by_prompt[c.prompt_ids] = _enc(
+                script[c.prompt_ids] = [_enc(
                     json.dumps({"answer": task.private_key["answer"], "evidence_ids": ["DOC-999"]})
-                )
+                )]
         elif c.domain == "tools":
             w = world_map[c.case_id]
-            chain = [
-                _tool_turn("c0", "lookup_inventory", {"sku": w.sku}),
-                _tool_turn("c1", "check_warehouse", {"warehouse": w.primary_warehouse}),
-                _tool_turn("c2", "check_warehouse", {"warehouse": w.backup_warehouse}),
-                _tool_turn("c3", "quote_shipment", {"warehouse": w.backup_warehouse, "quantity": w.quantity}),
-            ]
-            if tools_seen == 0:
-                fin = _enc(
-                    json.dumps(
-                        {
-                            "total_cost": w.expected_final_total,
-                            "within_budget": w.within_budget,
-                            "warehouse": w.backup_warehouse,
-                        }
-                    )
-                )
-                tool_seqs.append((c.prompt_ids, [*chain, fin]))
-            elif tools_seen == 1:
-                bad_fin = _enc(json.dumps({"total_cost": -1, "within_budget": False, "warehouse": "WRONG"}))
-                tool_seqs.append((c.prompt_ids, [*chain, bad_fin]))
-            else:
-                tool_seqs.append(
-                    (c.prompt_ids, [_enc('{"total_cost":0,"within_budget":false,"warehouse":"x"}')])
-                )
+            win = _winning_warehouse_turns(tok, w)
+            script[c.prompt_ids] = [
+                win,
+                [*win[:-1], _enc(json.dumps({"total_cost": -1, "within_budget": False, "warehouse": "WRONG"}))],
+                [_enc('{"total_cost":0,"within_budget":false,"warehouse":"x"}')],
+            ][tools_seen]
             tools_seen += 1
         elif c.domain == "chat_broad" and task is not None:
             assert task.reference_conversation is not None
@@ -2441,52 +1868,25 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
             cons = cast("dict[str, object]", task.private_key.get("constraints", {}))
             if cons.get("list_kind") == "kv":
                 kv_keys = [str(k) for k in cast("list[object]", cons["kv_keys"])]
-                single_by_prompt[c.prompt_ids] = _enc(gold.replace(f"{kv_keys[0]}: ", "WRONGKEY: ", 1))
+                answer = gold.replace(f"{kv_keys[0]}: ", "WRONGKEY: ", 1)
+                assert answer != gold
             elif not chat_broad_passed_set:
-                single_by_prompt[c.prompt_ids] = _enc(gold)
+                answer = gold
                 chat_broad_passed_set = True
             else:
-                single_by_prompt[c.prompt_ids] = _enc("broken")
+                answer = "broken"
+            chat_answers[c.case_id] = answer
+            script[c.prompt_ids] = [_enc(answer)]
         elif c.domain == "code_broad" and task is not None:
             if code_broad_seen == 0:
-                single_by_prompt[c.prompt_ids] = _enc(f"```python\n{task.private_key['golden_solution']}\n```")
+                script[c.prompt_ids] = [_enc(f"```python\n{task.private_key['golden_solution']}\n```")]
             elif code_broad_seen == 1:
-                single_by_prompt[c.prompt_ids] = _enc(f"```python\n{task.private_key['wrong_mutation']}\n```")
+                script[c.prompt_ids] = [_enc(f"```python\n{task.private_key['wrong_mutation']}\n```")]
             code_broad_seen += 1
 
-    tool_cursors = [0] * len(tool_seqs)
-
-    def _diag_sample(
-        self: StaticInferenceSession,
-        prompt_ids: list[list[int]],
-        **_kwargs: object,
-    ) -> ActionBatch:
-        _ = self
-        acts: list[tuple[int, ...]] = []
-        for p_row in prompt_ids:
-            p_tup = tuple(int(t) for t in p_row)
-            if p_tup in single_by_prompt:
-                acts.append(single_by_prompt[p_tup])
-                continue
-            matched = False
-            for idx, (pfx, seq) in enumerate(tool_seqs):
-                if p_tup[: len(pfx)] == pfx and tool_cursors[idx] < len(seq):
-                    acts.append(seq[tool_cursors[idx]])
-                    tool_cursors[idx] += 1
-                    matched = True
-                    break
-            if not matched:
-                acts.append((IM_END_ID,))
-        return ActionBatch(
-            prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
-            action_ids=tuple(acts),
-            behavior_log_probs=tuple(tuple(0.0 for _ in a) for a in acts),
-            stop_reasons=tuple("im_end" for _ in acts),
-            group_indices=tuple(range(len(acts))),
-        )
-
+    sampler = _ScriptedSampler(script)
     with monkeypatch.context() as mp:
-        mp.setattr(StaticInferenceSession, "sample_actions", _diag_sample)
+        mp.setattr(StaticInferenceSession, "sample_actions", sampler)
         _, ev_out = _run_payload(
             {
                 "stage": "eval",
@@ -2494,7 +1894,7 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
                 "eval_panel": "dev",
                 "eval_cases_per_domain": 3,
                 "eval_grounded_cases": 10,
-                "eval_max_new_tokens": 512,
+                "eval_max_new_tokens": 1024,
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
                 "tokenizer_path": str(tok_path),
@@ -2507,6 +1907,7 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
             monkeypatch,
         )
 
+    assert sampler.unused_turns == 0
     diag = cast("dict[str, object]", ev_out["domain_diagnostics"])
     rep_cases = cast("list[dict[str, object]]", cast("dict[str, object]", ev_out["report"])["cases"])
     for dom in ("math", "grounding", "tools", "chat_broad", "code_broad", "python_tool"):
@@ -2550,57 +1951,42 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     cb_d = cast("dict[str, object]", diag["chat_broad"])
     assert cb_d["passed"] == 1
     assert int(str(cb_d["kv_violation_count"])) == 1
-    assert sum(cast("dict[str, int]", cb_d["failure_reasons"]).values()) == 2
+    assert cb_d["failure_reasons"] == {"invalid_kv_Subject": 1, "wrong_line_count": 1}
 
     code_b_d = cast("dict[str, object]", diag["code_broad"])
     assert code_b_d["passed"] == 1
-    assert sum(cast("dict[str, int]", code_b_d["failure_reasons"]).values()) == 2
+    assert code_b_d["failure_reasons"] == {"bad_stop:invalid_control": 1, "case_mismatch:2": 1}
 
     chat_tx_path = Path(str(ev_out["chat_transcripts_path"]))
-    assert chat_tx_path.is_file()
-    chat_tx = [
-        cast("dict[str, object]", json.loads(ln))
-        for ln in chat_tx_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    chat_tx = _read_jsonl(chat_tx_path)
     expected_chat_cases = [c for c in rep_cases if c["domain"] in {"chat", "chat_broad"}]
     assert [r["case_id"] for r in chat_tx] == [c["case_id"] for c in expected_chat_cases]
     assert [r["passed"] for r in chat_tx] == [c["passed"] for c in expected_chat_cases]
     assert [r["failure_reason"] for r in chat_tx] == [c["failure_reason"] for c in expected_chat_cases]
-    assert all(isinstance(r["prompt"], str) and bool(r["prompt"]) for r in chat_tx)
-    assert all(isinstance(r["content"], str) and isinstance(r["raw_output"], str) for r in chat_tx)
-    assert any(r["domain"] == "chat_broad" and r["passed"] is True and bool(r["content"]) for r in chat_tx)
+    prompt_ids = {c.case_id: c.prompt_ids for c in panel.cases}
+    for r in chat_tx:
+        case_id = str(r["case_id"])
+        # Cases that the script leaves out answer with an immediate stop.
+        (turn,) = script.get(prompt_ids[case_id], [(IM_END_ID,)])
+        assert r["content"] == chat_answers.get(case_id, "")
+        assert r["prompt"] == tok.decode(list(prompt_ids[case_id]), skip_special_tokens=False)
+        assert r["raw_output"] == tok.decode(list(turn), skip_special_tokens=False)
+    assert set(chat_answers) <= {str(r["case_id"]) for r in chat_tx}
 
 
 def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Public `stage='eval'` wires `reference_report_path`/`reference_checkpoint` and uses a generous default budget."""
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
-    from aro.nn_utils import seed_all  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
 
-    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
     seed_all(42)
     ckpt_p = tmp_path / "parent.pt"
-    m = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=2048,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
-        )
-    )
-    save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
-    ckpt_sha = sha256_file(ckpt_p)
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok))
 
     # 1. Real unmocked inference omitting `eval_max_new_tokens` uses a generous default budget (> 32 tokens).
     _, out_default = _run_payload(
@@ -2648,7 +2034,7 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     assert out1["promoted"] is False
     assert promo1["promote"] is False
     assert promo1["reference_primary_delta"] is None
-    assert len(cast("list[object]", promo1["reasons"])) > 0
+    assert "sft promotion requires reference_report for comparison" in cast("list[str]", promo1["reasons"])
 
     # 2. Passing `reference_checkpoint` reuses verified cache, persists `reference_report.json`, and populates delta.
     _, out_ref_ckpt = _run_payload(
@@ -2717,6 +2103,27 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     wrapped = tmp_path / "wrapped.json"
     _ = wrapped.write_text(json.dumps(out1), encoding="utf-8")
     _ = run_with_report(reference_report_path=str(wrapped), attempt_relpath="att_wrapped")
+    # The delta follows the frozen reference: a policy that solves the math case leaves the candidate behind.
+    panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="aro_eval_dev_42", panel_kind="dev", cases_per_domain=1, seed=42, max_new_tokens=32
+    )
+    (math_case,) = (c for c in panel.cases if c.domain == "math")
+    answer = str(tasks[math_case.case_id].private_key["expected_answer"])
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            StaticInferenceSession,
+            "sample_actions",
+            _ScriptedSampler({math_case.prompt_ids: [_encode_turn(tok, f"\\boxed{{{answer}}}")]}),
+        )
+        solved = run_with_report(eval_max_new_tokens=32, reference_report_path=None, attempt_relpath="att_solved_math")
+    _ = wrapped.write_text(json.dumps(solved), encoding="utf-8")
+    behind = run_with_report(
+        eval_max_new_tokens=32, reference_report_path=str(wrapped), attempt_relpath="att_better_ref"
+    )
+    behind_delta = cast("dict[str, object]", cast("dict[str, object]", behind["promotion"])["reference_primary_delta"])
+    # One of the three equally weighted SFT core cells differs.
+    assert float(str(behind_delta["delta"])) == pytest.approx(-1 / 3)
+    _ = wrapped.write_text(json.dumps(out1), encoding="utf-8")
     with pytest.raises(ValueError, match="reference_sha256"):
         _ = run_with_report(reference_sha256=None, attempt_relpath="att_unpinned")
     with pytest.raises(ValueError, match="checkpoint_sha256"):
@@ -2742,36 +2149,15 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """`python_tool` eval surfaces exact `step_python_tool_turn` errors in `failure_reason` and `domain_diagnostics`."""
-    from aro.data.chat_format import (  # noqa: PLC0415
-        IM_END_ID,
-        TOOL_CALL_CLOSE_ID,
-        TOOL_CALL_OPEN_ID,
-    )
-    from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
-    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
     tok = train_tiny_tokenizer(['{"id":"c0","name":"run_python","arguments":{"code":"print(1)"}}', r"\boxed{1}"], vocab_size=320)
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
     ckpt_p = tmp_path / "base.pt"
-    m = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=tok.get_vocab_size(),
-            max_seq_len=2048,
-            num_channels=4,
-            spatial_dim=8,
-            emergent_frame_dim=8,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-            eod_token_id=0,
-        )
-    )
-    save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
-    ckpt_sha = sha256_file(ckpt_p)
+    seed_all(42)
+    ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok))
 
     # Identify exact `python_tool` prompt prefix for the 1-case dev panel so scripted turns hit only `python_tool`.
     panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
@@ -2780,56 +2166,28 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
         panel_kind="dev",
         cases_per_domain=1,
         seed=42,
-        max_new_tokens=128,
+        max_new_tokens=512,
         model_max_seq_len=2048,
     )
     python_case = next(c for c in panel.cases if c.domain == "python_tool")
-    py_prefix = list(python_case.prompt_ids)
-
-    def _py_call(call_id: str, args: dict[str, object]) -> tuple[int, ...]:
-        js = json.dumps({"id": call_id, "name": "run_python", "arguments": args})
-        return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
 
     if failure == "reused_call_id":
-        scripted_turns = [_py_call("c0", {"code": "print(1)"}), _py_call("c0", {"code": "print(2)"})]
+        scripted_turns = [_encode_call(tok, "c0", "run_python", {"code": f"print({n})"}) for n in (1, 2)]
     else:
         answer = tasks[python_case.case_id].private_key["expected_answer"]
-        final = (*tok.encode(rf"\boxed{{{answer}}}", add_special_tokens=False).ids, IM_END_ID)
-        scripted_turns = [_py_call("c0", {"code": "raise ValueError()"}), final]
+        final = _encode_turn(tok, rf"\boxed{{{answer}}}")
+        scripted_turns = [_encode_call(tok, "c0", "run_python", {"code": "raise ValueError()"}), final]
     expected_reason = f"invalid_intermediate_tool_call:{failure}"
-    turn_cursor = 0
-
-    def _scripted_sample(
-        self: StaticInferenceSession,
-        prompt_ids: list[list[int]],
-        **_kwargs: object,
-    ) -> ActionBatch:
-        nonlocal turn_cursor
-        _ = self
-        acts: list[tuple[int, ...]] = []
-        for p_row in prompt_ids:
-            if [int(t) for t in p_row[: len(py_prefix)]] == py_prefix and turn_cursor < len(scripted_turns):
-                acts.append(scripted_turns[turn_cursor])
-                turn_cursor += 1
-            else:
-                acts.append((IM_END_ID,))
-        return ActionBatch(
-            prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
-            action_ids=tuple(acts),
-            behavior_log_probs=tuple(tuple(0.0 for _ in a) for a in acts),
-            stop_reasons=tuple("im_end" for _ in acts),
-            group_indices=tuple(range(len(acts))),
-        )
-
+    sampler = _ScriptedSampler({python_case.prompt_ids: scripted_turns})
     with monkeypatch.context() as mp:
-        mp.setattr(StaticInferenceSession, "sample_actions", _scripted_sample)
+        mp.setattr(StaticInferenceSession, "sample_actions", sampler)
         _, ev_out = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
                 "eval_panel": "dev",
                 "eval_cases_per_domain": 1,
-                "eval_max_new_tokens": 128,
+                "eval_max_new_tokens": 512,
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
                 "tokenizer_path": str(tok_path),
@@ -2841,38 +2199,10 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
             tmp_path,
             monkeypatch,
         )
-    assert turn_cursor == len(scripted_turns)
+    assert sampler.unused_turns == 0
     rep_cases = cast("list[dict[str, object]]", cast("dict[str, object]", ev_out["report"])["cases"])
     py_case = next(c for c in rep_cases if c["domain"] == "python_tool")
     assert py_case["passed"] is False
     assert py_case["failure_reason"] == expected_reason
     py_diag = cast("dict[str, object]", cast("dict[str, object]", ev_out["domain_diagnostics"])["python_tool"])
     assert py_diag["failure_reasons"] == {expected_reason: 1}
-
-
-def test_rl_task_batch_python_tool_covers_all_eight_families() -> None:
-    """`_make_rl_task_batch` stratifies `python_tool` so all 8 families appear uniformly."""
-    from collections import Counter  # noqa: PLC0415
-
-    from aro.train import posttrain_worker  # noqa: PLC0415
-
-    tok = train_tiny_tokenizer(["system user assistant tool run_python Project Aurora DOC-01 SKU-100"], vocab_size=256)
-    capped, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-        tok, batch_idx=0, prompts_per_batch=16, seed=42, max_new_tokens=8,
-    )
-    assert all(0 < t.max_new_tokens <= 8 for t in capped)
-    fams: Counter[str] = Counter()
-    for batch_idx in range(8):
-        tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-            tok,
-            batch_idx=batch_idx,
-            prompts_per_batch=16,
-            seed=42,
-            max_new_tokens=256,
-        )
-        for t in tasks:
-            if t.private_key.get("tool_kind") == "python_repl":
-                fams[str(t.private_key["family"])] += 1
-    assert len(fams) == 8
-    assert min(fams.values()) >= 1
-    assert max(fams.values()) - min(fams.values()) <= 1

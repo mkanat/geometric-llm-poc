@@ -449,6 +449,7 @@ py_test(
     srcs = ["test_posttrain_runner.py"],
     deps = [
         "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/train:distributed",
         "//src/aro/train:posttrain_config",
@@ -503,6 +504,7 @@ py_test(
         "//tools:modal_posttrain",
         "@pypi//numpy",
         "@pypi//pytest",
+        "@pypi//tokenizers",
         "@pypi//torch",
     ],
 )

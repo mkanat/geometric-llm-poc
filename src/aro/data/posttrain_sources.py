@@ -1705,12 +1705,15 @@ def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str,
         return None
 
 
+_SANDBOX_INFRA_EXIT = 99
+
 _BATCH_TEST_RUNNER_SRC = """
-import contextlib, json, os, pwd, random, resource, select, signal, sys, time
+import contextlib, ctypes, errno, json, os, platform, pwd, random, resource, select, signal, struct, sys, time
 
 seed = int(os.environ.pop("PYTHONHASHSEED"))
 
 PASS_EXIT = 42
+INFRA_EXIT = 99
 WALL_TIMEOUT = 124
 PER_ITEM_TIMEOUT_S = 1.0
 MAX_WORKERS = 4
@@ -1727,11 +1730,214 @@ results = [False] * len(items)
 
 nobody_uid = None
 nobody_gid = None
-if hasattr(os, "geteuid") and os.geteuid() == 0:
-    with contextlib.suppress(KeyError):
-        pw = pwd.getpwnam("nobody")
-        nobody_uid = pw.pw_uid
-        nobody_gid = pw.pw_gid
+with contextlib.suppress(KeyError):
+    pw = pwd.getpwnam("nobody")
+    nobody_uid = pw.pw_uid
+    nobody_gid = pw.pw_gid
+
+drop_to_nobody = hasattr(os, "geteuid") and os.geteuid() == 0
+if drop_to_nobody and (nobody_uid is None or nobody_gid is None):
+    os._exit(INFRA_EXIT)
+
+def _ro_stdlib_dirs():
+    dirs = []
+    for p in (
+        sys.base_prefix,
+        sys.base_exec_prefix,
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/share/zoneinfo",
+    ):
+        if p and os.path.isdir(p):
+            rp = os.path.realpath(p)
+            if rp not in dirs:
+                dirs.append(rp)
+    return tuple(dirs)
+
+_ALLOWED_RO_DIRS = _ro_stdlib_dirs()
+_BLOCKED_AUDIT_EVENTS = frozenset({
+    "ctypes.dlopen",
+    "ctypes.dlsym",
+    "os.chmod",
+    "os.chown",
+    "os.fork",
+    "os.forkpty",
+    "os.kill",
+    "os.link",
+    "os.mkdir",
+    "os.posix_spawn",
+    "os.remove",
+    "os.rename",
+    "os.rmdir",
+    "os.symlink",
+    "os.system",
+    "os.truncate",
+    "shutil.chown",
+    "shutil.copyfile",
+    "shutil.copytree",
+    "shutil.move",
+    "shutil.rmtree",
+    "socket.__new__",
+    "socket.bind",
+    "socket.connect",
+    "subprocess.Popen",
+})
+
+def _path_in_allowed_ro(raw_path):
+    if not isinstance(raw_path, (str, bytes)):
+        return False
+    try:
+        path = os.fsdecode(raw_path)
+        rp = os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    if rp in ("/etc/ld.so.cache", "/dev/null"):
+        return True
+    return any(rp == d or rp.startswith(d + "/") for d in _ALLOWED_RO_DIRS)
+
+def _audit_hook(event, args):
+    if event in _BLOCKED_AUDIT_EVENTS:
+        raise PermissionError(f"Sandbox blocked audit event: {event}")
+    if event in ("os.listdir", "os.scandir"):
+        target = args[0] if args else None
+        if not _path_in_allowed_ro(target):
+            raise PermissionError(f"Sandbox blocked directory listing: {event}")
+    elif event == "open":
+        path = args[0] if len(args) > 0 else None
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 else 0
+        if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+            raise PermissionError("Sandbox blocked write open()")
+        o_tmp = getattr(os, "O_TMPFILE", 0) & ~getattr(os, "O_DIRECTORY", 0)
+        wflags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND | o_tmp
+        if isinstance(flags, int) and (flags & wflags):
+            raise PermissionError("Sandbox blocked write flags in open()")
+        if not isinstance(path, int) and not _path_in_allowed_ro(path):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+
+def _install_kernel_sandbox():
+    if sys.platform != "linux":
+        os._exit(INFRA_EXIT)
+    arch = platform.machine().lower()
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+
+    # PR_SET_NO_NEW_PRIVS = 38 (mandatory for unprivileged Landlock & Seccomp)
+    if prctl(38, 1, 0, 0, 0) != 0:
+        os._exit(INFRA_EXIT)
+
+    # Landlock LSM: read-only strictly to Python stdlib & shared libs (blocks reading/mutating /home, /tmp, etc.)
+    is_nobody = nobody_uid is not None and hasattr(os, "geteuid") and os.geteuid() == nobody_uid
+    require_landlock = not (is_nobody and "--isolated-container" in sys.argv)
+    abi = syscall(ctypes.c_long(444), ctypes.c_void_p(0), ctypes.c_size_t(0), ctypes.c_uint32(1))
+    if abi < 1:
+        if require_landlock:
+            os._exit(INFRA_EXIT)
+    else:
+        fs_all = 0x1FFF
+        if abi >= 2:
+            fs_all |= 1 << 13
+        if abi >= 3:
+            fs_all |= 1 << 14
+        if abi >= 5:
+            fs_all |= 1 << 15
+        ro_file = (1 << 0) | (1 << 2)
+        ro_dir = (1 << 0) | (1 << 2) | (1 << 3)
+        attr = struct.pack("=QQ", fs_all, 0x3) if abi >= 4 else struct.pack("=Q", fs_all)
+        rs_fd = syscall(ctypes.c_long(444), ctypes.c_char_p(attr), ctypes.c_size_t(len(attr)), ctypes.c_uint32(0))
+        if rs_fd < 0:
+            os._exit(INFRA_EXIT)
+        try:
+            for d in _ALLOWED_RO_DIRS:
+                fd = os.open(d, os.O_PATH | os.O_CLOEXEC)
+                try:
+                    rule = struct.pack("=Qi", ro_dir, fd)
+                    if syscall(ctypes.c_long(445), ctypes.c_int(rs_fd), ctypes.c_int(1), ctypes.c_char_p(rule), ctypes.c_uint32(0)) != 0:
+                        os._exit(INFRA_EXIT)
+                finally:
+                    os.close(fd)
+            for fpath in ("/etc/ld.so.cache", "/dev/null"):
+                if os.path.exists(fpath):
+                    fd = os.open(fpath, os.O_PATH | os.O_CLOEXEC)
+                    try:
+                        rule = struct.pack("=Qi", ro_file, fd)
+                        if syscall(ctypes.c_long(445), ctypes.c_int(rs_fd), ctypes.c_int(1), ctypes.c_char_p(rule), ctypes.c_uint32(0)) != 0:
+                            os._exit(INFRA_EXIT)
+                    finally:
+                        os.close(fd)
+            if syscall(ctypes.c_long(446), ctypes.c_int(rs_fd), ctypes.c_uint32(0)) != 0:
+                os._exit(INFRA_EXIT)
+        finally:
+            os.close(rs_fd)
+
+    # Default-deny Seccomp-BPF allowlist: blocks unlink, rmdir, rename, mkdir, write-open, sockets, fork/execve, kill, setitimer
+    if arch in ("x86_64", "amd64"):
+        audit_arch = 0xC000003E
+        nr_open = 2
+        nr_openat = 257
+        allowed = (
+            0, 1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 14, 15, 17, 19, 20, 21,
+            24, 25, 28, 32, 33, 35, 39, 60, 72, 79, 89, 96, 102, 104, 107, 108,
+            131, 186, 201, 202, 204, 217, 228, 229, 230, 231, 262, 267, 269,
+            273, 292, 318, 332, 334, 436, 439,
+        )
+    elif arch in ("aarch64", "arm64"):
+        audit_arch = 0xC00000B7
+        nr_open = None
+        nr_openat = 56
+        allowed = (
+            17, 23, 24, 25, 48, 57, 61, 62, 63, 64, 65, 66, 67, 78, 79, 80,
+            93, 94, 98, 99, 101, 113, 114, 115, 123, 124, 132, 135, 139, 169,
+            172, 174, 175, 176, 177, 178, 214, 215, 216, 222, 226, 233, 278,
+            291, 293, 436, 439,
+        )
+    else:
+        os._exit(INFRA_EXIT)
+
+    o_tmp = getattr(os, "O_TMPFILE", 0) & ~getattr(os, "O_DIRECTORY", 0)
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND | o_tmp
+    ret_allow = 0x7FFF0000
+    ret_kill = 0x80000000
+    ret_eperm = 0x00050000 | errno.EPERM
+    insns = [
+        struct.pack("=HBBI", 0x20, 0, 0, 4),
+        struct.pack("=HBBI", 0x15, 1, 0, audit_arch),
+        struct.pack("=HBBI", 0x06, 0, 0, ret_kill),
+        struct.pack("=HBBI", 0x20, 0, 0, 0),
+        struct.pack("=HBBI", 0x15, 0, 4, nr_openat),
+        struct.pack("=HBBI", 0x20, 0, 0, 32),
+        struct.pack("=HBBI", 0x45, 1, 0, write_flags),
+        struct.pack("=HBBI", 0x06, 0, 0, ret_allow),
+        struct.pack("=HBBI", 0x06, 0, 0, ret_eperm),
+    ]
+    if nr_open is not None:
+        insns.extend([
+            struct.pack("=HBBI", 0x15, 0, 4, nr_open),
+            struct.pack("=HBBI", 0x20, 0, 0, 24),
+            struct.pack("=HBBI", 0x45, 1, 0, write_flags),
+            struct.pack("=HBBI", 0x06, 0, 0, ret_allow),
+            struct.pack("=HBBI", 0x06, 0, 0, ret_eperm),
+        ])
+    n_allow = len(allowed)
+    for idx, nr in enumerate(allowed):
+        insns.append(struct.pack("=HBBI", 0x15, n_allow - idx, 0, nr))
+    insns.append(struct.pack("=HBBI", 0x06, 0, 0, ret_eperm))
+    insns.append(struct.pack("=HBBI", 0x06, 0, 0, ret_allow))
+
+    buf = ctypes.create_string_buffer(b"".join(insns))
+    class _SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    prog = _SockFprog(len(insns), ctypes.addressof(buf))
+    # PR_SET_SECCOMP = 22, SECCOMP_MODE_FILTER = 2
+    if prctl(22, 2, ctypes.addressof(prog), 0, 0) != 0:
+        os._exit(INFRA_EXIT)
+    sys.addaudithook(_audit_hook)
 
 def _run_child(code, tests, close_fds):
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -1745,13 +1951,13 @@ def _run_child(code, tests, close_fds):
             os.close(fd)
     os.environ.clear()
     random.seed(seed)
-    if nobody_uid is not None and nobody_gid is not None:
+    if drop_to_nobody:
         try:
             os.setgroups([])
             os.setgid(nobody_gid)
             os.setuid(nobody_uid)
         except OSError:
-            os._exit(1)
+            os._exit(INFRA_EXIT)
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
@@ -1769,6 +1975,10 @@ def _run_child(code, tests, close_fds):
         os._exit(WALL_TIMEOUT)
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, PER_ITEM_TIMEOUT_S)
+    try:
+        _install_kernel_sandbox()
+    except BaseException:
+        os._exit(INFRA_EXIT)
     # Reject large Python workloads by work done, before host load can
     # decide whether they happen to fit the wall-clock deadline.
     remaining = 1_000_000
@@ -1797,12 +2007,15 @@ active = {}
 next_idx = 0
 n_items = len(items)
 
-def _on_coordinator_term(_sig, _frame):
+def _kill_all_active():
     for child_pid in list(active):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(child_pid, signal.SIGKILL)
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.kill(child_pid, signal.SIGKILL)
+
+def _on_coordinator_term(_sig, _frame):
+    _kill_all_active()
     os._exit(143)
 
 signal.signal(signal.SIGTERM, _on_coordinator_term)
@@ -1814,6 +2027,9 @@ def _reap_pid(pid, status, timed_out=False):
             os.close(pfd)
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pid, signal.SIGKILL)
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == INFRA_EXIT:
+        _kill_all_active()
+        os._exit(INFRA_EXIT)
     if timed_out or (os.WIFEXITED(status) and os.WEXITSTATUS(status) == WALL_TIMEOUT):
         results[idx] = None
     else:
@@ -1890,8 +2106,9 @@ def verify_python_code_tests_batch(
     *,
     timeout_s: float = 30.0,
     seed: int = 42,
+    isolated_container: bool = False,
 ) -> list[bool | None]:
-    """Return per-program verdicts, using None for wall timeouts."""
+    """Return per-program verdicts, using None for wall timeouts. Local execution requires Landlock."""
     if not items:
         return []
     payload = json.dumps(
@@ -1904,7 +2121,7 @@ def verify_python_code_tests_batch(
         # -I would ignore PYTHONHASHSEED. Keep the safe path, omit site packages
         # and pass only the seed to make string-set iteration repeatable.
         proc = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-P", "-s", "-S", "-c", _BATCH_TEST_RUNNER_SRC],
+            [sys.executable, "-P", "-s", "-S", "-c", _BATCH_TEST_RUNNER_SRC, *(["--isolated-container"] if isolated_container else [])],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1931,6 +2148,10 @@ def verify_python_code_tests_batch(
             os.chmod(work_dir, 0o700)
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    if proc.returncode == _SANDBOX_INFRA_EXIT:
+        raise RuntimeError(
+            "Python verification sandbox kernel lockdown failed (refusing unisolated execution)"
+        )
     if proc.returncode:
         raise RuntimeError(f"Python verification batch failed with status {proc.returncode}")
     verdicts = cast("list[object]", json.loads(stdout))

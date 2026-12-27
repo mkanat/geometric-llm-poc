@@ -17,9 +17,11 @@ import json
 import math
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -102,37 +104,47 @@ class SandboxBackend(Protocol):
 
 
 class SubprocessSandboxBackend:
-    """Local isolated `python -I -S` subprocess backend for benign CPU unit tests ONLY."""
+    """Local isolated `python -I -S` subprocess backend (empty env, read-only cwd, kernel Landlock + seccomp)."""
 
     @staticmethod
     def run(payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
-        """Run `python -I -S` directly on `posttrain_child.py` in its own process group with wall timeout."""
-        proc = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-I", "-S", str(CHILD_RUNNER_PATH)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        # Child enforces `timeout_s` via SIGALRM; give outer kill-switch startup headroom.
-        outer_timeout_s = timeout_s + 2.0
+        """Run `python -I -S` on `posttrain_child.py` with stripped env, read-only cwd, and kernel lockdown."""
+        work_dir = Path(tempfile.mkdtemp(prefix="aro_child_sandbox_"))
         try:
-            stdout, stderr = proc.communicate(input=payload_bytes, timeout=outer_timeout_s)
-            return SandboxRawResult(
-                exit_code=int(proc.returncode),
-                stdout=stdout[: MAX_STREAM_BYTES + 256],
-                stderr=stderr[:4096],
+            work_dir.chmod(0o500)
+            proc = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-I", "-S", str(CHILD_RUNNER_PATH)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=work_dir,
+                env={},
+                start_new_session=True,
+                close_fds=True,
             )
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            stdout_part, stderr_part = proc.communicate(timeout=2)
-            return SandboxRawResult(
-                exit_code=-9,
-                stdout=stdout_part[: MAX_STREAM_BYTES + 256],
-                stderr=stderr_part[:4096],
-                timed_out=True,
-            )
+            # Child enforces `timeout_s` via SIGALRM; give outer kill-switch startup headroom.
+            outer_timeout_s = timeout_s + 2.0
+            try:
+                stdout, stderr = proc.communicate(input=payload_bytes, timeout=outer_timeout_s)
+                return SandboxRawResult(
+                    exit_code=int(proc.returncode),
+                    stdout=stdout[: MAX_STREAM_BYTES + 256],
+                    stderr=stderr[:4096],
+                )
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                stdout_part, stderr_part = proc.communicate(timeout=2)
+                return SandboxRawResult(
+                    exit_code=-9,
+                    stdout=stdout_part[: MAX_STREAM_BYTES + 256],
+                    stderr=stderr_part[:4096],
+                    timed_out=True,
+                )
+        finally:
+            with contextlib.suppress(OSError):
+                work_dir.chmod(0o700)
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def build_modal_exec_command(child_src: str) -> tuple[str, ...]:
@@ -143,7 +155,7 @@ def build_modal_exec_command(child_src: str) -> tuple[str, ...]:
         "/bin/sh",
         "nobody",
         "-c",
-        'exec python -I -S -c "$1" --strict-limits',
+        'exec python -I -S -c "$1" --modal-sandbox',
         "--",
         "aro_child",
         child_src,

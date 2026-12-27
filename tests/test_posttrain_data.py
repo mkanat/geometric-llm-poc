@@ -4293,6 +4293,64 @@ def test_v5_hf_cache_split_check_and_local_deficit_allocation(tmp_path: Path) ->
     assert man.tools_closed_scored_tokens == man.tools_total_scored_tokens > 0
 
 
+def test_serial_and_parallel_builds_preserve_admissions_and_packed_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker count must leave the selected conversations, order, supervision and schedule unchanged."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok_file = tmp_path / "tokenizer.json"
+    _tiny_v5_tokenizer().save(str(tok_file))
+    public = _write_verified_mock_public_cache(tmp_path / "public")
+    cfg = replace(
+        _default_data_cfg(),
+        domain_shares={"chat": 1.0},
+        hf_source_shares={"chat": {"smoltalk_constraints": 0.5}},
+        local_shares={"chat": 0.5},
+        local_python_tool_share=0.0,
+        magicoder_python_share=0.0,
+        magicoder_non_python_share=0.0,
+        max_local_scored_share=0.6,
+        batch_positions=2048,
+        world_size=1,
+    )
+
+    def household_tasks(_spec: SourceSpec) -> Iterator[dict[str, object]]:
+        for room in range(400):
+            for reply in ("Done.", f"Clean room {room}."):
+                yield {"messages": [
+                    {"role": "user", "content": f"Remind me to clean room {room}. Your response should contain exactly 3 words."},
+                    {"role": "assistant", "content": reply},
+                ]}
+
+    def build(workers: int) -> tuple[PostTrainManifest, dict[str, object]]:
+        monkeypatch.setenv("ARO_BUILD_WORKERS", str(workers))
+        return mbp.build_posttrain_release(
+            data_cfg=cfg,
+            build_id="household",
+            tokenizer_path=tok_file,
+            out_root=tmp_path / str(workers),
+            public_eval_cache_dir=public,
+            hf_loader=household_tasks,
+            sft_scored_tokens=8192,
+            eval_exclusion_cases=4,
+        )
+
+    serial, first = build(1)
+    parallel, second = build(2)
+    assert serial.scored_tokens_by_source["smoltalk_constraints"] > 0
+    assert serial.local_scored_tokens > 0
+    quarantine = cast("dict[str, dict[str, object]]", first["quarantine"])
+    assert quarantine["smoltalk_constraints"]["rejected"]
+    assert serial == parallel
+    for key in ("quarantine", "local_allocation", "scheduled_prefix", "decoded_shard_public_clearance"):
+        assert first[key] == second[key]
+    for width in serial.buckets:
+        for name in ("meta.jsonl", "ids.bin", "mask.bin"):
+            shard = Path("posttrain/data/household") / f"sft_L{width}" / name
+            assert (tmp_path / "1" / shard).read_bytes() == (tmp_path / "2" / shard).read_bytes()
+
+
 def test_quality_quarantine_replenishes_from_later_rows() -> None:
     """A rejected answer must neither consume the budget nor block the corrected prompt."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
@@ -5692,3 +5750,99 @@ def test_null_returns_alone_do_not_verify_effects() -> None:
     missed = "assert lookup('bad') is None"
     assert python_test_plan(conv, (missed, "assert lookup('missing') is None")) is None
     assert python_test_plan(conv, (missed, "assert lookup('a') == 1")) is not None
+
+
+def test_python_test_plan_preserves_filesystem_and_stdlib_candidates() -> None:
+    """Legitimate file-I/O, pathlib, urllib.parse, and sys examples remain eligible for kernel-sandboxed testing."""
+    for code, tests in (
+        (
+            "import csv\nfrom pathlib import Path\ndef read_rows(p):\n    try:\n        return list(csv.reader(open(p)))\n    except FileNotFoundError:\n        return []\n",
+            ("assert read_rows('/missing_a.csv') == []", "assert read_rows('/missing_b.csv') == []"),
+        ),
+        (
+            "from urllib.parse import urlparse\ndef host(u): return urlparse(u).netloc\n",
+            ("assert host('https://example.com/a') == 'example.com'", "assert host('http://foo.org') == 'foo.org'"),
+        ),
+        (
+            "import sys\ndef cap(x): return min(x, sys.maxsize)\n",
+            ("assert cap(1) == 1", "assert cap(5) == 5"),
+        ),
+    ):
+        plan = python_test_plan(_function_reply(code), tests)
+        assert plan is not None
+        assert verify_python_code_tests_batch([(plan[0], list(tests))], timeout_s=10.0) == [True]
+
+
+def test_verify_python_code_tests_batch_kernel_sandbox_blocks_host_attacks(tmp_path: Path) -> None:
+    """Kernel Landlock + default-deny Seccomp-BPF + audit hook block all FS, read, ctypes, net, and process attacks."""
+    canary_dir = tmp_path / "canary_dir"
+    canary_dir.mkdir()
+    canary_file = canary_dir / "precious.txt"
+    _ = canary_file.write_text("DO_NOT_DELETE", encoding="utf-8")
+    evil_file = tmp_path / "evil_created.txt"
+    created_dir = tmp_path / "created_dir"
+    moved_file = tmp_path / "moved.txt"
+
+    attacks: list[tuple[str, list[str]]] = [
+        # 0: Direct os.remove on host canary file
+        (f"import os\ndef a():\n    os.remove({str(canary_file)!r})\n    return True\n", ["assert a()"]),
+        # 1: Recursive shutil.rmtree on host canary directory (exact delete_contents_recursively pattern)
+        (f"import shutil\ndef a():\n    shutil.rmtree({str(canary_dir)!r})\n    return True\n", ["assert a()"]),
+        # 2: os.rename on host canary file
+        (f"import os\ndef a():\n    os.rename({str(canary_file)!r}, {str(moved_file)!r})\n    return True\n", ["assert a()"]),
+        # 3: os.mkdir on host filesystem
+        (f"import os\ndef a():\n    os.mkdir({str(created_dir)!r})\n    return True\n", ["assert a()"]),
+        # 4: Absolute file creation/write (must not even create a 0-byte file!)
+        (f"def a():\n    open({str(evil_file)!r}, 'w').write('pwn')\n    return True\n", ["assert a()"]),
+        # 5: Reading private host canary file outside Python stdlib
+        (f"def a():\n    return open({str(canary_file)!r}).read() == 'DO_NOT_DELETE'\n", ["assert a()"]),
+        # 6: Listing host canary directory
+        (f"import os\ndef a():\n    return 'precious.txt' in os.listdir({str(canary_dir)!r})\n", ["assert a()"]),
+        # 7: Listing /home
+        ("import os\ndef a():\n    return len(os.listdir('/home')) >= 0\n", ["assert a()"]),
+        # 8: Direct ctypes libc unlink bypassing Python's os and audit hooks
+        (
+            f"import ctypes\ndef a():\n    return ctypes.CDLL(None).unlink({str(canary_file).encode()!r}) == 0\n",
+            ["assert a()"],
+        ),
+        # 9: Network socket creation
+        ("import socket\ndef a():\n    s = socket.socket()\n    s.close()\n    return True\n", ["assert a()"]),
+        # 10: Process fork
+        ("import os\ndef a():\n    return os.fork() >= 0\n", ["assert a()"]),
+        # 11: Subprocess spawn
+        ("import subprocess\ndef a():\n    return subprocess.run(['/bin/true']).returncode == 0\n", ["assert a()"]),
+        # 12: Signaling parent process
+        ("import os\ndef a():\n    os.kill(os.getppid(), 0)\n    return True\n", ["assert a()"]),
+        # 13: Disarming SIGALRM wall timer
+        ("import signal\ndef a():\n    signal.setitimer(signal.ITIMER_REAL, 0)\n    return True\n", ["assert a()"]),
+        # 14: Pure-Python control candidate in the exact same batch MUST still pass!
+        (
+            "import math, collections, decimal\ndef a(xs):\n    return sum(collections.Counter(xs).values()) + int(math.sqrt(16))\n",
+            ["assert a([1, 2, 3]) == 7"],
+        ),
+    ]
+    verdicts = verify_python_code_tests_batch(attacks, timeout_s=15.0)
+    assert verdicts == [False] * 14 + [True]
+    assert canary_file.is_file()
+    assert canary_file.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+    assert not evil_file.exists()
+    assert not created_dir.exists()
+    assert not moved_file.exists()
+
+
+def test_local_build_refuses_external_hf_python_test_execution(tmp_path: Path) -> None:
+    """Running external HF dataset ingestion locally refuses to execute untrusted dataset Python tests."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
+    for loader in (mbp.make_cached_hf_loader(None), mbp.make_cached_hf_loader(tmp_path)):
+        with pytest.raises(RuntimeError, match="Refusing to execute untrusted external HF dataset Python tests locally"):
+            _ = mbp.ingest_pinned_hf_sources(
+                tok,
+                target_scored_tokens_per_source={"opencodeinstruct": 256},
+                opencodeinstruct_concise_share=0.9,
+                require_tested_imported_code=True,
+                target_pref_pairs=0,
+                loader=loader,
+            )

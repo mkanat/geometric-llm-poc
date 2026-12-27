@@ -13,23 +13,29 @@ from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import hashlib
 import importlib
+import itertools
 import json
 import math
+import multiprocessing
+import os
 import random
 import re
 import sys
 import time
 import unicodedata
+import warnings
 from array import array
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import modal
+from tokenizers import Tokenizer
 
 from aro.data.benchmark_registry import (
     DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
@@ -147,8 +153,7 @@ from aro.train.posttrain_config import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-
-    from tokenizers import Tokenizer
+    from multiprocessing.pool import Pool as ProcessPool
 
     from aro.data.chat_format import TrainingRecord
     from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
@@ -172,9 +177,16 @@ if TYPE_CHECKING:
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 type PythonVerifier = Callable[[list[str], list[list[str]]], tuple[list[bool | None], float]]
 
-# https://modal.com/pricing (4 physical cores, 16 GiB for build/cache and 3 GiB for tests).
+# https://modal.com/pricing (4 physical cores, 16 GiB for cache/legacy and 3 GiB for legacy tests).
 CPU_USD_PER_HOUR = 4 * 0.04716 + 16 * 0.007992
 VERIFIER_USD_PER_HOUR = 4 * 0.04716 + 3 * 0.007992
+BUILD_CPU_CORES = 16
+BUILD_MEMORY_MIB = 32768
+BUILD_CPU_USD_PER_HOUR = BUILD_CPU_CORES * 0.04716 + (BUILD_MEMORY_MIB / 1024.0) * 0.007992
+VERIFIER_CPU_CORES = 8
+VERIFIER_MEMORY_MIB = 4096
+VERIFIER_MAX_CONTAINERS = 32
+VERIFIER_WORKER_USD_PER_HOUR = VERIFIER_CPU_CORES * 0.04716 + (VERIFIER_MEMORY_MIB / 1024.0) * 0.007992
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
 HF_CACHE_MAX_SHARDS: dict[str, int] = {
@@ -225,7 +237,16 @@ app = modal.App("aro-posttrain-build")
 _cpu_image = (
     modal.Image.debian_slim(python_version="3.15")
     .uv_pip_install("numpy", "tokenizers>=0.23.3,<1.0", "datasets", "pyarrow", "torch==2.16.0")
-    .env({"HF_HUB_DOWNLOAD_TIMEOUT": "120", "HF_HUB_ETAG_TIMEOUT": "60"})
+    .env(
+        {
+            "HF_HUB_DOWNLOAD_TIMEOUT": "120",
+            "HF_HUB_ETAG_TIMEOUT": "60",
+            "TOKENIZERS_PARALLELISM": "false",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+    )
     .add_local_python_source("aro")
 )
 _hf_secret = modal.Secret.from_name("huggingface-secret")
@@ -354,13 +375,14 @@ def cached_source_files(root: Path, meta: Mapping[str, object], spec: SourceSpec
     return paths if sum(p.stat().st_size for p in paths) == meta.get("total_bytes") else []
 
 
-def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
-    """Return a `DatasetLoader` reading completed local volume mirrors offline-first, else live HF."""
-    if hf_cache_dir is None:
-        return _load_hf_stream
+class _CachedHfLoader:
+    """DatasetLoader reading completed local volume mirrors offline-first, else live HF."""
 
-    def _loader(spec: SourceSpec) -> Iterable[Mapping[str, object]]:
-        src_dir = hf_cache_dir / spec.name / spec.hf_revision
+    def __init__(self, hf_cache_dir: Path) -> None:
+        self._hf_cache_dir: Path = hf_cache_dir
+
+    def __call__(self, spec: SourceSpec) -> Iterable[Mapping[str, object]]:
+        src_dir = self._hf_cache_dir / spec.name / spec.hf_revision
         marker = src_dir / "COMPLETE.json"
         if marker.is_file():
             meta = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
@@ -369,7 +391,15 @@ def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
                 return _iter_local_cached_rows(str(meta["format"]), local_files)
         return _load_hf_stream(spec)
 
-    return _loader
+
+def make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
+    """Return a `DatasetLoader` reading completed local volume mirrors offline-first, else live HF."""
+    if hf_cache_dir is None:
+        return _load_hf_stream
+    return _CachedHfLoader(hf_cache_dir)
+
+
+_make_cached_hf_loader = make_cached_hf_loader
 
 
 _PUB_WS_RE = re.compile(r"\s+")
@@ -463,10 +493,13 @@ class _AstAlphaRenamer(ast.NodeTransformer):
         return node
 
 
+@functools.lru_cache(maxsize=16_384)
 def _python_ast_fingerprints(code: str) -> tuple[str | None, str | None]:
     """Return `(exact_ast_fp, alpha_renamed_ast_fp)` for nontrivial Python snippets after removing docstrings/imports."""
     try:
-        tree = ast.parse(code)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(code)
     except SyntaxError:
         return None, None
     cleaned = cast("ast.AST", _AstDocstringStripper().visit(tree))
@@ -880,17 +913,12 @@ class PublicBenchmarkContaminationFilter:
         if think_text and asst_text:
             yield f"{think_text}\n{asst_text}", False, False
 
-    def check_conversations(
+    def find_conversations_hit(
         self,
         convs: Sequence[ChatConversation],
-        *,
-        source: str = "",
-        row_id: str = "",
-    ) -> str | None:
-        """Check one logical row/pair across system, user, assistant think/content, and tool fields."""
-        self.total_checked += 1
+    ) -> tuple[str, str, str] | None:
+        """Pure read-only lookup across system, user, assistant think/content, and tool fields (safe across fork workers)."""
         seen_spans: set[tuple[str, bool, bool]] = set()
-        hit: tuple[str, str, str] | None = None
         for conv in convs:
             for span, check_math, check_code in self._iter_conversation_spans(conv):
                 key = (span, check_math, check_code)
@@ -899,9 +927,18 @@ class PublicBenchmarkContaminationFilter:
                 seen_spans.add(key)
                 hit = self.match_text(span, check_math=check_math, check_code=check_code)
                 if hit is not None:
-                    break
-            if hit is not None:
-                break
+                    return hit
+        return None
+
+    def record_check(
+        self,
+        hit: tuple[str, str, str] | None,
+        *,
+        source: str = "",
+        row_id: str = "",
+    ) -> str | None:
+        """Record one logical check outcome sequentially so accounting and samples match single-threaded order."""
+        self.total_checked += 1
         if hit is None:
             return None
         task, item_id, reason = hit
@@ -916,6 +953,16 @@ class PublicBenchmarkContaminationFilter:
                 {"row_id": row_id, "source": source, "task": task, "item_id": item_id, "reason": reason}
             )
         return f"{tag}:{item_id}"
+
+    def check_conversations(
+        self,
+        convs: Sequence[ChatConversation],
+        *,
+        source: str = "",
+        row_id: str = "",
+    ) -> str | None:
+        """Check one logical row/pair across system, user, assistant think/content, and tool fields."""
+        return self.record_check(self.find_conversations_hit(convs), source=source, row_id=row_id)
 
     def check_conversation(
         self,
@@ -1048,23 +1095,199 @@ def _clear_decoded_row_spans(  # noqa: PLR0913
     return checked
 
 
-def _clear_single_shard(  # noqa: PLR0913
+@dataclass(frozen=True, slots=True)
+class _WorkerInitSpec:
+    """Compact path-based initialization spec sent once to each `forkserver` worker."""
+
+    tok_json: str
+    firewall_dir: Path | None
+    inline_firewall: BenchmarkFirewall | None
+    public_eval_cache_dir: Path | None
+    inline_public_filter: PublicBenchmarkContaminationFilter | None
+    capability_eval_dir: Path | None
+    capability_panel_sha256: dict[str, str]
+    excl_fps: frozenset[str]
+    data_cfg: PostTrainDataConfig | None
+    use_long: bool
+    need_byte_table: bool
+
+
+@dataclass(slots=True)
+class _WorkerSharedState:
+    """Read-only lookup tables initialized once per worker process (firewall arrays mmap-shared via page cache)."""
+
+    tok_json: str
+    firewall: BenchmarkFirewall | None
+    public_filter: PublicBenchmarkContaminationFilter | None
+    excl_fps: frozenset[str]
+    data_cfg: PostTrainDataConfig | None = None
+    use_long: bool = False
+    byte_table: tuple[bytes, ...] = ()
+
+
+@dataclass(slots=True)
+class _WorkerRuntime:
+    """Process-local worker state initialized inside each `forkserver` worker."""
+
+    shared: _WorkerSharedState | None = None
+    tok: Tokenizer | None = None
+    local_strata: dict[str, list[_LocalStratum]] = field(default_factory=dict)
+
+
+_WORKER_RT = _WorkerRuntime()
+
+
+def _init_build_worker(spec: _WorkerInitSpec) -> None:
+    """Initialize tokenizer, mmap-backed firewall, and read-only public filter inside a `forkserver` worker."""
+    for env_key, env_val in (
+        ("TOKENIZERS_PARALLELISM", "false"),
+        ("OMP_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+    ):
+        os.environ[env_key] = env_val
+    tok = Tokenizer.from_str(spec.tok_json)
+    tok.no_padding()
+    tok.no_truncation()
+    tok.encode_special_tokens = True
+    fw: BenchmarkFirewall | None
+    if spec.firewall_dir is not None:
+        fw = BenchmarkFirewall.load_binary(spec.firewall_dir, verify_hashes=False)
+    else:
+        fw = spec.inline_firewall
+    pub: PublicBenchmarkContaminationFilter | None
+    if spec.public_eval_cache_dir is not None:
+        pub = PublicBenchmarkContaminationFilter.from_cache_dir(spec.public_eval_cache_dir)
+        if spec.capability_panel_sha256 and spec.capability_eval_dir is not None:
+            pub.index_capability_panels(spec.capability_eval_dir, spec.capability_panel_sha256, tok)
+    else:
+        pub = spec.inline_public_filter
+    byte_table = tuple(token_id_byte_table(tok)) if spec.need_byte_table else ()
+    _WORKER_RT.tok = tok
+    _WORKER_RT.local_strata = {}
+    _WORKER_RT.shared = _WorkerSharedState(
+        tok_json=spec.tok_json,
+        firewall=fw,
+        public_filter=pub,
+        excl_fps=spec.excl_fps,
+        data_cfg=spec.data_cfg,
+        use_long=spec.use_long,
+        byte_table=byte_table,
+    )
+
+
+def _worker_start_method() -> str | None:
+    """Select the safest multi-process start method (`forkserver` on POSIX to avoid multi-threaded `fork()`)."""
+    methods = multiprocessing.get_all_start_methods()
+    if "forkserver" in methods:
+        return "forkserver"
+    if "spawn" in methods:
+        return "spawn"
+    return None
+
+
+def _resolve_build_workers(
+    *,
+    is_fixture: bool,
+    target_scored_req: int | None = None,
+    min_sft_positions: int | None = None,
+    hf_rows_per_source: Mapping[str, int] | None = None,
+) -> int:
+    """Determine worker count respecting `ARO_BUILD_WORKERS`, tiny test/fixture fast path, and Modal CPU quota."""
+    raw = os.environ.get("ARO_BUILD_WORKERS", "").strip()
+    if raw:
+        return max(1, int(raw))
+    if is_fixture or _worker_start_method() is None:
+        return 1
+    small_rows = hf_rows_per_source is not None and sum(hf_rows_per_source.values()) < 10_000
+    small_pos = min_sft_positions is not None and min_sft_positions < 1_000_000
+    small_scored = target_scored_req is not None and target_scored_req < 1_000_000 and (min_sft_positions is None or small_pos)
+    if small_rows or small_scored or (target_scored_req is None and small_pos):
+        return 1
+    avail = os.process_cpu_count() or os.cpu_count() or 1
+    if not modal.is_local():
+        return max(1, min(avail, BUILD_CPU_CORES))
+    return max(1, min(avail, 32))
+
+
+def _open_worker_pool(  # noqa: PLR0913
+    *,
+    workers: int,
+    tok: Tokenizer,
+    firewall: BenchmarkFirewall | None,
+    firewall_dir: Path | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    public_eval_cache_dir: Path | None,
+    capability_eval_dir: Path | None,
+    excl_fps: frozenset[str],
+    data_cfg: PostTrainDataConfig | None = None,
+    use_long: bool = False,
+    need_byte_table: bool = False,
+) -> ProcessPool | None:
+    """Create a persistent `forkserver` worker pool (100% safe alongside PyTorch/Modal threads)."""
+    method = _worker_start_method()
+    if workers <= 1 or method is None:
+        return None
+    for env_key, env_val in (
+        ("TOKENIZERS_PARALLELISM", "false"),
+        ("OMP_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+    ):
+        _ = os.environ.setdefault(env_key, env_val)
+    spec = _WorkerInitSpec(
+        tok_json=tok.to_str(),
+        firewall_dir=firewall_dir if (firewall is not None and firewall_dir is not None) else None,
+        inline_firewall=firewall if (firewall is not None and firewall_dir is None) else None,
+        public_eval_cache_dir=(
+            public_eval_cache_dir if (public_filter is not None and public_eval_cache_dir is not None) else None
+        ),
+        inline_public_filter=public_filter if (public_filter is not None and public_eval_cache_dir is None) else None,
+        capability_eval_dir=capability_eval_dir,
+        capability_panel_sha256=(
+            dict(public_filter.capability_panel_sha256) if public_filter is not None else {}
+        ),
+        excl_fps=excl_fps,
+        data_cfg=data_cfg,
+        use_long=use_long,
+        need_byte_table=need_byte_table,
+    )
+    ctx = multiprocessing.get_context(method)
+    return ctx.Pool(processes=workers, initializer=_init_build_worker, initargs=(spec,))
+
+
+def _close_worker_pool(pool: ProcessPool | None) -> None:
+    """Shut down the persistent worker pool and release shared references."""
+    try:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    finally:
+        _WORKER_RT.shared = None
+        _WORKER_RT.tok = None
+        _WORKER_RT.local_strata = {}
+
+
+def _clear_single_shard_range(  # noqa: PLR0913
     label: str,
     ids_path: Path,
     *,
     row_len: int,
-    n_rows: int,
+    start_row: int,
+    end_row: int,
     byte_table: Sequence[bytes],
     public_filter: PublicBenchmarkContaminationFilter,
 ) -> int:
-    """Stream-read `ids_path` in bounded 1024-row chunks and verify every packed record span."""
+    """Stream-read rows `[start_row, end_row)` of `ids_path` in bounded 1024-row chunks and verify every packed record."""
     checked = 0
     chunk_rows = 1024
     row_bytes = row_len * 2
     with ids_path.open("rb") as fh:
-        rows_done = 0
-        while rows_done < n_rows:
-            take = min(chunk_rows, n_rows - rows_done)
+        if start_row > 0:
+            _ = fh.seek(start_row * row_bytes)
+        rows_done = start_row
+        while rows_done < end_row:
+            take = min(chunk_rows, end_row - rows_done)
             raw = fh.read(take * row_bytes)
             if len(raw) != take * row_bytes:
                 raise ValueError(f"Truncated shard {ids_path} during decoded-shard public clearance")
@@ -1087,11 +1310,62 @@ def _clear_single_shard(  # noqa: PLR0913
     return checked
 
 
-def _clear_decoded_shards_against_public_filter(
+def _worker_clear_shard_range(task: tuple[str, Path, int, int, int]) -> int:
+    """Verify one contiguous shard row slice inside a forked worker using COW-shared lookup tables."""
+    shared = _WORKER_RT.shared
+    if shared is None or shared.public_filter is None:
+        raise RuntimeError("Shard-clearance worker missing shared public filter")
+    label, ids_path, row_len, start_row, end_row = task
+    return _clear_single_shard_range(
+        label,
+        ids_path,
+        row_len=row_len,
+        start_row=start_row,
+        end_row=end_row,
+        byte_table=shared.byte_table,
+        public_filter=shared.public_filter,
+    )
+
+
+def _clear_single_shard(  # noqa: PLR0913
+    label: str,
+    ids_path: Path,
+    *,
+    row_len: int,
+    n_rows: int,
+    byte_table: Sequence[bytes],
+    public_filter: PublicBenchmarkContaminationFilter,
+    pool: ProcessPool | None = None,
+    workers: int = 1,
+) -> int:
+    """Verify every packed record span in `ids_path`, fanning out contiguous row slices when a fork pool is active."""
+    if pool is not None and workers > 1 and n_rows >= 256:
+        n_slices = min(n_rows, workers * 4)
+        step = (n_rows + n_slices - 1) // n_slices
+        tasks = [
+            (label, ids_path, row_len, start, min(n_rows, start + step))
+            for start in range(0, n_rows, step)
+        ]
+        return sum(pool.map(_worker_clear_shard_range, tasks))
+    return _clear_single_shard_range(
+        label,
+        ids_path,
+        row_len=row_len,
+        start_row=0,
+        end_row=n_rows,
+        byte_table=byte_table,
+        public_filter=public_filter,
+    )
+
+
+def _clear_decoded_shards_against_public_filter(  # noqa: PLR0913
     out_dir: Path,
     manifest: PostTrainManifest,
     tok: Tokenizer,
     public_filter: PublicBenchmarkContaminationFilter,
+    *,
+    pool: ProcessPool | None = None,
+    workers: int = 1,
 ) -> dict[str, int]:
     """Decode every packed SFT and preference record span from binary shards and fail closed on any public overlap."""
     byte_table = token_id_byte_table(tok)
@@ -1107,6 +1381,8 @@ def _clear_decoded_shards_against_public_filter(
                 n_rows=b_stats.num_windows,
                 byte_table=byte_table,
                 public_filter=public_filter,
+                pool=pool,
+                workers=workers,
             )
     if manifest.pref_pairs > 0:
         checked_pref += _clear_single_shard(
@@ -1116,6 +1392,8 @@ def _clear_decoded_shards_against_public_filter(
             n_rows=manifest.pref_pairs,
             byte_table=byte_table,
             public_filter=public_filter,
+            pool=pool,
+            workers=workers,
         )
     return {
         "checked_records": checked_sft + checked_pref,
@@ -1915,6 +2193,269 @@ def _pick_grounded_stratum(
     return best_i
 
 
+_LOCAL_SEED_BASE: dict[Literal["chat", "math", "code", "tools", "grounded"], int] = {
+    "chat": 1_000_000,
+    "math": 1_200_000,
+    "code": 1_300_000,
+    "tools": 1_400_000,
+    "grounded": 1_500_000,
+}
+
+
+@dataclass(slots=True)
+class _PreparedLocalDraw:
+    conv_none: bool = True
+    row_id: str = ""
+    group_id: str = ""
+    src: str = ""
+    code_lang: str = ""
+    canon_key: str | None = None
+    user_fp: str = ""
+    excl_match: bool = False
+    fw_ok: bool = False
+    pub_hit: tuple[str, str, str] | None = None
+    conv: ChatConversation | None = None
+    body_ids: array[int] | None = None
+    mask: bytes | None = None
+    row_scored: int = 0
+    is_closed_loop: bool = False
+
+
+def _prepare_one_local_draw(  # noqa: PLR0913
+    stratum: _LocalStratum,
+    *,
+    draw_seed: int,
+    d_idx: int,
+    max_bucket: int,
+    compact: bool,
+    tok: Tokenizer,
+    shared: _WorkerSharedState,
+) -> _PreparedLocalDraw:
+    """Sample and pre-filter a single local stratum draw inside a worker process."""
+    conv, row_id, group_id, src, code_lang, canon_key = stratum.sample(draw_seed, d_idx)
+    if conv is None:
+        return _PreparedLocalDraw(conv_none=True)
+    user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+    if shared.excl_fps and matches_exclusion_fingerprints(conv, user_fp, shared.excl_fps):
+        return _PreparedLocalDraw(conv_none=False, canon_key=canon_key, user_fp=user_fp, excl_match=True)
+    if shared.firewall is not None and not passes_v5_firewall_and_holdout(conv, shared.firewall):
+        return _PreparedLocalDraw(conv_none=False, canon_key=canon_key, user_fp=user_fp, excl_match=False, fw_ok=False)
+    pub_hit = shared.public_filter.find_conversations_hit((conv,)) if shared.public_filter is not None else None
+    if pub_hit is not None:
+        return _PreparedLocalDraw(
+            conv_none=False,
+            row_id=row_id,
+            src=src,
+            canon_key=canon_key,
+            user_fp=user_fp,
+            excl_match=False,
+            fw_ok=True,
+            pub_hit=pub_hit,
+        )
+    checked = _render_and_check_bucket(tok, conv, max_bucket)
+    if checked is None:
+        return _PreparedLocalDraw(
+            conv_none=False,
+            row_id=row_id,
+            src=src,
+            canon_key=canon_key,
+            user_fp=user_fp,
+            excl_match=False,
+            fw_ok=True,
+            pub_hit=None,
+            row_scored=0,
+        )
+    rendered, row_scored = checked
+    is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
+    return _PreparedLocalDraw(
+        conv_none=False,
+        row_id=row_id,
+        group_id=group_id,
+        src=src,
+        code_lang=code_lang,
+        canon_key=canon_key,
+        user_fp=user_fp,
+        excl_match=False,
+        fw_ok=True,
+        pub_hit=None,
+        conv=None if compact else conv,
+        body_ids=array("H", rendered.record.body_ids),
+        mask=bytes(rendered.assistant_action_mask),
+        row_scored=row_scored,
+        is_closed_loop=is_closed_loop,
+    )
+
+
+def _worker_sample_local_batch(
+    task: tuple[Literal["chat", "math", "code", "tools", "grounded"], int, int, bool, int, int, int],
+) -> tuple[int, list[_PreparedLocalDraw]]:
+    """Generate and pre-filter `[d_start, d_end)` draws for one local stratum inside a forked worker."""
+    shared = _WORKER_RT.shared
+    tok = _WORKER_RT.tok
+    if shared is None or tok is None or shared.data_cfg is None:
+        raise RuntimeError("Local-allocation worker missing shared config or tokenizer")
+    domain, seed, max_bucket, compact, s_idx, d_start, d_end = task
+    strata = _WORKER_RT.local_strata.get(domain)
+    if strata is None:
+        strata, _ = _build_local_domain_strata(domain, shared.data_cfg, tok=tok, use_long=shared.use_long)
+        _WORKER_RT.local_strata[domain] = strata
+    stratum = strata[s_idx]
+    seed_base = _LOCAL_SEED_BASE[domain]
+    out = [
+        _prepare_one_local_draw(
+            stratum,
+            draw_seed=seed + seed_base + s_idx * 100_000 + d_idx,
+            d_idx=d_idx,
+            max_bucket=max_bucket,
+            compact=compact,
+            tok=tok,
+            shared=shared,
+        )
+        for d_idx in range(d_start, d_end)
+    ]
+    return s_idx, out
+
+
+def _refill_local_buffers(  # noqa: PLR0913
+    pool: ProcessPool,
+    *,
+    domain: Literal["chat", "math", "code", "tools", "grounded"],
+    seed: int,
+    max_bucket: int,
+    compact: bool,
+    needed_s_idx: int,
+    targets: Sequence[int],
+    accs: Sequence[int],
+    exhausted: Sequence[bool],
+    buffers: Sequence[deque[_PreparedLocalDraw]],
+    prefetched_d: list[int],
+    rem_tokens: int,
+    rem_examples: int,
+) -> None:
+    """Batch-refill empty/low active strata across all forked workers while preserving exact per-stratum `d_idx` order."""
+    n_strata = len(targets)
+    active = [
+        k
+        for k in range(n_strata)
+        if not exhausted[k] and (domain == "grounded" or accs[k] < targets[k])
+    ]
+    n_active = max(1, len(active))
+    low_watermark = 16
+    sub_batch = 16
+    tasks: list[tuple[Literal["chat", "math", "code", "tools", "grounded"], int, int, bool, int, int, int]] = []
+    for k in active:
+        if k != needed_s_idx and len(buffers[k]) >= low_watermark:
+            continue
+        if domain == "grounded":
+            est_draws = max(32, min(256, (rem_tokens // (200 * n_active)) + 32))
+        else:
+            rem_s = max(1, targets[k] - accs[k])
+            est_draws = max(32, min(256, (rem_s // 80) + 32))
+        cap_draws = min(est_draws, max(32, rem_examples + 32))
+        need = max(sub_batch, cap_draws - len(buffers[k]))
+        d_start = prefetched_d[k]
+        d_end = d_start + need
+        prefetched_d[k] = d_end
+        for pos in range(d_start, d_end, sub_batch):
+            tasks.append((domain, seed, max_bucket, compact, k, pos, min(d_end, pos + sub_batch)))
+    if not tasks:
+        return
+    for s_idx, batch_out in pool.map(_worker_sample_local_batch, tasks):
+        buffers[s_idx].extend(batch_out)
+
+
+def _accept_prepared_local_draw(
+    item: _PreparedLocalDraw,
+    *,
+    domain: Literal["chat", "math", "code", "tools", "grounded"],
+    seen_canons: set[str],
+    seen_sft_fps: set[str],
+    public_filter: PublicBenchmarkContaminationFilter | None,
+) -> PostTrainRow | None:
+    """Apply live dedup and sequential public-filter accounting to one worker-prepared local draw."""
+    if item.conv_none or item.excl_match or not item.fw_ok:
+        return None
+    if (item.canon_key is not None and item.canon_key in seen_canons) or item.user_fp in seen_sft_fps:
+        return None
+    if public_filter is not None and public_filter.record_check(
+        item.pub_hit, source=item.src, row_id=item.row_id
+    ) is not None:
+        return None
+    if item.row_scored <= 0 or item.body_ids is None or item.mask is None:
+        return None
+    seen_sft_fps.add(item.user_fp)
+    if item.canon_key is not None:
+        seen_canons.add(item.canon_key)
+    return PostTrainRow(
+        row_id=item.row_id,
+        group_id=item.group_id,
+        domain=domain,
+        source=item.src,
+        conversation=item.conv,
+        code_lang=item.code_lang,
+        body_ids=item.body_ids,
+        assistant_action_mask=item.mask,
+        user_fp=item.user_fp,
+        is_closed_tool_loop=item.is_closed_loop,
+        is_concise_code=True if domain == "code" else None,
+        scored_tokens=item.row_scored,
+    )
+
+
+def _accept_local_draw_sequential(  # noqa: PLR0911, PLR0913
+    stratum: _LocalStratum,
+    *,
+    domain: Literal["chat", "math", "code", "tools", "grounded"],
+    draw_seed: int,
+    d_idx: int,
+    tok: Tokenizer,
+    max_bucket: int,
+    compact: bool,
+    firewall: BenchmarkFirewall | None,
+    excluded_fingerprints: frozenset[str],
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    seen_canons: set[str],
+    seen_sft_fps: set[str],
+) -> PostTrainRow | None:
+    """Sample, filter, and render one local draw sequentially."""
+    conv, row_id, group_id, src, code_lang, canon_key = stratum.sample(draw_seed, d_idx)
+    if conv is None or (canon_key is not None and canon_key in seen_canons):
+        return None
+    user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+    if user_fp in seen_sft_fps:
+        return None
+    if excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints):
+        return None
+    # Local generators are split by construction. Production additionally
+    # supplies the benchmark firewall and checks all capability prefixes.
+    if firewall is not None and not passes_v5_firewall_and_holdout(conv, firewall):
+        return None
+    if public_filter is not None and public_filter.check_conversation(conv, source=src, row_id=row_id) is not None:
+        return None
+    checked = _render_and_check_bucket(tok, conv, max_bucket)
+    if checked is None:
+        return None
+    rendered, row_scored = checked
+    seen_sft_fps.add(user_fp)
+    if canon_key is not None:
+        seen_canons.add(canon_key)
+    is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
+    return PostTrainRow(
+        row_id=row_id,
+        group_id=group_id,
+        domain=domain,
+        source=src,
+        conversation=None if compact else conv,
+        code_lang=code_lang,
+        body_ids=array("H", rendered.record.body_ids),
+        assistant_action_mask=bytes(rendered.assistant_action_mask),
+        user_fp=user_fp,
+        is_closed_tool_loop=is_closed_loop,
+        is_concise_code=True if domain == "code" else None,
+        scored_tokens=row_scored,
+    )
+
+
 def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -1932,6 +2473,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     public_filter: PublicBenchmarkContaminationFilter | None = None,
     alloc_stats_out: dict[str, object] | None = None,
     fail_on_stratum_exhaustion: bool = False,
+    pool: ProcessPool | None = None,
 ) -> tuple[list[PostTrainRow], int]:
     """Generate explicitly allocated local SFT rows without silent cross-bucket rollover."""
     if target_scored_tokens <= 0:
@@ -1959,13 +2501,9 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seen_canons: set[str] = set()
     example_cap = max_examples if max_examples is not None else max(target_scored_tokens // 4, 256)
     max_attempts = max(example_cap * 8, target_scored_tokens // 2, 4_096)
-    seed_base = {
-        "chat": 1_000_000,
-        "math": 1_200_000,
-        "code": 1_300_000,
-        "tools": 1_400_000,
-        "grounded": 1_500_000,
-    }[domain]
+    seed_base = _LOCAL_SEED_BASE[domain]
+    buffers: list[deque[_PreparedLocalDraw]] = [deque() for _ in range(n_strata)]
+    prefetched_d = [0] * n_strata
 
     for _ in range(max_attempts):
         if scored_acc >= target_scored_tokens or len(rows) >= example_cap:
@@ -1979,50 +2517,55 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             break
         d_idx = draw_counts[s_idx]
         draw_counts[s_idx] = d_idx + 1
-        draw_seed = seed + seed_base + s_idx * 100_000 + d_idx
-        conv, row_id, group_id, src, code_lang, canon_key = strata[s_idx].sample(draw_seed, d_idx)
 
         accepted = False
-        if conv is not None and (canon_key is None or canon_key not in seen_canons):
-            user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
-            passes_filters = (
-                user_fp not in seen_sft_fps
-                and not (excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints))
-                # Local generators are split by construction. Production additionally
-                # supplies the benchmark firewall and checks all capability prefixes.
-                and (firewall is None or passes_v5_firewall_and_holdout(conv, firewall))
-                and (public_filter is None or public_filter.check_conversation(conv, source=src, row_id=row_id) is None)
+        if pool is not None:
+            if not buffers[s_idx]:
+                _refill_local_buffers(
+                    pool,
+                    domain=domain,
+                    seed=seed,
+                    max_bucket=max_bucket,
+                    compact=compact,
+                    needed_s_idx=s_idx,
+                    targets=targets,
+                    accs=accs,
+                    exhausted=exhausted,
+                    buffers=buffers,
+                    prefetched_d=prefetched_d,
+                    rem_tokens=max(1, target_scored_tokens - scored_acc),
+                    rem_examples=max(1, example_cap - len(rows)),
+                )
+            new_row = _accept_prepared_local_draw(
+                buffers[s_idx].popleft(),
+                domain=domain,
+                seen_canons=seen_canons,
+                seen_sft_fps=seen_sft_fps,
+                public_filter=public_filter,
             )
-            if passes_filters:
-                checked = _render_and_check_bucket(tok, conv, max_bucket)
-                if checked is not None:
-                    rendered, row_scored = checked
-                    seen_sft_fps.add(user_fp)
-                    if canon_key is not None:
-                        seen_canons.add(canon_key)
-                    is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
-                    is_concise: bool | None = True if domain == "code" else None
-                    rows.append(
-                        PostTrainRow(
-                            row_id=row_id,
-                            group_id=group_id,
-                            domain=domain,
-                            source=src,
-                            conversation=None if compact else conv,
-                            code_lang=code_lang,
-                            body_ids=array("H", rendered.record.body_ids),
-                            assistant_action_mask=bytes(rendered.assistant_action_mask),
-                            user_fp=user_fp,
-                            is_closed_tool_loop=is_closed_loop,
-                            is_concise_code=is_concise,
-                            scored_tokens=row_scored,
-                        )
-                    )
-                    accs[s_idx] += row_scored
-                    rec_counts[s_idx] += 1
-                    scored_acc += row_scored
-                    consec_misses[s_idx] = 0
-                    accepted = True
+        else:
+            new_row = _accept_local_draw_sequential(
+                strata[s_idx],
+                domain=domain,
+                draw_seed=seed + seed_base + s_idx * 100_000 + d_idx,
+                d_idx=d_idx,
+                tok=tok,
+                max_bucket=max_bucket,
+                compact=compact,
+                firewall=firewall,
+                excluded_fingerprints=excluded_fingerprints,
+                public_filter=public_filter,
+                seen_canons=seen_canons,
+                seen_sft_fps=seen_sft_fps,
+            )
+        if new_row is not None and new_row.scored_tokens is not None:
+            row_scored = new_row.scored_tokens
+            rows.append(new_row)
+            accs[s_idx] += row_scored
+            rec_counts[s_idx] += 1
+            scored_acc += row_scored
+            consec_misses[s_idx] = 0
+            accepted = True
 
         if not accepted:
             consec_misses[s_idx] += 1
@@ -2165,6 +2708,241 @@ class _OpenMathPoolEntry:
     row: PostTrainRow
 
 
+@dataclass(slots=True)
+class _PreparedOpenMathRow:
+    idx: int
+    src_kind: str
+    raw_prob_fp: str | None = None
+    adapt_reasons: tuple[tuple[str, int], ...] = ()
+    conv_none: bool = True
+    sft_reject: str | None = None
+    user_fp: str = ""
+    render_reject: str | None = None
+    row_scored: int = 0
+    fw_ok: bool = False
+    pub_hit: tuple[str, str, str] | None = None
+    excl_match: bool = False
+    conv: ChatConversation | None = None
+    body_ids: array[int] | None = None
+    mask: bytes | None = None
+
+
+def _prepare_one_openmath_row(  # noqa: PLR0911, PLR0913
+    idx: int,
+    raw_row: Mapping[str, object],
+    *,
+    max_sft_bucket: int | None,
+    compact: bool,
+    tok: Tokenizer,
+    shared: _WorkerSharedState,
+) -> _PreparedOpenMathRow:
+    """Adapt, render, and run read-only contamination screening for one OpenMathInstruct-2 row."""
+    src_kind = math_problem_source_kind(raw_row)
+    raw_prob = raw_row.get("problem")
+    raw_prob_fp = normalize_fingerprint(raw_prob) if isinstance(raw_prob, str) and raw_prob.strip() else None
+    local_counter = QuarantineCounter()
+    conv = adapt_math(
+        raw_row,
+        counter=local_counter,
+        elementary_only=True,
+        require_known_source=True,
+        source_kind=src_kind,
+    )
+    adapt_reasons = tuple(local_counter.reasons.items())
+    if conv is None:
+        return _PreparedOpenMathRow(
+            idx=idx, src_kind=src_kind, raw_prob_fp=raw_prob_fp, adapt_reasons=adapt_reasons, conv_none=True
+        )
+    if issue := sft_rejection("openmathinstruct2", conv):
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            sft_reject=issue,
+        )
+    user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+    if user_fp in shared.excl_fps:
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            user_fp=user_fp,
+        )
+    render_counter = QuarantineCounter()
+    checked = _render_and_check_bucket(tok, conv, max_sft_bucket, render_counter)
+    if checked is None:
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            user_fp=user_fp,
+            render_reject=next(iter(render_counter.reasons), "overlength"),
+        )
+    rendered, row_scored = checked
+    if row_scored < _OPENMATH_MIN_SCORED or row_scored > _OPENMATH_MAX_SCORED:
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            user_fp=user_fp,
+            render_reject="openmath_length_out_of_range",
+            row_scored=row_scored,
+        )
+    if not passes_v5_firewall_and_holdout(conv, shared.firewall):
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            user_fp=user_fp,
+            row_scored=row_scored,
+            fw_ok=False,
+        )
+    pub_hit = shared.public_filter.find_conversations_hit((conv,)) if shared.public_filter is not None else None
+    if pub_hit is not None:
+        return _PreparedOpenMathRow(
+            idx=idx,
+            src_kind=src_kind,
+            raw_prob_fp=raw_prob_fp,
+            adapt_reasons=adapt_reasons,
+            conv_none=False,
+            user_fp=user_fp,
+            row_scored=row_scored,
+            fw_ok=True,
+            pub_hit=pub_hit,
+        )
+    excl_match = bool(shared.excl_fps and matches_exclusion_fingerprints(conv, user_fp, shared.excl_fps))
+    return _PreparedOpenMathRow(
+        idx=idx,
+        src_kind=src_kind,
+        raw_prob_fp=raw_prob_fp,
+        adapt_reasons=adapt_reasons,
+        conv_none=False,
+        user_fp=user_fp,
+        row_scored=row_scored,
+        fw_ok=True,
+        pub_hit=None,
+        excl_match=excl_match,
+        conv=None if (compact or excl_match) else conv,
+        body_ids=None if excl_match else array("H", rendered.record.body_ids),
+        mask=None if excl_match else bytes(rendered.assistant_action_mask),
+    )
+
+
+def _worker_prepare_openmath_chunk(
+    task: tuple[list[tuple[int, Mapping[str, object]]], int | None, bool],
+) -> list[_PreparedOpenMathRow]:
+    """Adapt, render, and run read-only contamination checks on a chunk of OpenMathInstruct-2 rows."""
+    shared = _WORKER_RT.shared
+    tok = _WORKER_RT.tok
+    if shared is None or tok is None:
+        raise RuntimeError("OpenMath worker missing shared state or tokenizer")
+    items, max_sft_bucket, compact = task
+    return [
+        _prepare_one_openmath_row(idx, raw_row, max_sft_bucket=max_sft_bucket, compact=compact, tok=tok, shared=shared)
+        for idx, raw_row in items
+    ]
+
+
+def _replay_openmath_item(  # noqa: PLR0911, PLR0912, PLR0913
+    item: _PreparedOpenMathRow,
+    *,
+    gsm_pool: dict[str, _OpenMathPoolEntry],
+    math_pool: dict[str, _OpenMathPoolEntry],
+    gsm_tokens: int,
+    math_tokens: int,
+    gsm_new_key_cap: int,
+    math_cap: int,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    counter: QuarantineCounter,
+) -> tuple[int, int]:
+    """Replay one prepared OpenMathInstruct-2 row sequentially, returning updated `(gsm_tokens, math_tokens)`."""
+    src_kind = item.src_kind
+    cached_fp: str | None = None
+    if src_kind == "augmented_math":
+        if gsm_tokens >= gsm_new_key_cap or math_tokens >= math_cap:
+            return gsm_tokens, math_tokens
+    elif src_kind == "augmented_gsm8k" and gsm_tokens >= gsm_new_key_cap and item.raw_prob_fp is not None:
+        cached_fp = item.raw_prob_fp
+        if cached_fp not in gsm_pool:
+            return gsm_tokens, math_tokens
+    _apply_reasons(counter, item.adapt_reasons)
+    if item.conv_none:
+        return gsm_tokens, math_tokens
+    if item.sft_reject is not None:
+        counter.reject(item.sft_reject)
+        return gsm_tokens, math_tokens
+    user_fp = cached_fp if cached_fp is not None else item.user_fp
+    if user_fp in excl_fps or user_fp in sft_fps:
+        counter.reject("excluded_or_duplicate")
+        return gsm_tokens, math_tokens
+    if item.render_reject is not None:
+        counter.reject(item.render_reject)
+        return gsm_tokens, math_tokens
+    pool_map = gsm_pool if src_kind == "augmented_gsm8k" else math_pool
+    existing = pool_map.get(user_fp)
+    if existing is not None and item.row_scored >= existing.row_scored:
+        counter.reject("duplicate_longer_derivation")
+        return gsm_tokens, math_tokens
+    if not item.fw_ok:
+        counter.reject("firewall_or_holdout")
+        return gsm_tokens, math_tokens
+    if public_filter is not None and (
+        public_filter.record_check(
+            item.pub_hit, source="openmathinstruct2", row_id=f"openmathinstruct2:{item.idx}"
+        )
+        is not None
+    ):
+        counter.reject("public_benchmark_contamination")
+        return gsm_tokens, math_tokens
+    if item.excl_match or item.body_ids is None or item.mask is None:
+        counter.reject("excluded_or_duplicate")
+        return gsm_tokens, math_tokens
+    row_obj = PostTrainRow(
+        row_id=f"openmathinstruct2:{item.idx}",
+        group_id=f"openmathinstruct2:{item.idx}",
+        domain="math",
+        source="openmathinstruct2",
+        conversation=item.conv,
+        code_lang="",
+        body_ids=item.body_ids,
+        assistant_action_mask=item.mask,
+        user_fp=user_fp,
+        is_closed_tool_loop=False,
+        is_concise_code=None,
+        scored_tokens=item.row_scored,
+    )
+    delta = item.row_scored - (existing.row_scored if existing is not None else 0)
+    first_idx = existing.idx if existing is not None else item.idx
+    pool_map[user_fp] = _OpenMathPoolEntry(idx=first_idx, row_scored=item.row_scored, row=row_obj)
+    if src_kind == "augmented_gsm8k":
+        gsm_tokens += delta
+        if gsm_tokens >= gsm_new_key_cap and math_pool:
+            math_pool.clear()
+            math_tokens = 0
+    else:
+        math_tokens += delta
+    return gsm_tokens, math_tokens
+
+
+def _apply_reasons(counter: QuarantineCounter, reasons: Sequence[tuple[str, int]]) -> None:
+    """Replay worker-collected rejection reasons into the parent `QuarantineCounter` in exact order."""
+    for reason, count in reasons:
+        for _ in range(count):
+            counter.reject(reason)
+
+
 def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -2177,6 +2955,8 @@ def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     sft_fps: set[str],
     counter: QuarantineCounter,
     compact: bool,
+    pool: ProcessPool | None = None,
+    workers: int = 1,
 ) -> tuple[list[PostTrainRow], int, dict[str, int]]:
     """Ingest OpenMathInstruct-2 in scored mode: known augmented sources only, 16..384 tokens, shortest tokenized dedup, GSM-first."""
     gsm_pool: dict[str, _OpenMathPoolEntry] = {}
@@ -2186,87 +2966,116 @@ def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     gsm_new_key_cap = max(int(eff_limit * 1.25), eff_limit + 50_000)
     math_cap = min(eff_limit, max(int(eff_limit * 0.25), 50_000))
 
-    for idx, raw_row in enumerate(stream):
-        src_kind = math_problem_source_kind(raw_row)
-        cached_fp: str | None = None
-        if src_kind == "augmented_math":
-            if gsm_tokens >= gsm_new_key_cap or math_tokens >= math_cap:
-                continue
-        elif src_kind == "augmented_gsm8k" and gsm_tokens >= gsm_new_key_cap:
-            raw_prob = raw_row.get("problem")
-            if isinstance(raw_prob, str) and raw_prob.strip():
-                cached_fp = normalize_fingerprint(raw_prob)
-                if cached_fp not in gsm_pool:
+    if pool is not None and workers > 1:
+        enum_stream = enumerate(stream)
+        chunk_size = max(4_096, workers * 256)
+        while True:
+            chunk = list(itertools.islice(enum_stream, chunk_size))
+            if not chunk:
+                break
+            n_slices = min(len(chunk), workers * 2)
+            step = (len(chunk) + n_slices - 1) // n_slices
+            tasks = [
+                (chunk[pos : pos + step], max_sft_bucket, compact)
+                for pos in range(0, len(chunk), step)
+            ]
+            for batch_res in pool.map(_worker_prepare_openmath_chunk, tasks):
+                for item in batch_res:
+                    gsm_tokens, math_tokens = _replay_openmath_item(
+                        item,
+                        gsm_pool=gsm_pool,
+                        math_pool=math_pool,
+                        gsm_tokens=gsm_tokens,
+                        math_tokens=math_tokens,
+                        gsm_new_key_cap=gsm_new_key_cap,
+                        math_cap=math_cap,
+                        excl_fps=excl_fps,
+                        sft_fps=sft_fps,
+                        public_filter=public_filter,
+                        counter=counter,
+                    )
+    else:
+        for idx, raw_row in enumerate(stream):
+            src_kind = math_problem_source_kind(raw_row)
+            cached_fp = None
+            if src_kind == "augmented_math":
+                if gsm_tokens >= gsm_new_key_cap or math_tokens >= math_cap:
                     continue
-        conv = adapt_math(
-            raw_row,
-            counter=counter,
-            elementary_only=True,
-            require_known_source=True,
-            source_kind=src_kind,
-        )
-        if conv is None:
-            continue
-        if issue := sft_rejection("openmathinstruct2", conv):
-            counter.reject(issue)
-            continue
-        user_fp = (
-            cached_fp
-            if cached_fp is not None
-            else normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
-        )
-        if user_fp in excl_fps or user_fp in sft_fps:
-            counter.reject("excluded_or_duplicate")
-            continue
+            elif src_kind == "augmented_gsm8k" and gsm_tokens >= gsm_new_key_cap:
+                raw_prob = raw_row.get("problem")
+                if isinstance(raw_prob, str) and raw_prob.strip():
+                    cached_fp = normalize_fingerprint(raw_prob)
+                    if cached_fp not in gsm_pool:
+                        continue
+            conv = adapt_math(
+                raw_row,
+                counter=counter,
+                elementary_only=True,
+                require_known_source=True,
+                source_kind=src_kind,
+            )
+            if conv is None:
+                continue
+            if issue := sft_rejection("openmathinstruct2", conv):
+                counter.reject(issue)
+                continue
+            user_fp = (
+                cached_fp
+                if cached_fp is not None
+                else normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+            )
+            if user_fp in excl_fps or user_fp in sft_fps:
+                counter.reject("excluded_or_duplicate")
+                continue
 
-        pool = gsm_pool if src_kind == "augmented_gsm8k" else math_pool
-        existing = pool.get(user_fp)
-        checked = _render_and_check_bucket(tok, conv, max_sft_bucket, counter)
-        if checked is None:
-            continue
-        rendered, row_scored = checked
-        if row_scored < _OPENMATH_MIN_SCORED or row_scored > _OPENMATH_MAX_SCORED:
-            counter.reject("openmath_length_out_of_range")
-            continue
-        if existing is not None and row_scored >= existing.row_scored:
-            counter.reject("duplicate_longer_derivation")
-            continue
-        if not passes_v5_firewall_and_holdout(conv, firewall):
-            counter.reject("firewall_or_holdout")
-            continue
-        if public_filter is not None and public_filter.check_conversation(
-            conv, source="openmathinstruct2", row_id=f"openmathinstruct2:{idx}"
-        ) is not None:
-            counter.reject("public_benchmark_contamination")
-            continue
-        if excl_fps and matches_exclusion_fingerprints(conv, user_fp, excl_fps):
-            counter.reject("excluded_or_duplicate")
-            continue
+            pool_map = gsm_pool if src_kind == "augmented_gsm8k" else math_pool
+            existing = pool_map.get(user_fp)
+            checked = _render_and_check_bucket(tok, conv, max_sft_bucket, counter)
+            if checked is None:
+                continue
+            rendered, row_scored = checked
+            if row_scored < _OPENMATH_MIN_SCORED or row_scored > _OPENMATH_MAX_SCORED:
+                counter.reject("openmath_length_out_of_range")
+                continue
+            if existing is not None and row_scored >= existing.row_scored:
+                counter.reject("duplicate_longer_derivation")
+                continue
+            if not passes_v5_firewall_and_holdout(conv, firewall):
+                counter.reject("firewall_or_holdout")
+                continue
+            if public_filter is not None and public_filter.check_conversation(
+                conv, source="openmathinstruct2", row_id=f"openmathinstruct2:{idx}"
+            ) is not None:
+                counter.reject("public_benchmark_contamination")
+                continue
+            if excl_fps and matches_exclusion_fingerprints(conv, user_fp, excl_fps):
+                counter.reject("excluded_or_duplicate")
+                continue
 
-        row_obj = PostTrainRow(
-            row_id=f"openmathinstruct2:{idx}",
-            group_id=f"openmathinstruct2:{idx}",
-            domain="math",
-            source="openmathinstruct2",
-            conversation=None if compact else conv,
-            code_lang="",
-            body_ids=array("H", rendered.record.body_ids),
-            assistant_action_mask=bytes(rendered.assistant_action_mask),
-            user_fp=user_fp,
-            is_closed_tool_loop=False,
-            is_concise_code=None,
-            scored_tokens=row_scored,
-        )
-        delta = row_scored - (existing.row_scored if existing is not None else 0)
-        first_idx = existing.idx if existing is not None else idx
-        pool[user_fp] = _OpenMathPoolEntry(idx=first_idx, row_scored=row_scored, row=row_obj)
-        if src_kind == "augmented_gsm8k":
-            gsm_tokens += delta
-            if gsm_tokens >= gsm_new_key_cap and math_pool:
-                math_pool.clear()
-                math_tokens = 0
-        else:
-            math_tokens += delta
+            row_obj = PostTrainRow(
+                row_id=f"openmathinstruct2:{idx}",
+                group_id=f"openmathinstruct2:{idx}",
+                domain="math",
+                source="openmathinstruct2",
+                conversation=None if compact else conv,
+                code_lang="",
+                body_ids=array("H", rendered.record.body_ids),
+                assistant_action_mask=bytes(rendered.assistant_action_mask),
+                user_fp=user_fp,
+                is_closed_tool_loop=False,
+                is_concise_code=None,
+                scored_tokens=row_scored,
+            )
+            delta = row_scored - (existing.row_scored if existing is not None else 0)
+            first_idx = existing.idx if existing is not None else idx
+            pool_map[user_fp] = _OpenMathPoolEntry(idx=first_idx, row_scored=row_scored, row=row_obj)
+            if src_kind == "augmented_gsm8k":
+                gsm_tokens += delta
+                if gsm_tokens >= gsm_new_key_cap and math_pool:
+                    math_pool.clear()
+                    math_tokens = 0
+            else:
+                math_tokens += delta
 
     selected: list[PostTrainRow] = []
     kept_scored = 0
@@ -2293,8 +3102,8 @@ def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 @dataclass(slots=True)
 class _PendingOciRewrite:
     idx: int
-    orig_conv: ChatConversation
-    concise_conv: ChatConversation
+    orig_conv: ChatConversation | None
+    concise_conv: ChatConversation | None
     rewritten_code: str
     tests: tuple[str, ...]
     user_fp: str
@@ -2336,10 +3145,10 @@ class _StandardSourceCounts:
 
 @app.function(
     image=_cpu_image,
-    cpu=4.0,
-    memory=3072,
+    cpu=float(VERIFIER_CPU_CORES),
+    memory=VERIFIER_MEMORY_MIB,
     timeout=60,
-    max_containers=1,
+    max_containers=VERIFIER_MAX_CONTAINERS,
     min_containers=0,
     scaledown_window=2,
     retries=0,
@@ -2352,18 +3161,54 @@ def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list
     start = time.perf_counter()
     batch = list(zip(programs, suites, strict=True))
     # Vary hash iteration and pseudorandom choices without making admission depend on process startup.
-    first = verify_python_code_tests_batch(batch, seed=42)
-    second = verify_python_code_tests_batch(batch, seed=43)
+    isolated = not modal.is_local()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_first = ex.submit(verify_python_code_tests_batch, batch, seed=42, isolated_container=isolated)
+        fut_second = ex.submit(verify_python_code_tests_batch, batch, seed=43, isolated_container=isolated)
+        first = fut_first.result()
+        second = fut_second.result()
     verdicts = [None if a is None or b is None else a and b for a, b in zip(first, second, strict=True)]
     return verdicts, time.perf_counter() - start
 
 
+def _run_python_test_batches_parallel(
+    test_keys: Sequence[tuple[str, tuple[str, ...]]],
+    *,
+    verdict_cache: dict[tuple[str, tuple[str, ...]], bool | None],
+    python_verifier: PythonVerifier | None = None,
+) -> float:
+    """Run unique cases on the isolated Modal verifier or an explicitly supplied backend."""
+    if not test_keys:
+        return 0.0
+    batches = [
+        test_keys[pos : pos + _OCI_TEST_VERIFY_BATCH_SIZE]
+        for pos in range(0, len(test_keys), _OCI_TEST_VERIFY_BATCH_SIZE)
+    ]
+    prog_batches = [[code for code, _ in b] for b in batches]
+    suite_batches = [[list(tests) for _, tests in b] for b in batches]
+    total_elapsed = 0.0
+    if python_verifier is not None:
+        results = map(python_verifier, prog_batches, suite_batches, strict=True)
+    elif len(batches) == 1:
+        results = [run_python_tests.remote(prog_batches[0], suite_batches[0])]
+    else:
+        results = cast("Iterable[tuple[list[bool | None], float]]", run_python_tests.map(prog_batches, suite_batches))
+    for batch_keys, (verdicts, elapsed_s) in zip(batches, results, strict=True):
+        total_elapsed += elapsed_s
+        verdict_cache.update(zip(batch_keys, verdicts, strict=True))
+    return total_elapsed
+
+
 def _resolve_oci_batch_verdicts(
     pending: Sequence[_PendingOciRewrite],
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None] | None,
     counts: _StandardSourceCounts,
     *,
-    python_verifier: PythonVerifier | None,
+    python_verifier: PythonVerifier | None = None,
 ) -> list[bool | None]:
+    """Return cached batch test verdicts when available, else invoke the isolated Python test worker."""
+    if verdict_cache is not None and all((p.rewritten_code, p.tests) in verdict_cache for p in pending):
+        return [verdict_cache[(p.rewritten_code, p.tests)] for p in pending]
     run = python_verifier if python_verifier is not None else run_python_tests.remote
     verdicts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
     counts.verifier_elapsed_s += elapsed_s
@@ -2386,12 +3231,13 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     compact: bool,
     rows: list[PostTrainRow],
     counts: _StandardSourceCounts,
-    python_verifier: PythonVerifier | None,
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None] | None = None,
+    python_verifier: PythonVerifier | None = None,
 ) -> None:
     """Test the emitted Python, including unchanged and explanatory rows in strict builds."""
     if not pending:
         return
-    verdicts = _resolve_oci_batch_verdicts(pending, counts, python_verifier=python_verifier)
+    verdicts = _resolve_oci_batch_verdicts(pending, verdict_cache, counts, python_verifier=python_verifier)
     for item, passed in zip(pending, verdicts, strict=True):
         if (split_magicoder and counts.kept_py >= py_limit) or (not split_magicoder and counts.kept_scored >= eff_limit):
             break
@@ -2437,7 +3283,7 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
             counter.reject("python_test_timeout")
             continue
         counter.reject("python_failed_tests" if not item.allow_fallback else "concise_rewrite_failed_tests")
-        if not item.allow_fallback:
+        if not item.allow_fallback or item.orig_conv is None:
             continue
         if (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit:
             continue
@@ -2636,6 +3482,832 @@ def _adapt_and_precheck_hf_row(  # noqa: PLR0911, PLR0913
     return conv, prepped, code_lang, True, user_fp
 
 
+@dataclass(frozen=True, slots=True)
+class _HfChunkCfg:
+    name: str
+    spec_domain: str
+    use_scored_budget: bool
+    split_magicoder: bool
+    opencodeinstruct_concise_share: float
+    require_tests: bool
+    max_sft_bucket: int | None
+    compact: bool
+    non_concise_already_full: bool
+
+
+@dataclass(slots=True)
+class _PreparedOciCand:
+    reject: str | None = None
+    pub_checked: bool = False
+    pub_hit: tuple[str, str, str] | None = None
+    pending: _PendingOciRewrite | None = None
+
+
+@dataclass(slots=True)
+class _PreparedStdCand:
+    reject: str | None = None
+    pub_checked: bool = False
+    pub_hit: tuple[str, str, str] | None = None
+    conv: ChatConversation | None = None
+    body_ids: array[int] | None = None
+    mask: bytes | None = None
+    row_scored: int = 0
+    has_rendered: bool = False
+    is_closed_loop: bool = False
+
+
+@dataclass(slots=True)
+class _PreparedHfRow:
+    idx: int
+    adapt_reasons: tuple[tuple[str, int], ...] = ()
+    conv_none: bool = True
+    code_lang: str = ""
+    skip_codefeedback_py: bool = False
+    pre_sft_reject: str | None = None
+    orig_user_fp: str = ""
+    orig_excluded: bool = False
+    think_reject: str | None = None
+    converted: bool = False
+    user_fp: str = ""
+    conv_excluded: bool = False
+    rating_reject: bool = False
+    questions: frozenset[str] = frozenset()
+    sft_reject: str | None = None
+    must_clean: bool = False
+    is_py_code_branch: bool = False
+    is_concise: bool | None = None
+    has_row_tests: bool = False
+    has_rewritten: bool = False
+    oci_rewritten: _PreparedOciCand | None = None
+    oci_orig: _PreparedOciCand | None = None
+    std_cand: _PreparedStdCand | None = None
+
+
+def _prepare_oci_candidate(  # noqa: PLR0911, PLR0913
+    *,
+    idx: int,
+    name: str,
+    conv: ChatConversation,
+    concise_cand: ChatConversation,
+    row_tests: tuple[str, ...],
+    require_tests: bool,
+    is_concise: bool,
+    allow_fallback: bool,
+    user_fp: str,
+    tok: Tokenizer,
+    max_sft_bucket: int | None,
+    firewall: BenchmarkFirewall | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    compact: bool,
+    fw_ok_conv: bool | None = None,
+) -> tuple[_PreparedOciCand, bool | None]:
+    """Pure read-only version of `_try_make_pending_oci_rewrite` for forked workers."""
+    if issue := sft_rejection(name, concise_cand):
+        return _PreparedOciCand(reject=issue), fw_ok_conv
+    extra_tests: tuple[str, ...] = ()
+    if require_tests:
+        plan = python_test_plan(concise_cand, row_tests)
+        if plan is None:
+            return _PreparedOciCand(reject="missing_or_weak_python_tests"), fw_ok_conv
+        code, extra_tests = plan
+    else:
+        code = concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```")
+    render_counter = QuarantineCounter()
+    c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, render_counter)
+    if c_checked is None:
+        return _PreparedOciCand(reject=next(iter(render_counter.reasons), "overlength")), fw_ok_conv
+    c_rendered, c_scored = c_checked
+    if fw_ok_conv is None:
+        fw_ok_conv = passes_v5_firewall_and_holdout(conv, firewall)
+    if not fw_ok_conv or (concise_cand is not conv and not passes_v5_firewall_and_holdout(concise_cand, firewall)):
+        return _PreparedOciCand(reject="firewall_or_holdout"), fw_ok_conv
+    pub_checked = public_filter is not None
+    pub_hit = public_filter.find_conversations_hit((conv, concise_cand)) if public_filter is not None else None
+    if pub_hit is not None:
+        return (
+            _PreparedOciCand(reject="public_benchmark_contamination", pub_checked=True, pub_hit=pub_hit),
+            fw_ok_conv,
+        )
+    if excl_fps and matches_exclusion_fingerprints(concise_cand, user_fp, excl_fps):
+        return (
+            _PreparedOciCand(reject="excluded_or_duplicate", pub_checked=pub_checked, pub_hit=None),
+            fw_ok_conv,
+        )
+    pending = _PendingOciRewrite(
+        idx=idx,
+        orig_conv=conv if (allow_fallback or not compact) else None,
+        concise_conv=None if compact else concise_cand,
+        rewritten_code=code,
+        is_concise=is_concise,
+        allow_fallback=allow_fallback,
+        tests=(*row_tests, *extra_tests),
+        solution_digest=hashlib.sha256(code.strip().encode()).digest() if require_tests else None,
+        prompt_assertions=len(extra_tests),
+        user_fp=user_fp,
+        concise_body=array("H", c_rendered.record.body_ids),
+        concise_mask=bytes(c_rendered.assistant_action_mask),
+        concise_scored=c_scored,
+    )
+    return _PreparedOciCand(pub_checked=pub_checked, pub_hit=None, pending=pending), fw_ok_conv
+
+
+def _prepare_std_candidate(  # noqa: PLR0913
+    *,
+    conv: ChatConversation,
+    final_conv: ChatConversation,
+    converted: bool,
+    user_fp: str,
+    use_scored_budget: bool,
+    max_sft_bucket: int | None,
+    is_direct_chat: bool,
+    is_sys_think: bool,
+    tok: Tokenizer,
+    firewall: BenchmarkFirewall | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    compact: bool,
+    fw_ok_conv: bool | None = None,
+) -> _PreparedStdCand:
+    """Pure read-only standard rendering, turn-limit, firewall, and contamination check for forked workers."""
+    rendered: TrainingRecord | None = None
+    row_scored = 0
+    if use_scored_budget or max_sft_bucket is not None:
+        render_counter = QuarantineCounter()
+        checked = _render_and_check_bucket(tok, final_conv, max_sft_bucket, render_counter)
+        if checked is None:
+            return _PreparedStdCand(reject=next(iter(render_counter.reasons), "overlength"))
+        rendered, row_scored = checked
+    if is_direct_chat or is_sys_think:
+        chat_counter = QuarantineCounter()
+        if not _check_chat_turn_limits_and_repetition(
+            final_conv,
+            rendered.record.body_ids if rendered is not None else None,
+            rendered.assistant_spans if rendered is not None else None,
+            is_think_source=is_sys_think,
+            counter=chat_counter,
+        ):
+            return _PreparedStdCand(reject=next(iter(chat_counter.reasons), "assistant_turn_overlength"))
+    if fw_ok_conv is None:
+        fw_ok_conv = passes_v5_firewall_and_holdout(conv, firewall)
+    if not fw_ok_conv or (converted and not passes_v5_firewall_and_holdout(final_conv, firewall)):
+        return _PreparedStdCand(reject="firewall_or_holdout")
+    pub_checked = public_filter is not None
+    pub_hit = (
+        public_filter.find_conversations_hit((conv, final_conv) if converted else (conv,))
+        if public_filter is not None
+        else None
+    )
+    if pub_hit is not None:
+        return _PreparedStdCand(reject="public_benchmark_contamination", pub_checked=True, pub_hit=pub_hit)
+    if excl_fps and matches_exclusion_fingerprints(final_conv, user_fp, excl_fps):
+        return _PreparedStdCand(reject="excluded_or_duplicate", pub_checked=pub_checked, pub_hit=None)
+    pre_body = array("H", rendered.record.body_ids) if rendered is not None else None
+    pre_mask = bytes(rendered.assistant_action_mask) if rendered is not None else None
+    is_closed_loop = not final_conv.call_only and any(t.role == "tool" for t in final_conv.turns)
+    keep_conv = None if (compact and pre_body is not None and pre_mask is not None) else final_conv
+    return _PreparedStdCand(
+        pub_checked=pub_checked,
+        pub_hit=None,
+        conv=keep_conv,
+        body_ids=pre_body,
+        mask=pre_mask,
+        row_scored=row_scored,
+        has_rendered=rendered is not None,
+        is_closed_loop=is_closed_loop,
+    )
+
+
+def _worker_prepare_standard_hf_chunk(  # noqa: PLR0912, PLR0914, PLR0915
+    task: tuple[list[tuple[int, Mapping[str, object]]], _HfChunkCfg],
+) -> list[_PreparedHfRow]:
+    """Adapt, screen, render, and prepare candidate branches for a chunk of HF rows inside a forked worker."""
+    shared = _WORKER_RT.shared
+    tok = _WORKER_RT.tok
+    if shared is None or tok is None:
+        raise RuntimeError("HF ingestion worker missing shared state or tokenizer")
+    items, cfg = task
+    name = cfg.name
+    is_direct_chat = name in _DIRECT_CHAT_SMOLTALK_SOURCES
+    is_sys_think = name == "smoltalk2_system_think"
+    concise_source = name in {"opencodeinstruct", "magicoder_oss"}
+    firewall = shared.firewall
+    public_filter = shared.public_filter
+    excl_fps = shared.excl_fps
+    out: list[_PreparedHfRow] = []
+
+    for idx, raw_row in items:
+        local_counter = QuarantineCounter()
+        conv, code_lang = _adapt_sft_hf_row(name, raw_row, local_counter)
+        if conv is None:
+            if name not in _SELF_COUNTING_ADAPTERS:
+                local_counter.reject("invalid_row")
+            out.append(_PreparedHfRow(idx=idx, adapt_reasons=tuple(local_counter.reasons.items()), conv_none=True))
+            continue
+        adapt_reasons = tuple(local_counter.reasons.items())
+        if cfg.use_scored_budget and name == "codefeedback" and code_lang == "python":
+            out.append(
+                _PreparedHfRow(
+                    idx=idx,
+                    adapt_reasons=adapt_reasons,
+                    conv_none=False,
+                    code_lang=code_lang,
+                    skip_codefeedback_py=True,
+                )
+            )
+            continue
+        if cfg.max_sft_bucket is not None and _conv_text_chars(conv) > cfg.max_sft_bucket * 8:
+            out.append(
+                _PreparedHfRow(
+                    idx=idx,
+                    adapt_reasons=adapt_reasons,
+                    conv_none=False,
+                    code_lang=code_lang,
+                    pre_sft_reject="overlength",
+                )
+            )
+            continue
+        orig_user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+        if orig_user_fp in excl_fps:
+            out.append(
+                _PreparedHfRow(
+                    idx=idx,
+                    adapt_reasons=adapt_reasons,
+                    conv_none=False,
+                    code_lang=code_lang,
+                    orig_user_fp=orig_user_fp,
+                    orig_excluded=True,
+                )
+            )
+            continue
+        final_conv = conv
+        converted = False
+        user_fp = orig_user_fp
+        if is_sys_think:
+            prepped = prepare_explicit_think_conversation(conv)
+            if prepped is None:
+                out.append(
+                    _PreparedHfRow(
+                        idx=idx,
+                        adapt_reasons=adapt_reasons,
+                        conv_none=False,
+                        code_lang=code_lang,
+                        orig_user_fp=orig_user_fp,
+                        think_reject="think_format_or_content_rejected",
+                    )
+                )
+                continue
+            if prepped is not conv:
+                final_conv = prepped
+                converted = True
+                user_fp = normalize_fingerprint("\n".join(t.content for t in prepped.turns if t.role == "user"))
+                if user_fp in excl_fps:
+                    out.append(
+                        _PreparedHfRow(
+                            idx=idx,
+                            adapt_reasons=adapt_reasons,
+                            conv_none=False,
+                            code_lang=code_lang,
+                            orig_user_fp=orig_user_fp,
+                            converted=True,
+                            user_fp=user_fp,
+                            conv_excluded=True,
+                        )
+                    )
+                    continue
+        if cfg.require_tests and not passes_python_source_review(raw_row):
+            out.append(
+                _PreparedHfRow(
+                    idx=idx,
+                    adapt_reasons=adapt_reasons,
+                    conv_none=False,
+                    code_lang=code_lang,
+                    orig_user_fp=orig_user_fp,
+                    converted=converted,
+                    user_fp=user_fp,
+                    rating_reject=True,
+                )
+            )
+            continue
+        questions = frozenset(
+            normalize_fingerprint(t.content)
+            for t in final_conv.turns
+            if name == "smoltalk2_magpie" and t.role == "user" and len(t.content.strip()) >= 100
+        )
+        issue = sft_rejection(name, final_conv)
+        must_clean = (
+            issue == "python_unused_fixture"
+            and cfg.use_scored_budget
+            and concise_source
+            and code_lang == "python"
+        )
+        if issue and not must_clean:
+            out.append(
+                _PreparedHfRow(
+                    idx=idx,
+                    adapt_reasons=adapt_reasons,
+                    conv_none=False,
+                    code_lang=code_lang,
+                    orig_user_fp=orig_user_fp,
+                    converted=converted,
+                    user_fp=user_fp,
+                    questions=questions,
+                    sft_reject=issue,
+                )
+            )
+            continue
+
+        is_concise: bool | None = None
+        if cfg.spec_domain == "code" and code_lang == "python":
+            is_concise = is_concise_code_conversation(conv)
+            can_rewrite = (
+                not is_concise
+                and cfg.use_scored_budget
+                and cfg.opencodeinstruct_concise_share > 0.0
+                and concise_source
+            )
+            if cfg.require_tests or must_clean or can_rewrite:
+                row_tests = extract_row_unit_tests(raw_row)
+                has_row_tests = bool(row_tests)
+                rewritten_conv = (
+                    make_concise_python_conversation(conv)
+                    if has_row_tests and (must_clean or not is_concise)
+                    else None
+                )
+                has_rewritten = rewritten_conv is not None
+                allow_fallback = not (cfg.require_tests or must_clean)
+                fw_ok_conv: bool | None = None
+                oci_rewritten: _PreparedOciCand | None = None
+                oci_orig: _PreparedOciCand | None = None
+                std_cand: _PreparedStdCand | None = None
+                if rewritten_conv is not None:
+                    oci_rewritten, fw_ok_conv = _prepare_oci_candidate(
+                        idx=idx,
+                        name=name,
+                        conv=conv,
+                        concise_cand=rewritten_conv,
+                        row_tests=row_tests,
+                        require_tests=cfg.require_tests,
+                        is_concise=True,
+                        allow_fallback=allow_fallback,
+                        user_fp=user_fp,
+                        tok=tok,
+                        max_sft_bucket=cfg.max_sft_bucket,
+                        firewall=firewall,
+                        public_filter=public_filter,
+                        excl_fps=excl_fps,
+                        compact=cfg.compact,
+                        fw_ok_conv=fw_ok_conv,
+                    )
+                if cfg.require_tests and not must_clean and (is_concise or not cfg.non_concise_already_full):
+                    oci_orig, fw_ok_conv = _prepare_oci_candidate(
+                        idx=idx,
+                        name=name,
+                        conv=conv,
+                        concise_cand=conv,
+                        row_tests=row_tests,
+                        require_tests=True,
+                        is_concise=is_concise,
+                        allow_fallback=False,
+                        user_fp=user_fp,
+                        tok=tok,
+                        max_sft_bucket=cfg.max_sft_bucket,
+                        firewall=firewall,
+                        public_filter=public_filter,
+                        excl_fps=excl_fps,
+                        compact=cfg.compact,
+                        fw_ok_conv=fw_ok_conv,
+                    )
+                if not cfg.require_tests and not must_clean and not cfg.non_concise_already_full:
+                    std_cand = _prepare_std_candidate(
+                        conv=conv,
+                        final_conv=final_conv,
+                        converted=converted,
+                        user_fp=user_fp,
+                        use_scored_budget=cfg.use_scored_budget,
+                        max_sft_bucket=cfg.max_sft_bucket,
+                        is_direct_chat=is_direct_chat,
+                        is_sys_think=is_sys_think,
+                        tok=tok,
+                        firewall=firewall,
+                        public_filter=public_filter,
+                        excl_fps=excl_fps,
+                        compact=cfg.compact,
+                        fw_ok_conv=fw_ok_conv,
+                    )
+                out.append(
+                    _PreparedHfRow(
+                        idx=idx,
+                        adapt_reasons=adapt_reasons,
+                        conv_none=False,
+                        code_lang=code_lang,
+                        orig_user_fp=orig_user_fp,
+                        converted=converted,
+                        user_fp=user_fp,
+                        questions=questions,
+                        must_clean=must_clean,
+                        is_py_code_branch=True,
+                        is_concise=is_concise,
+                        has_row_tests=has_row_tests,
+                        has_rewritten=has_rewritten,
+                        oci_rewritten=oci_rewritten,
+                        oci_orig=oci_orig,
+                        std_cand=std_cand,
+                    )
+                )
+                continue
+
+        std_cand = _prepare_std_candidate(
+            conv=conv,
+            final_conv=final_conv,
+            converted=converted,
+            user_fp=user_fp,
+            use_scored_budget=cfg.use_scored_budget,
+            max_sft_bucket=cfg.max_sft_bucket,
+            is_direct_chat=is_direct_chat,
+            is_sys_think=is_sys_think,
+            tok=tok,
+            firewall=firewall,
+            public_filter=public_filter,
+            excl_fps=excl_fps,
+            compact=cfg.compact,
+        )
+        out.append(
+            _PreparedHfRow(
+                idx=idx,
+                adapt_reasons=adapt_reasons,
+                conv_none=False,
+                code_lang=code_lang,
+                orig_user_fp=orig_user_fp,
+                converted=converted,
+                user_fp=user_fp,
+                questions=questions,
+                is_concise=is_concise,
+                std_cand=std_cand,
+            )
+        )
+    return out
+
+
+def _standard_hf_budget_reached(  # noqa: PLR0913
+    counts: _StandardSourceCounts,
+    *,
+    use_scored_budget: bool,
+    split_magicoder: bool,
+    eff_limit: int,
+    py_limit: int,
+    non_py_limit: int,
+) -> bool:
+    """Return True when the active row or scored-token budget for one HF source is satisfied."""
+    if not use_scored_budget:
+        return counts.kept >= eff_limit
+    if split_magicoder:
+        return counts.kept_py >= py_limit and counts.kept_non_py >= non_py_limit
+    return counts.kept_scored >= eff_limit
+
+
+def _collect_chunk_python_tests(
+    prepared_batches: Sequence[Sequence[_PreparedHfRow]],
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Collect unique uncached `(code, tests)` pairs across all prepared Python candidates in a chunk."""
+    needed: list[tuple[str, tuple[str, ...]]] = []
+    seen: set[tuple[str, tuple[str, ...]]] = set(verdict_cache)
+    for batch in prepared_batches:
+        for item in batch:
+            if not item.is_py_code_branch:
+                continue
+            for cand in (item.oci_rewritten, item.oci_orig):
+                if cand is not None and cand.pending is not None:
+                    key = (cand.pending.rewritten_code, cand.pending.tests)
+                    if key not in seen:
+                        seen.add(key)
+                        needed.append(key)
+    return needed
+
+
+def _replay_prepared_hf_item(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915
+    item: _PreparedHfRow,
+    *,
+    name: str,
+    spec_domain: str,
+    split_magicoder: bool,
+    concise_source: bool,
+    require_tests: bool,
+    opencodeinstruct_concise_share: float,
+    eff_limit: int,
+    py_limit: int,
+    non_py_limit: int,
+    non_concise_py_limit: int,
+    tok: Tokenizer,
+    max_sft_bucket: int | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    seen_questions: set[str],
+    counter: QuarantineCounter,
+    compact: bool,
+    rows: list[PostTrainRow],
+    counts: _StandardSourceCounts,
+    pending_oci: list[_PendingOciRewrite],
+    pending_oci_tokens: int,
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None],
+    python_verifier: PythonVerifier | None = None,
+) -> int:
+    """Replay one prepared HF row sequentially and return updated `pending_oci_tokens`."""
+    _apply_reasons(counter, item.adapt_reasons)
+    if item.conv_none:
+        return pending_oci_tokens
+    if item.skip_codefeedback_py:
+        counter.reject("python_skipped_for_non_python_quota")
+        return pending_oci_tokens
+    if split_magicoder and item.code_lang == "python" and counts.kept_py >= py_limit:
+        counter.reject("python_quota_full")
+        return pending_oci_tokens
+    if split_magicoder and item.code_lang != "python" and counts.kept_non_py >= non_py_limit:
+        counter.reject("non_python_quota_full")
+        return pending_oci_tokens
+    if item.pre_sft_reject is not None:
+        counter.reject(item.pre_sft_reject)
+        return pending_oci_tokens
+    if item.orig_excluded or item.orig_user_fp in sft_fps:
+        counter.reject("excluded_or_duplicate")
+        return pending_oci_tokens
+    if item.think_reject is not None:
+        counter.reject(item.think_reject)
+        return pending_oci_tokens
+    if item.converted and (item.conv_excluded or item.user_fp in sft_fps):
+        counter.reject("excluded_or_duplicate")
+        return pending_oci_tokens
+    if item.rating_reject:
+        counter.reject("missing_or_low_python_ratings")
+        return pending_oci_tokens
+    if item.questions and not seen_questions.isdisjoint(item.questions):
+        counter.reject("duplicate_user_turn")
+        return pending_oci_tokens
+    if item.sft_reject is not None:
+        counter.reject(item.sft_reject)
+        return pending_oci_tokens
+
+    if item.is_py_code_branch:
+        non_concise_full = (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit
+        want_concise = (
+            non_concise_full
+            or counts.kept_py_for_concise == 0
+            or (counts.kept_concise_py / float(counts.kept_py_for_concise)) < opencodeinstruct_concise_share
+        )
+        has_rt = item.has_row_tests if (require_tests or item.must_clean or want_concise) else False
+        rewrite = item.must_clean or (want_concise and not item.is_concise)
+        chosen_oci: _PreparedOciCand | None = None
+        if rewrite and has_rt and item.has_rewritten:
+            chosen_oci = item.oci_rewritten
+        elif item.must_clean:
+            counter.reject("python_unused_fixture")
+            return pending_oci_tokens
+        elif require_tests and (item.is_concise or not non_concise_full):
+            chosen_oci = item.oci_orig
+        if chosen_oci is not None:
+            if chosen_oci.pub_checked and public_filter is not None:
+                _ = public_filter.record_check(chosen_oci.pub_hit, source=name, row_id=f"{name}:{item.idx}")
+            if chosen_oci.reject is not None:
+                counter.reject(chosen_oci.reject)
+            elif chosen_oci.pending is not None:
+                pending_oci.append(chosen_oci.pending)
+                pending_oci_tokens += chosen_oci.pending.concise_scored
+            flush_budget_reached = (
+                counts.kept_py + pending_oci_tokens >= py_limit
+                if split_magicoder
+                else counts.kept_scored + pending_oci_tokens >= eff_limit
+            )
+            if len(pending_oci) >= _OCI_TEST_VERIFY_BATCH_SIZE or (pending_oci and flush_budget_reached):
+                _flush_oci_rewrite_batch(
+                    pending_oci,
+                    source_name=name,
+                    split_magicoder=split_magicoder,
+                    tok=tok,
+                    eff_limit=eff_limit,
+                    py_limit=py_limit,
+                    non_concise_py_limit=non_concise_py_limit,
+                    max_sft_bucket=max_sft_bucket,
+                    excl_fps=excl_fps,
+                    sft_fps=sft_fps,
+                    counter=counter,
+                    compact=compact,
+                    rows=rows,
+                    counts=counts,
+                    verdict_cache=verdict_cache,
+                    python_verifier=python_verifier,
+                )
+                return 0
+            return pending_oci_tokens
+        if non_concise_full:
+            counter.reject("missing_unit_tests_for_concise_rewrite" if not has_rt else "non_concise_quota_full")
+            return pending_oci_tokens
+
+    std = item.std_cand
+    if std is None:
+        raise RuntimeError(f"Prepared HF row {name}:{item.idx} missing standard candidate")
+    if std.pub_checked and public_filter is not None:
+        _ = public_filter.record_check(std.pub_hit, source=name, row_id=f"{name}:{item.idx}")
+    if std.reject is not None:
+        counter.reject(std.reject)
+        return pending_oci_tokens
+    rows.append(
+        PostTrainRow(
+            row_id=f"{name}:{item.idx}",
+            group_id=f"{name}:{item.idx}",
+            domain=spec_domain,
+            source=name,
+            conversation=std.conv,
+            code_lang=item.code_lang,
+            body_ids=std.body_ids,
+            assistant_action_mask=std.mask,
+            user_fp=item.user_fp,
+            is_closed_tool_loop=std.is_closed_loop,
+            is_concise_code=item.is_concise,
+            scored_tokens=std.row_scored if std.has_rendered else None,
+        )
+    )
+    sft_fps.add(item.user_fp)
+    seen_questions.update(item.questions)
+    counts.kept += 1
+    if std.has_rendered:
+        counts.kept_scored += std.row_scored
+        if spec_domain == "code" and item.code_lang == "python" and concise_source:
+            counts.kept_py_for_concise += std.row_scored
+            if item.is_concise:
+                counts.kept_concise_py += std.row_scored
+        if split_magicoder:
+            if item.code_lang == "python":
+                counts.kept_py += std.row_scored
+            else:
+                counts.kept_non_py += std.row_scored
+    return pending_oci_tokens
+
+
+def _ingest_standard_hf_source_parallel(  # noqa: PLR0912, PLR0913, PLR0914
+    tok: Tokenizer,
+    *,
+    pool: ProcessPool,
+    workers: int,
+    name: str,
+    spec: SourceSpec,
+    stream: Iterator[Mapping[str, object]],
+    use_scored_budget: bool,
+    split_magicoder: bool,
+    eff_limit: int,
+    py_limit: int,
+    non_py_limit: int,
+    opencodeinstruct_concise_share: float,
+    require_tested_imported_code: bool,
+    max_sft_bucket: int | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    counter: QuarantineCounter,
+    compact: bool,
+    rows: list[PostTrainRow],
+    python_verifier: PythonVerifier | None = None,
+) -> _StandardSourceCounts:
+    """Chunked Stage-A (fork workers) + Stage-B (parallel Python tests) + Stage-C (exact sequential replay)."""
+    counts = _StandardSourceCounts()
+    py_concise_budget_base = py_limit if split_magicoder else eff_limit
+    non_concise_py_limit = (
+        max(0, round(py_concise_budget_base * (1.0 - opencodeinstruct_concise_share)))
+        if (use_scored_budget and opencodeinstruct_concise_share > 0.0)
+        else py_concise_budget_base
+    )
+    pending_oci: list[_PendingOciRewrite] = []
+    pending_oci_tokens = 0
+    concise_source = name in {"opencodeinstruct", "magicoder_oss"}
+    seen_questions: set[str] = set()
+    require_tests = require_tested_imported_code and spec.domain == "code"
+    verdict_cache: dict[tuple[str, tuple[str, ...]], bool | None] = {}
+    enum_stream = enumerate(stream)
+    done = False
+
+    while not done:
+        if _standard_hf_budget_reached(
+            counts,
+            use_scored_budget=use_scored_budget,
+            split_magicoder=split_magicoder,
+            eff_limit=eff_limit,
+            py_limit=py_limit,
+            non_py_limit=non_py_limit,
+        ):
+            break
+
+        if require_tests:
+            rem_tok = max(0, eff_limit - counts.kept_scored)
+            chunk_size = 2_048 if rem_tok < 500_000 else 16_384
+        elif use_scored_budget:
+            rem_tok = max(0, eff_limit - counts.kept_scored)
+            chunk_size = 1_024 if rem_tok < 150_000 else max(2_048, workers * 128)
+        else:
+            chunk_size = max(256, min(2_048, max(1, eff_limit - counts.kept) * 4))
+
+        raw_chunk = list(itertools.islice(enum_stream, chunk_size))
+        if not raw_chunk:
+            break
+
+        non_concise_already_full = (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit
+        chunk_cfg = _HfChunkCfg(
+            name=name,
+            spec_domain=spec.domain,
+            use_scored_budget=use_scored_budget,
+            split_magicoder=split_magicoder,
+            opencodeinstruct_concise_share=opencodeinstruct_concise_share,
+            require_tests=require_tests,
+            max_sft_bucket=max_sft_bucket,
+            compact=compact,
+            non_concise_already_full=non_concise_already_full,
+        )
+        n_slices = min(len(raw_chunk), workers * 2)
+        step = (len(raw_chunk) + n_slices - 1) // n_slices
+        worker_tasks = [(raw_chunk[pos : pos + step], chunk_cfg) for pos in range(0, len(raw_chunk), step)]
+        prepared_batches = pool.map(_worker_prepare_standard_hf_chunk, worker_tasks)
+
+        # Stage B: collect and execute all candidate Python test batches in parallel across containers/cores.
+        if require_tests or concise_source:
+            needed_tests = _collect_chunk_python_tests(prepared_batches, verdict_cache)
+            if needed_tests:
+                counts.verifier_elapsed_s += _run_python_test_batches_parallel(
+                    needed_tests,
+                    verdict_cache=verdict_cache,
+                    python_verifier=python_verifier,
+                )
+
+        # Stage C: exact sequential replay preserving all quotas, dedup, quarantine counts, and 64-item flushes.
+        for batch in prepared_batches:
+            for item in batch:
+                if _standard_hf_budget_reached(
+                    counts,
+                    use_scored_budget=use_scored_budget,
+                    split_magicoder=split_magicoder,
+                    eff_limit=eff_limit,
+                    py_limit=py_limit,
+                    non_py_limit=non_py_limit,
+                ):
+                    done = True
+                    break
+                pending_oci_tokens = _replay_prepared_hf_item(
+                    item,
+                    name=name,
+                    spec_domain=spec.domain,
+                    split_magicoder=split_magicoder,
+                    concise_source=concise_source,
+                    require_tests=require_tests,
+                    opencodeinstruct_concise_share=opencodeinstruct_concise_share,
+                    eff_limit=eff_limit,
+                    py_limit=py_limit,
+                    non_py_limit=non_py_limit,
+                    non_concise_py_limit=non_concise_py_limit,
+                    tok=tok,
+                    max_sft_bucket=max_sft_bucket,
+                    public_filter=public_filter,
+                    excl_fps=excl_fps,
+                    sft_fps=sft_fps,
+                    seen_questions=seen_questions,
+                    counter=counter,
+                    compact=compact,
+                    rows=rows,
+                    counts=counts,
+                    pending_oci=pending_oci,
+                    pending_oci_tokens=pending_oci_tokens,
+                    verdict_cache=verdict_cache,
+                    python_verifier=python_verifier,
+                )
+            if done:
+                break
+
+        if pending_oci:
+            keep_keys = {(p.rewritten_code, p.tests) for p in pending_oci}
+            verdict_cache = {k: v for k, v in verdict_cache.items() if k in keep_keys}
+        else:
+            verdict_cache.clear()
+
+    if pending_oci and (counts.kept_py < py_limit if split_magicoder else counts.kept_scored < eff_limit):
+        _flush_oci_rewrite_batch(
+            pending_oci,
+            source_name=name,
+            split_magicoder=split_magicoder,
+            tok=tok,
+            eff_limit=eff_limit,
+            py_limit=py_limit,
+            non_concise_py_limit=non_concise_py_limit,
+            max_sft_bucket=max_sft_bucket,
+            excl_fps=excl_fps,
+            sft_fps=sft_fps,
+            counter=counter,
+            compact=compact,
+            rows=rows,
+            counts=counts,
+            verdict_cache=verdict_cache,
+            python_verifier=python_verifier,
+        )
+    return counts
+
+
 def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -2657,9 +4329,39 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     counter: QuarantineCounter,
     compact: bool,
     rows: list[PostTrainRow],
-    python_verifier: PythonVerifier | None,
+    pool: ProcessPool | None = None,
+    workers: int = 1,
+    python_verifier: PythonVerifier | None = None,
 ) -> _StandardSourceCounts:
     """Stream, filter, optionally rewrite/test, and collect rows for one standard SFT HF source."""
+    require_tests = require_tested_imported_code and spec.domain == "code"
+    if require_tests and (not use_scored_budget or name != "opencodeinstruct"):
+        raise ValueError(f"Tested code requires scored OpenCodeInstruct ingestion, got {name!r}")
+    concise_source = name in {"opencodeinstruct", "magicoder_oss"}
+    if pool is not None and workers > 1:
+        return _ingest_standard_hf_source_parallel(
+            tok,
+            pool=pool,
+            workers=workers,
+            name=name,
+            spec=spec,
+            stream=stream,
+            use_scored_budget=use_scored_budget,
+            split_magicoder=split_magicoder,
+            eff_limit=eff_limit,
+            py_limit=py_limit,
+            non_py_limit=non_py_limit,
+            opencodeinstruct_concise_share=opencodeinstruct_concise_share,
+            require_tested_imported_code=require_tested_imported_code,
+            max_sft_bucket=max_sft_bucket,
+            public_filter=public_filter,
+            excl_fps=excl_fps,
+            sft_fps=sft_fps,
+            counter=counter,
+            compact=compact,
+            rows=rows,
+            python_verifier=python_verifier,
+        )
     counts = _StandardSourceCounts()
     py_concise_budget_base = py_limit if split_magicoder else eff_limit
     non_concise_py_limit = (
@@ -2673,9 +4375,6 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     is_sys_think = name == "smoltalk2_system_think"
     concise_source = name in {"opencodeinstruct", "magicoder_oss"}
     seen_questions: set[str] = set()
-    require_tests = require_tested_imported_code and spec.domain == "code"
-    if require_tests and (not use_scored_budget or name != "opencodeinstruct"):
-        raise ValueError(f"Tested code requires scored OpenCodeInstruct ingestion, got {name!r}")
 
     for idx, raw_row in enumerate(stream):
         if use_scored_budget:
@@ -2908,6 +4607,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     shortfalls_out: dict[str, int] | None = None,
     compact: bool = False,
+    pool: ProcessPool | None = None,
+    workers: int = 1,
 ) -> tuple[list[PostTrainRow], list[PreferencePair], dict[str, str], dict[str, dict[str, object]]]:
     """Stream pinned HF datasets with deterministic shuffle buffers, v5 cleaning/verification, and same-domain redistribution."""
     rows: list[PostTrainRow] = []
@@ -2993,6 +4694,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 sft_fps=sft_fps,
                 counter=counter,
                 compact=compact,
+                pool=pool,
+                workers=workers,
             )
             rows.extend(om_rows)
             kept = len(om_rows)
@@ -3017,6 +4720,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 counter=counter,
                 compact=compact,
                 rows=rows,
+                pool=pool,
+                workers=workers,
                 python_verifier=python_verifier,
             )
             kept = src_counts.kept
@@ -3494,9 +5199,19 @@ def _verify_reused_release(  # noqa: PLR0913
     return verified
 
 
-def build_cost_usd(builder_s: float, cache_s: float, verifier_s: float) -> float:
+def build_cost_usd(
+    builder_s: float,
+    cache_s: float,
+    verifier_s: float,
+    *,
+    builder_usd_per_hour: float = CPU_USD_PER_HOUR,
+    verifier_usd_per_hour: float = VERIFIER_USD_PER_HOUR,
+) -> float:
     """Estimate compute for the builder, its cache preflight and the concurrent test worker."""
-    return round(((builder_s + cache_s) * CPU_USD_PER_HOUR + verifier_s * VERIFIER_USD_PER_HOUR) / 3600, 4)
+    return round(
+        (builder_s * builder_usd_per_hour + cache_s * CPU_USD_PER_HOUR + verifier_s * verifier_usd_per_hour) / 3600,
+        4,
+    )
 
 
 def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -3528,8 +5243,11 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     pre_publish_hook: Callable[[], None] | None = None,
     cache_elapsed_s: float = 0.0,
+    builder_usd_per_hour: float = CPU_USD_PER_HOUR,
+    verifier_usd_per_hour: float = VERIFIER_USD_PER_HOUR,
 ) -> tuple[PostTrainManifest, dict[str, object]]:
     """Build, verify staged shards, write `build_receipt.json`, and publish `COMPLETE.json` strictly LAST."""
+    _ = os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     t0 = time.perf_counter()
     tok = load_verified_tokenizer(tokenizer_path)
     tok_sha = sha256_file(tokenizer_path)
@@ -3614,7 +5332,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             "reused": True,
             "elapsed_s": round(elapsed_s, 3),
             "cache_elapsed_s": cache_elapsed_s,
-            "cost_usd": build_cost_usd(elapsed_s, cache_elapsed_s, 0.0),
+            "cost_usd": build_cost_usd(
+                elapsed_s,
+                cache_elapsed_s,
+                0.0,
+                builder_usd_per_hour=builder_usd_per_hour,
+                verifier_usd_per_hour=verifier_usd_per_hour,
+            ),
             "source_revisions": {},
         }
         return verified, receipt
@@ -3749,91 +5473,68 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     pair_fps: set[str] = set()
     allocated_local_rows: list[PostTrainRow] = []
 
-    if not is_fixture and (hf_loader is not None or not extra_rows):
-        loader_fn = _load_hf_stream if hf_loader is None else hf_loader
-        if use_scored_sft:
-            if target_scored_req is not None:
-                # Add one complete batch of scored headroom so non-wrapping scheduled updates cover target_scored_req.
-                headroom = max(512, round(eff_batch_pos * 0.55))
-                target_total_scored = target_scored_req + headroom
-            else:
-                assert min_sft_positions is not None  # noqa: S101
-                target_positions = min_sft_positions + len(buckets) * eff_batch_pos
-                target_total_scored = max(2_000, round(target_positions * 0.45))
+    cap_dir = capability_eval_dir or tokenizer_path.parent / "eval"
+    build_workers = _resolve_build_workers(
+        is_fixture=is_fixture,
+        target_scored_req=target_scored_req,
+        min_sft_positions=min_sft_positions,
+        hf_rows_per_source=hf_rows_per_source,
+    )
+    worker_pool = _open_worker_pool(
+        workers=build_workers,
+        tok=tok,
+        firewall=fw,
+        firewall_dir=benchmark_firewall_dir if fw is not None else None,
+        public_filter=pub_filter,
+        public_eval_cache_dir=public_eval_cache_dir if pub_filter is not None else None,
+        capability_eval_dir=cap_dir,
+        excl_fps=frozen_eval_fps,
+        data_cfg=data_cfg,
+        use_long=use_long,
+        need_byte_table=build_workers > 1 and pub_filter is not None,
+    )
+    try:
+        if not is_fixture and (hf_loader is not None or not extra_rows):
+            loader_fn = _load_hf_stream if hf_loader is None else hf_loader
+            if use_scored_sft:
+                if target_scored_req is not None:
+                    # Add one complete batch of scored headroom so non-wrapping scheduled updates cover target_scored_req.
+                    headroom = max(512, round(eff_batch_pos * 0.55))
+                    target_total_scored = target_scored_req + headroom
+                else:
+                    assert min_sft_positions is not None  # noqa: S101
+                    target_positions = min_sft_positions + len(buckets) * eff_batch_pos
+                    target_total_scored = max(2_000, round(target_positions * 0.45))
 
-            scored_targets: dict[str, int] = {}
-            for src_map in data_cfg.hf_source_shares.values():
-                for src_name, total_share in src_map.items():
-                    if total_share > 0.0:
-                        scored_targets[src_name] = max(1, round(target_total_scored * total_share))
-            if max_bucket <= 2048 and "openthoughts3" in scored_targets:
-                # Most OpenThoughts3 traces exceed L=2048; shift its reasoning share to L=2048-friendly SmolTalk2 think.
-                ot_tok = scored_targets.pop("openthoughts3")
-                scored_targets["smoltalk2_system_think"] = scored_targets.get("smoltalk2_system_think", 0) + ot_tok
-            mag_py_target = (
-                max(1, round(target_total_scored * data_cfg.magicoder_python_share))
-                if data_cfg.magicoder_python_share > 0.0
-                else 0
-            )
-            mag_non_py_target = (
-                max(1, round(target_total_scored * data_cfg.magicoder_non_python_share))
-                if data_cfg.magicoder_non_python_share > 0.0
-                else 0
-            )
+                scored_targets: dict[str, int] = {
+                    src_name: max(1, round(target_total_scored * total_share))
+                    for src_map in data_cfg.hf_source_shares.values()
+                    for src_name, total_share in src_map.items()
+                    if total_share > 0.0
+                }
+                if max_bucket <= 2048 and "openthoughts3" in scored_targets:
+                    # Most OpenThoughts3 traces exceed L=2048; shift its reasoning share to L=2048-friendly SmolTalk2 think.
+                    ot_tok = scored_targets.pop("openthoughts3")
+                    scored_targets["smoltalk2_system_think"] = (
+                        scored_targets.get("smoltalk2_system_think", 0) + ot_tok
+                    )
+                mag_py_target = (
+                    max(1, round(target_total_scored * data_cfg.magicoder_python_share))
+                    if data_cfg.magicoder_python_share > 0.0
+                    else 0
+                )
+                mag_non_py_target = (
+                    max(1, round(target_total_scored * data_cfg.magicoder_non_python_share))
+                    if data_cfg.magicoder_non_python_share > 0.0
+                    else 0
+                )
 
-            # Generate capped local code FIRST so any cap shortfall shifts cleanly to HF OpenCodeInstruct.
-            local_code_budget = round(target_total_scored * data_cfg.local_shares.get("code", 0.0))
-            local_code_rows, local_code_scored = _build_local_allocated_rows(
-                tok,
-                domain="code",
-                target_scored_tokens=local_code_budget,
-                seed=local_seed,
-                max_bucket=max_bucket,
-                use_long=use_long,
-                firewall=fw,
-                excluded_fingerprints=frozen_eval_fps,
-                seen_sft_fps=sft_fps,
-                data_cfg=data_cfg,
-                max_examples=data_cfg.max_local_code_examples,
-                compact=True,
-                public_filter=pub_filter,
-                alloc_stats_out=local_alloc_stats,
-                fail_on_stratum_exhaustion=check_shares,
-            )
-            allocated_local_rows.extend(local_code_rows)
-            local_code_shortfall = max(0, local_code_budget - local_code_scored)
-            if local_code_shortfall > 0:
-                scored_targets["opencodeinstruct"] = scored_targets.get("opencodeinstruct", 0) + local_code_shortfall
-
-            hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
-                tok,
-                target_scored_tokens_per_source=scored_targets,
-                magicoder_python_target=mag_py_target,
-                magicoder_non_python_target=mag_non_py_target,
-                opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
-                require_tested_imported_code=data_cfg.require_tested_imported_code,
-                max_sft_bucket=max_bucket,
-                target_pref_pairs=hf_pref_pairs,
-                firewall=fw,
-                public_filter=pub_filter,
-                excluded_fingerprints=frozen_eval_fps,
-                seen_sft_prompt_fps=sft_fps,
-                seen_pair_fps=pair_fps,
-                loader=loader_fn,
-                python_verifier=python_verifier,
-                seed=seed,
-                shuffle_buffer_size=shuffle_buffer_size,
-                shortfalls_out=shortfalls,
-                compact=True,
-            )
-
-            # Generate remaining explicit local SFT allocations (never unrestricted deficit backfill!).
-            for dom_name in ("chat", "math", "tools", "grounded"):
-                local_budget = round(target_total_scored * data_cfg.local_shares.get(dom_name, 0.0))
-                added, _ = _build_local_allocated_rows(
+                # Generate capped local code FIRST so any cap shortfall shifts cleanly to HF OpenCodeInstruct.
+                local_code_budget = round(target_total_scored * data_cfg.local_shares.get("code", 0.0))
+                local_code_rows, local_code_scored = _build_local_allocated_rows(
                     tok,
-                    domain=dom_name,
-                    target_scored_tokens=local_budget,
+                    domain="code",
+                    target_scored_tokens=local_code_budget,
                     seed=local_seed,
                     max_bucket=max_bucket,
                     use_long=use_long,
@@ -3841,120 +5542,179 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     excluded_fingerprints=frozen_eval_fps,
                     seen_sft_fps=sft_fps,
                     data_cfg=data_cfg,
+                    max_examples=data_cfg.max_local_code_examples,
                     compact=True,
                     public_filter=pub_filter,
                     alloc_stats_out=local_alloc_stats,
                     fail_on_stratum_exhaustion=check_shares,
+                    pool=worker_pool,
                 )
-                allocated_local_rows.extend(added)
+                allocated_local_rows.extend(local_code_rows)
+                local_code_shortfall = max(0, local_code_budget - local_code_scored)
+                if local_code_shortfall > 0:
+                    scored_targets["opencodeinstruct"] = (
+                        scored_targets.get("opencodeinstruct", 0) + local_code_shortfall
+                    )
 
-            if check_shares:
-                _check_unrecoverable_ingestion_deficits(
-                    (*local_rows, *hf_rows, *allocated_local_rows, *filtered_extra_rows),
+                hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
                     tok,
-                    data_cfg=data_cfg,
-                    target_total_scored=target_total_scored,
-                    target_scored_req=target_scored_req,
-                    quarantine_stats=quarantine_stats,
+                    target_scored_tokens_per_source=scored_targets,
+                    magicoder_python_target=mag_py_target,
+                    magicoder_non_python_target=mag_non_py_target,
+                    opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
+                    require_tested_imported_code=data_cfg.require_tested_imported_code,
+                    max_sft_bucket=max_bucket,
+                    target_pref_pairs=hf_pref_pairs,
+                    firewall=fw,
+                    public_filter=pub_filter,
+                    excluded_fingerprints=frozen_eval_fps,
+                    seen_sft_prompt_fps=sft_fps,
+                    seen_pair_fps=pair_fps,
+                    loader=loader_fn,
+                    python_verifier=python_verifier,
+                    seed=seed,
+                    shuffle_buffer_size=shuffle_buffer_size,
+                    shortfalls_out=shortfalls,
+                    compact=True,
+                    pool=worker_pool,
+                    workers=build_workers,
                 )
-        else:
-            hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
+
+                # Generate remaining explicit local SFT allocations (never unrestricted deficit backfill!).
+                for dom_name in ("chat", "math", "tools", "grounded"):
+                    local_budget = round(target_total_scored * data_cfg.local_shares.get(dom_name, 0.0))
+                    added, _ = _build_local_allocated_rows(
+                        tok,
+                        domain=dom_name,
+                        target_scored_tokens=local_budget,
+                        seed=local_seed,
+                        max_bucket=max_bucket,
+                        use_long=use_long,
+                        firewall=fw,
+                        excluded_fingerprints=frozen_eval_fps,
+                        seen_sft_fps=sft_fps,
+                        data_cfg=data_cfg,
+                        compact=True,
+                        public_filter=pub_filter,
+                        alloc_stats_out=local_alloc_stats,
+                        fail_on_stratum_exhaustion=check_shares,
+                        pool=worker_pool,
+                    )
+                    allocated_local_rows.extend(added)
+
+                if check_shares:
+                    _check_unrecoverable_ingestion_deficits(
+                        (*local_rows, *hf_rows, *allocated_local_rows, *filtered_extra_rows),
+                        tok,
+                        data_cfg=data_cfg,
+                        target_total_scored=target_total_scored,
+                        target_scored_req=target_scored_req,
+                        quarantine_stats=quarantine_stats,
+                    )
+            else:
+                hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
+                    tok,
+                    target_rows_per_source=hf_rows_per_source,
+                    opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
+                    require_tested_imported_code=data_cfg.require_tested_imported_code,
+                    target_pref_pairs=hf_pref_pairs,
+                    firewall=fw,
+                    public_filter=pub_filter,
+                    excluded_fingerprints=frozen_eval_fps,
+                    seen_sft_prompt_fps=sft_fps,
+                    seen_pair_fps=pair_fps,
+                    loader=loader_fn,
+                    python_verifier=python_verifier,
+                    seed=seed,
+                    shuffle_buffer_size=shuffle_buffer_size,
+                    compact=True,
+                    pool=worker_pool,
+                    workers=build_workers,
+                )
+
+        # Generate accepted, deduplicated, packable local preference pairs ONLY when target_pairs_total > 0.
+        if target_pairs_total > 0:
+            uf_orca_target = round(target_pairs_total * 0.50) + round(target_pairs_total * 0.25)
+            local_pair_target = (
+                max(1, target_pairs_total - uf_orca_target)
+                if not is_fixture
+                else (local_count_per_domain or 8)
+            )
+            local_pairs = build_local_preference_pairs(
                 tok,
-                target_rows_per_source=hf_rows_per_source,
-                opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
-                require_tested_imported_code=data_cfg.require_tested_imported_code,
-                target_pref_pairs=hf_pref_pairs,
+                targeted=data_cfg.targeted_preferences,
+                parent_users=parent_users,
+                parent_skipped=parent_skipped,
+                target_pairs=target_pairs_total if data_cfg.targeted_preferences else local_pair_target,
+                seed=local_seed,
                 firewall=fw,
                 public_filter=pub_filter,
                 excluded_fingerprints=frozen_eval_fps,
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
-                loader=loader_fn,
-                python_verifier=python_verifier,
-                seed=seed,
-                shuffle_buffer_size=shuffle_buffer_size,
-                compact=True,
             )
+        else:
+            local_pairs = []
 
-    # Generate accepted, deduplicated, packable local preference pairs ONLY when target_pairs_total > 0.
-    if target_pairs_total > 0:
-        uf_orca_target = round(target_pairs_total * 0.50) + round(target_pairs_total * 0.25)
-        local_pair_target = (
-            max(1, target_pairs_total - uf_orca_target)
-            if not is_fixture
-            else (local_count_per_domain or 8)
+        all_rows: list[PostTrainRow] = []
+        all_rows.extend(local_rows)
+        local_rows.clear()
+        all_rows.extend(hf_rows)
+        hf_rows.clear()
+        all_rows.extend(allocated_local_rows)
+        allocated_local_rows.clear()
+        all_rows.extend(filtered_extra_rows)
+        filtered_extra_rows.clear()
+        all_pairs = interleave_preference_pairs([*hf_pairs, *local_pairs])
+        hf_pairs.clear()
+        local_pairs.clear()
+
+        recipe = PostTrainBuildRecipe(
+            build_id=build_id,
+            buckets=buckets,
+            min_utilization=0.0 if is_fixture else MIN_PRODUCTION_UTILIZATION,
+            seed=seed,
+            firewall_fingerprints=frozen_eval_fps,
+            batch_positions=eff_batch_pos,
+            exclusion_cases_per_domain=excl_n,
         )
-        local_pairs = build_local_preference_pairs(
+        _ = build_shards(
+            all_rows,
+            recipe,
             tok,
-            targeted=data_cfg.targeted_preferences,
-            parent_users=parent_users,
-            parent_skipped=parent_skipped,
-            target_pairs=target_pairs_total if data_cfg.targeted_preferences else local_pair_target,
-            seed=local_seed,
-            firewall=fw,
-            public_filter=pub_filter,
-            excluded_fingerprints=frozen_eval_fps,
-            seen_sft_prompt_fps=sft_fps,
-            seen_pair_fps=pair_fps,
+            out_dir,
+            pairs=all_pairs,
+            tokenizer_sha256=tok_sha,
+            is_fixture=is_fixture,
         )
-    else:
-        local_pairs = []
-
-    all_rows: list[PostTrainRow] = []
-    all_rows.extend(local_rows)
-    local_rows.clear()
-    all_rows.extend(hf_rows)
-    hf_rows.clear()
-    all_rows.extend(allocated_local_rows)
-    allocated_local_rows.clear()
-    all_rows.extend(filtered_extra_rows)
-    filtered_extra_rows.clear()
-    all_pairs = interleave_preference_pairs([*hf_pairs, *local_pairs])
-    hf_pairs.clear()
-    local_pairs.clear()
-
-    recipe = PostTrainBuildRecipe(
-        build_id=build_id,
-        buckets=buckets,
-        min_utilization=0.0 if is_fixture else MIN_PRODUCTION_UTILIZATION,
-        seed=seed,
-        firewall_fingerprints=frozen_eval_fps,
-        batch_positions=eff_batch_pos,
-        exclusion_cases_per_domain=excl_n,
-    )
-    _ = build_shards(
-        all_rows,
-        recipe,
-        tok,
-        out_dir,
-        pairs=all_pairs,
-        tokenizer_sha256=tok_sha,
-        is_fixture=is_fixture,
-    )
-    all_rows.clear()
-    all_pairs.clear()
-    _ = atomic_write_json(
-        out_dir / "eval_exclusions.json",
-        {
-            "seed": seed,
-            "cases_per_domain": excl_n,
-            "count": len(frozen_eval_fps),
-            "fingerprints": sorted(frozen_eval_fps),
-        },
-    )
-    if pre_publish_hook is not None:
-        pre_publish_hook()
-    staged = verify_build(out_dir, require_complete=False, verify_masks=True)
-    _verify_exclusion_artifact(out_dir, staged)
-    if data_cfg.targeted_preferences and (
-        staged.pref_pairs != 2048 or staged.pref_source_counts != TARGETED_SOURCE_COUNTS
-    ):
-        raise ValueError("Targeted preference mixture changed during packing")
-    decoded_shard_clearance: dict[str, int] | None = (
-        _clear_decoded_shards_against_public_filter(out_dir, staged, tok, pub_filter)
-        if pub_filter is not None
-        else None
-    )
+        all_rows.clear()
+        all_pairs.clear()
+        _ = atomic_write_json(
+            out_dir / "eval_exclusions.json",
+            {
+                "seed": seed,
+                "cases_per_domain": excl_n,
+                "count": len(frozen_eval_fps),
+                "fingerprints": sorted(frozen_eval_fps),
+            },
+        )
+        if pre_publish_hook is not None:
+            pre_publish_hook()
+        staged = verify_build(out_dir, require_complete=False, verify_masks=True)
+        _verify_exclusion_artifact(out_dir, staged)
+        if data_cfg.targeted_preferences and (
+            staged.pref_pairs != 2048 or staged.pref_source_counts != TARGETED_SOURCE_COUNTS
+        ):
+            raise ValueError("Targeted preference mixture changed during packing")
+        decoded_shard_clearance: dict[str, int] | None = (
+            _clear_decoded_shards_against_public_filter(
+                out_dir, staged, tok, pub_filter, pool=worker_pool, workers=build_workers
+            )
+            if pub_filter is not None
+            else None
+        )
+    finally:
+        _close_worker_pool(worker_pool)
     meta_by_bucket: dict[int, list[dict[str, object]]] | None = None
     planned_steps: int | None = None
     if not is_fixture:
@@ -4024,7 +5784,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "elapsed_s": round(elapsed_s, 3),
         "cache_elapsed_s": cache_elapsed_s,
         "verifier_elapsed_s": verifier_s,
-        "cost_usd": build_cost_usd(elapsed_s, cache_elapsed_s, verifier_s),
+        "cost_usd": build_cost_usd(
+            elapsed_s,
+            cache_elapsed_s,
+            verifier_s,
+            builder_usd_per_hour=builder_usd_per_hour,
+            verifier_usd_per_hour=verifier_usd_per_hour,
+        ),
         "manifest_digest": build_receipt_digest(staged),
         "sft_scored_tokens_target": target_scored_req,
         "sft_scored_tokens_actual": tot_scored,
@@ -4167,10 +5933,9 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
 
 @app.function(
     image=_cpu_image,
-    cpu=4.0,
-    memory=16384,
-    # The v6 build used 6,650 s before the wider code mirror and all-row execution.
-    timeout=14_400,
+    cpu=float(BUILD_CPU_CORES),
+    memory=BUILD_MEMORY_MIB,
+    timeout=7_200,
     retries=0,
     min_containers=0,
     scaledown_window=2,
@@ -4219,6 +5984,8 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
         hf_loader=_make_cached_hf_loader(hf_cache_dir),
         pre_publish_hook=_commit_and_reload,
         cache_elapsed_s=cache_elapsed_s,
+        builder_usd_per_hour=BUILD_CPU_USD_PER_HOUR,
+        verifier_usd_per_hour=VERIFIER_WORKER_USD_PER_HOUR,
     )
     _runs_vol.commit()
     return {"manifest": asdict(manifest), "receipt": receipt}

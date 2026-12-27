@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from aro.data.posttrain_tasks import make_python_tool_task
 from aro.train import posttrain_child
@@ -383,3 +386,69 @@ def test_child_sigalrm_wall_timer_enforces_timeout_past_except_exception() -> No
     assert script_res.error == "wall_timeout"
     assert script_res.infra_error is False
     assert "escaped" not in script_res.stdout
+
+
+def test_subprocess_sandbox_kernel_lockdown_blocks_host_attacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`SubprocessSandboxBackend` enforces Landlock + default-deny Seccomp-BPF + empty env + read-only cwd."""
+    monkeypatch.setenv("ARO_SANDBOX_SECRET_TOKEN", "must_never_leak")
+    canary_dir = tmp_path / "canary_dir"
+    canary_dir.mkdir()
+    canary_file = canary_dir / "precious.txt"
+    _ = canary_file.write_text("DO_NOT_DELETE", encoding="utf-8")
+    evil_file = tmp_path / "evil_created.txt"
+    created_dir = tmp_path / "created_dir"
+    moved_file = tmp_path / "moved.txt"
+
+    backend = SubprocessSandboxBackend()
+
+    # Host environment secrets MUST NOT leak into child process.
+    env_res = execute_python_script("import os\nprint(len(os.environ))\n", backend=backend)
+    assert env_res.ok is True
+    assert env_res.stdout.strip() == "0"
+
+    # Relative writes in read-only cwd and absolute FS/read/ctypes/net/proc/signal attacks MUST all fail.
+    for label, script in (
+        ("rel_write", "open('evil.txt', 'w').write('pwn')\n"),
+        ("abs_write", f"open({str(evil_file)!r}, 'w').write('pwn')\n"),
+        ("remove", f"import os\nos.remove({str(canary_file)!r})\n"),
+        ("rmtree", f"import shutil\nshutil.rmtree({str(canary_dir)!r})\n"),
+        ("rename", f"import os\nos.rename({str(canary_file)!r}, {str(moved_file)!r})\n"),
+        ("mkdir", f"import os\nos.mkdir({str(created_dir)!r})\n"),
+        ("read_canary", f"print(open({str(canary_file)!r}).read())\n"),
+        ("listdir_canary", f"import os\nprint(os.listdir({str(canary_dir)!r}))\n"),
+        ("listdir_home", "import os\nprint(os.listdir('/home'))\n"),
+        ("ctypes_unlink", f"import ctypes\nassert ctypes.CDLL(None).unlink({str(canary_file).encode()!r}) == 0\n"),
+        ("socket", "import socket\nsocket.socket()\n"),
+        ("fork", "import os\nos.fork()\n"),
+        ("subprocess", "import subprocess\nsubprocess.run(['/bin/true'])\n"),
+        ("kill", "import os\nos.kill(os.getppid(), 0)\n"),
+        ("disarm_timer", "import signal\nsignal.setitimer(signal.ITIMER_REAL, 0)\n"),
+    ):
+        res = execute_python_script(script, backend=backend, timeout_s=2.0)
+        assert res.ok is False, f"Attack {label!r} unexpectedly succeeded: {res}"
+        assert res.infra_error is False, f"Attack {label!r} triggered infra_error: {res}"
+
+    # Verify via `call_function` path too.
+    rm_verdict = verify_one(
+        SandboxJob(
+            "rm_fn",
+            "python",
+            f"import shutil\ndef solve(x):\n    shutil.rmtree({str(canary_dir)!r})\n    return x\n",
+            "solve",
+            ((1,),),
+            (1,),
+        ),
+        backend,
+        timeout_s=2.0,
+    )
+    assert rm_verdict.passed is False
+    assert rm_verdict.infra_error is False
+
+    assert canary_file.is_file()
+    assert canary_file.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+    assert not evil_file.exists()
+    assert not created_dir.exists()
+    assert not moved_file.exists()

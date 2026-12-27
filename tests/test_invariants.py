@@ -11,17 +11,15 @@ from aro.geometry import (
     build_emergent_spatial_frame,
     document_starts,
     frame_role_axes,
-    measure_embedding_geometry,
-    prewarm_static_geometry_cache,
     random_orthogonal,
     safe_div,
     safe_sqrt,
-    time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
+from aro.kernels import document_distances
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import backward_loss, seed_all
+from aro.nn_utils import seed_all
 from tests.invariant_checks import (
     anchored_prefix_rms_scale,
     channel_pairwise_dist_sq,
@@ -88,31 +86,35 @@ def _triangle_inequality_defect(d_mat: torch.Tensor) -> float:
     return float(diff.max().clamp_min(0.0).item())
 
 
-def test_pairwise_metric_symmetry_triangle_inequality_and_layer_grads() -> None:
+def test_document_distances_form_a_metric() -> None:
     seed_all(7)
-    cfg = AROLayerConfig(num_channels=8, n_heads=4, scalar_dim=16)
-    layer = AROLayer(cfg).double()
-    _ = layer.train(mode=True)
-    emb = torch.randn(24, 8, 6, dtype=torch.float64)
-    contrasts = zero_sum_contrast_matrix(6, 24).double()
-    frame = build_emergent_spatial_frame(emb, contrasts)
-    roles = frame_role_axes(frame, cfg.num_channels)
-
-    x = torch.randn(2, 7, 8, 6, dtype=torch.float64, requires_grad=True)
-    s = torch.randn(2, 7, 16, dtype=torch.float64, requires_grad=True)
-    d_mat = safe_sqrt(channel_pairwise_dist_sq(x.detach()))[0]
+    x = torch.randn(1, 1, 7, 8, 6, dtype=torch.float64)
+    starts = torch.zeros((1, 7), dtype=torch.long)
+    d_mat = safe_sqrt(document_distances(x, None, starts))[(0, 0)]
+    assert torch.equal(d_mat > 0.0, ~torch.eye(7, dtype=torch.bool))
     assert float((d_mat - d_mat.T).abs().max().item()) < 1e-12
     assert _triangle_inequality_defect(d_mat) < 1e-12
 
-    starts = document_starts(torch.tensor([[1, 2, 0, 3, 4, 5, 6], [2, 3, 4, 0, 5, 6, 7]]), 0)
-    y, s_out = layer.forward(
-        x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
+
+def test_aro_layer_gradients_match_finite_differences_across_documents() -> None:
+    seed_all(7)
+    cfg = AROLayerConfig(num_channels=2, n_heads=2, scalar_dim=4, scalar_mult=1)
+    layer = AROLayer(cfg).double()
+    frame = build_emergent_spatial_frame(
+        torch.randn(8, 2, 3, dtype=torch.float64), zero_sum_contrast_matrix(3, 8).double()
     )
-    backward_loss(y.pow(2).sum() + s_out.pow(2).sum())
-    assert x.grad is not None
-    assert torch.isfinite(x.grad).all()
-    assert s.grad is not None
-    assert torch.isfinite(s.grad).all()
+    roles = frame_role_axes(frame, cfg.num_channels)
+    starts = document_starts(torch.tensor([[1, 0, 3, 4]]), 0)
+    x = torch.randn(1, 4, 2, 3, dtype=torch.float64, requires_grad=True)
+    s = torch.randn(1, 4, 4, dtype=torch.float64, requires_grad=True)
+
+    # gradcheck perturbs each listed tensor in place, so the layer sees its own weights change.
+    def run(*_inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return layer.forward(
+            x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
+        )
+
+    assert torch.autograd.gradcheck(run, (x, s, *layer.parameters()))
 
 
 @pytest.mark.parametrize(
@@ -131,7 +133,17 @@ def test_aro_layer_config_validation(kwargs: dict[str, int], match: str) -> None
         _ = AROLayerConfig(**kwargs)
 
 
-def test_frame_contrast_rounding_and_config_parsing() -> None:
+def test_aro_lm_config_from_dict_round_trips_and_validates() -> None:
+    cfg = AROLMConfig(vocab_size=4096, spatial_dim=64, num_channels=2, n_heads=2, scalar_dim=8)
+    raw = asdict(cfg)
+    assert AROLMConfig.from_dict(raw) == cfg
+    with pytest.raises(ValueError, match="Missing required"):
+        _ = AROLMConfig.from_dict({"spatial_dim": 8})
+    with pytest.raises(TypeError, match="integer"):
+        _ = AROLMConfig.from_dict({**raw, "spatial_dim": True})
+
+
+def test_frame_contrasts_are_rebuilt_exactly_instead_of_saved() -> None:
     cfg = AROLMConfig(
         vocab_size=4096,
         spatial_dim=64,
@@ -140,13 +152,6 @@ def test_frame_contrast_rounding_and_config_parsing() -> None:
         n_heads=2,
         scalar_dim=8,
     )
-    raw = asdict(cfg)
-    assert AROLMConfig.from_dict(raw) == cfg
-    with pytest.raises(ValueError, match="Missing required"):
-        _ = AROLMConfig.from_dict({"spatial_dim": 8})
-    with pytest.raises(TypeError, match="integer"):
-        _ = AROLMConfig.from_dict({**raw, "spatial_dim": True})
-
     weights = torch.randn((64, 4096), generator=torch.Generator().manual_seed(777))
     centered = weights - weights.mean(-1, keepdim=True)
     squared = centered.square().sum(-1, keepdim=True)
@@ -161,7 +166,7 @@ def test_frame_contrast_rounding_and_config_parsing() -> None:
     assert torch.equal(reloaded.frame_contrasts, model.frame_contrasts)
 
 
-def test_emergent_frame_and_cross_dist() -> None:
+def test_emergent_frame_is_orthonormal_and_sim_equivariant() -> None:
     seed_all(123)
     with pytest.raises(ValueError, match="emergent spatial reference frame"):
         _ = zero_sum_contrast_matrix(num_axes=7, num_points=7)
@@ -192,6 +197,9 @@ def test_emergent_frame_and_cross_dist() -> None:
     roles_expected = (frame_role_axes(frame, 8) * 13.5) @ rot.T
     assert float((roles_t - roles_expected).abs().max().item()) < 1e-11
 
+
+def test_bipolar_pair_distances_match_shifted_points_and_reverse() -> None:
+    seed_all(123)
     u = torch.randn(2, 2, 4, 3, 5, dtype=torch.float64)
     r = torch.randn(1, 2, 1, 3, 5, dtype=torch.float64)
     d2_pair = bipolar_pair_dist_sq(channel_pairwise_dist_sq(u), u, r)
@@ -297,60 +305,43 @@ def test_aro_lm_config_validation(kwargs: dict[str, object], match: str) -> None
         _ = AROLMConfig.from_dict(kwargs)
 
 
-def test_geometry_safe_ops_prefix_scale_and_diagnostics() -> None:
-    zeros = torch.zeros(3, requires_grad=True)
-    sq = safe_sqrt(zeros)
-    assert float(sq.sum().item()) <= 1e-15
-    backward_loss(sq.sum())
-    assert zeros.grad is not None
-    assert float(zeros.grad.abs().sum().item()) <= 1e-15
+def test_safe_sqrt_and_div_are_zero_with_zero_gradient_at_the_singularity() -> None:
+    x = torch.tensor([0.0, 4.0], requires_grad=True)
+    root = safe_sqrt(x)
+    assert torch.equal(root, torch.tensor([0.0, 2.0]))
+    (grad,) = torch.autograd.grad(root.sum(), x)
+    assert torch.equal(grad, torch.tensor([0.0, 0.25]))
 
-    res_div = safe_div(torch.tensor([1.0, 2.0]), torch.tensor([0.0, 4.0]))
-    assert math.isclose(float(res_div[0].item()), 0.0)
-    assert math.isclose(float(res_div[1].item()), 0.5)
+    num = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    den = torch.tensor([0.0, 4.0, -2.0], requires_grad=True)
+    ratio = safe_div(num, den)
+    assert torch.equal(ratio, torch.tensor([0.0, 0.5, -1.5]))
+    g_num, g_den = torch.autograd.grad(ratio.sum(), (num, den))
+    assert torch.equal(g_num, torch.tensor([0.0, 0.25, -0.5]))
+    assert torch.equal(g_den, torch.tensor([0.0, -0.125, -0.75]))
 
-    sc = pairwise_rms_scale_oracle(
-        torch.zeros(2, 3, 3), ref_scale=torch.tensor(2.0), ref_weight=1.0
-    )
-    torch.testing.assert_close(sc, torch.full_like(sc, 2.0))
 
-    # O(L) causal prefix RMS scale matches O(L^2) oracle and passes gradcheck.
+@pytest.mark.parametrize("seq_len", [1, 5])
+def test_causal_prefix_scale_matches_quadratic_oracle_and_gradcheck(seq_len: int) -> None:
     seed_all(55)
-    for seq_len in (1, 5):
-        u = torch.randn(1, 2, seq_len, 2, 3, dtype=torch.float64, requires_grad=True)
-        d2 = channel_pairwise_dist_sq(u)
-        ref = pairwise_rms_scale_oracle(
-            d2, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
-        )
-        got = anchored_prefix_rms_scale(u, ref_scale=torch.tensor(1.5, dtype=torch.float64))
-        torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12)
+    ref_scale = torch.tensor(1.5, dtype=torch.float64)
+    u = torch.randn(1, 2, seq_len, 2, 3, dtype=torch.float64, requires_grad=True)
+    ref = pairwise_rms_scale_oracle(
+        channel_pairwise_dist_sq(u), ref_scale=ref_scale, ref_weight=1e-3
+    )
 
-        def _scale_fn(t: torch.Tensor) -> torch.Tensor:
-            return anchored_prefix_rms_scale(t, ref_scale=torch.tensor(1.5, dtype=torch.float64))
+    def scale(t: torch.Tensor) -> torch.Tensor:
+        return anchored_prefix_rms_scale(t, ref_scale=ref_scale)
 
-        assert torch.autograd.gradcheck(_scale_fn, (u,))
-
-    # Embedding geometry diagnostics cover zero-delta, nonzero-delta, and degenerate-zero branches.
-    emb = torch.randn(16, 4, 5, dtype=torch.float64)
-    g0 = measure_embedding_geometry(emb)
-    assert g0["vocab_scale"] > 0.0
-    assert g0["cov_eff_rank"] > 1.0
-    g_same = measure_embedding_geometry(emb, prev_emb=emb)
-    assert g_same["radial_update_frac"] == pytest.approx(0.0)
-    g_step = measure_embedding_geometry(emb + 0.1 * torch.randn_like(emb), prev_emb=emb)
-    assert g_step["rel_step_rho"] > 0.0
-    g_zero = measure_embedding_geometry(torch.zeros_like(emb))
-    assert g_zero["vocab_scale"] == pytest.approx(0.0)
-    assert g_zero["centroid_norm_ratio"] == pytest.approx(0.0)
-    assert g_zero["cov_eff_rank"] == pytest.approx(0.0)
-
-    prewarm_static_geometry_cache(8, torch.device("cpu"), torch.float32)
+    torch.testing.assert_close(scale(u), ref, rtol=1e-12, atol=1e-12)
+    assert torch.autograd.gradcheck(scale, (u,))
 
 
-def test_time_ruler_is_a_function_of_token_separation() -> None:
-    pos = torch.arange(5, dtype=torch.float64)
-    sep = (pos[:, None] - pos[None, :]).abs()
-    assert torch.equal(time_ruler_matrix(5, dtype=torch.float64), sep)
+def test_causal_prefix_scale_of_coincident_points_is_the_reference_scale() -> None:
+    scale = anchored_prefix_rms_scale(
+        torch.full((1, 1, 3, 2, 3), 7.5), ref_scale=torch.tensor(2.0), ref_weight=1.0
+    )
+    assert torch.equal(scale, torch.full((1, 1, 3, 1), 2.0))
 
 
 def test_random_orthogonal_reflections_and_rotations() -> None:

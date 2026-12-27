@@ -93,20 +93,17 @@ def test_packed_eod_isolation() -> None:
     )
 
 
-def test_document_scan_and_eod_validation() -> None:
-    cfg = AROLMConfig.from_dict(
-        {"vocab_size": 24, "spatial_dim": 4, "emergent_frame_dim": 4, "eod_token_id": 7}
-    )
-    assert cfg.eod_token_id == 7
-    with pytest.raises(ValueError, match="eod_token_id"):
-        _ = AROLMConfig(vocab_size=24, spatial_dim=4, emergent_frame_dim=4, eod_token_id=24)
-    starts = torch.tensor([[0, 0, 2, 3, 3, 3]])
+def test_document_mean_covers_only_the_current_document() -> None:
+    starts = [0, 0, 2, 3, 3, 3]
     x = torch.randn(1, 2, 6, 2, requires_grad=True)
+    # Huge values in the first document would swamp FP32 if means subtracted global prefix sums.
     x.detach()[:, :, :2] = 1e10
-    mean = kernels.document_mean(x, starts)
-    torch.testing.assert_close(mean[:, :, -1], x[:, :, 3:].mean(2))
+    mean = kernels.document_mean(x, torch.tensor([starts]))
+    for pos, start in enumerate(starts):
+        torch.testing.assert_close(mean[:, :, pos], x[:, :, start : pos + 1].mean(2))
     (grad,) = torch.autograd.grad(mean[:, :, 3:].sum(), x)
     assert torch.count_nonzero(grad[:, :, :3]) == 0
+    assert torch.count_nonzero(grad[:, :, 3:]) == grad[:, :, 3:].numel()
 
 
 @pytest.mark.parametrize("length", [1024, 2048])

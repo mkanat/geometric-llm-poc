@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
+import sys
 from dataclasses import asdict
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
-from aro.data.benchmark_registry import stable_json_sha256
+from aro.data.benchmark_registry import BENCHMARK_SPECS_BY_TASK, stable_json_sha256
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -66,21 +69,26 @@ def model() -> AROLanguageModel:
     return AROLanguageModel(cfg).float().eval()
 
 
-def _noop_validate_rows(_spec: object, _rows: object) -> None:
-    return None
+def _fetch(
+    monkeypatch: pytest.MonkeyPatch, task: str, rows: Sequence[dict[str, object]]
+) -> list[pe.JsonObject]:
+    """Fetch a task from a stand-in Hugging Face hub that only serves the task's pinned dataset."""
+    spec = BENCHMARK_SPECS_BY_TASK[task]
+    pinned = (
+        (spec.hf_repo,) if spec.hf_config is None else (spec.hf_repo, spec.hf_config)
+    )
 
-
-def _fake_hf(
-    rows: Sequence[dict[str, object]],
-) -> Callable[..., Sequence[dict[str, object]]]:
-    def _load(
-        _path: str, _name: str | None = None, *, split: str, revision: str
+    def _load_dataset(
+        *location: str, split: str, revision: str
     ) -> Sequence[dict[str, object]]:
-        del split
-        assert len(revision) == 40
+        assert location == pinned
+        assert (split, revision) == (spec.hf_split, spec.hf_revision)
         return rows
 
-    return _load
+    monkeypatch.setitem(
+        sys.modules, "datasets", SimpleNamespace(load_dataset=_load_dataset)
+    )
+    return _TASK_FETCHERS[task]()
 
 
 def test_encode_continuation_span_handles_bpe_boundary_merge() -> None:
@@ -104,9 +112,18 @@ def test_encode_continuation_span_single_token_merges_and_errors() -> None:
     assert pe.encode_continuation_span(tok, "a ", "b") == ([0, 4], 1)
     with pytest.raises(ValueError, match="preceding"):
         _ = pe.encode_continuation_span(tok, "a", "b")
-    for target in ("", "x"):
-        with pytest.raises(ValueError, match="continuation"):
+    for target, error in (
+        ("", "empty continuation"),
+        ("x", "continuation produced no tokens"),
+    ):
+        with pytest.raises(ValueError, match=error):
             _ = pe.encode_continuation_span(tok, "a", target)
+
+
+def test_continuation_utf8_bytes_counts_bytes_and_rejects_empty() -> None:
+    assert pe.continuation_utf8_bytes(" " + _CAFE) == 6
+    with pytest.raises(ValueError, match="empty continuation"):
+        _ = pe.continuation_utf8_bytes("")
 
 
 def test_batched_score_token_spans_matches_serial_batch1(
@@ -191,6 +208,7 @@ def test_evaluate_choice_task_raw_and_byte_normalized_scoring(
     assert out["n_examples"] == 2
     assert out["acc"] == acc / 2
     assert out["acc_norm"] == acc_norm / 2
+    assert out["acc"] != out["acc_norm"]  # these examples tell the two rankings apart
     assert out["gold_utf8_bytes"] == gold_bytes == len(b" a") + len(b" yz")
     assert out["gold_tokens"] == gold_tokens
     assert cast("float", out["gold_nll"]) == pytest.approx(
@@ -210,6 +228,7 @@ def test_evaluate_lambada_word_token_and_byte_metrics(model: AROLanguageModel) -
     examples = [
         pe.LambadaExample(prompt="the quick brown", target=" fox"),
         pe.LambadaExample(prompt="a small", target=" " + _CAFE),
+        pe.LambadaExample(prompt="in the", target="W"),  # the model's greedy next token
     ]
     out = pe.evaluate_lambada(model, tok, examples)
 
@@ -217,12 +236,13 @@ def test_evaluate_lambada_word_token_and_byte_metrics(model: AROLanguageModel) -
     lps, exact = pe.score_token_spans(model, spans, max_batch_size=1)
     total_nll = -sum(lps)
     n_tokens = sum(len(full) - start for full, start in spans)
-    n_bytes = len(b" fox") + len((" " + _CAFE).encode())
-    assert out["n_examples"] == 2
-    assert out["acc"] == sum(exact) / 2
-    assert out["target_tokens"] == n_tokens == 10  # one token per byte
-    assert out["target_utf8_bytes"] == n_bytes == 10
-    assert cast("float", out["word_nll"]) == pytest.approx(total_nll / 2, rel=1e-5)
+    n_bytes = len(b" fox") + len((" " + _CAFE).encode()) + len(b"W")
+    assert exact == [False, False, True]
+    assert out["n_examples"] == 3
+    assert out["acc"] == pytest.approx(1 / 3)
+    assert out["target_tokens"] == n_tokens == 11  # one token per byte
+    assert out["target_utf8_bytes"] == n_bytes == 11
+    assert cast("float", out["word_nll"]) == pytest.approx(total_nll / 3, rel=1e-5)
     assert cast("float", out["token_nll"]) == pytest.approx(
         total_nll / n_tokens, rel=1e-5
     )
@@ -266,28 +286,62 @@ def test_long_lm_texts_score_matched_tail_targets(model: AROLanguageModel) -> No
         _ = pe.evaluate_long_lm_texts(model, tok, [text], lengths=(0,), tail_tokens=2)
 
 
-def test_select_corrupt_and_score_long_context(model: AROLanguageModel) -> None:
-    session = StaticInferenceSession(model)
-    docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14], [15, 16]]
-    selected = pe.select_long_docs(docs, num_tokens=7, max_docs=1)
-    assert len(selected) == 1
-    assert selected[0] == docs[0]
+def test_select_long_docs_truncates_and_skips_short_documents() -> None:
+    docs = [[1, 2, 3], [4, 5], [6, 7, 8, 9], [10, 11, 12]]
+    assert pe.select_long_docs(docs, num_tokens=3) == [
+        [1, 2, 3],
+        [6, 7, 8],
+        [10, 11, 12],
+    ]
+    assert pe.select_long_docs(docs, num_tokens=3, max_docs=2) == [
+        [1, 2, 3],
+        [6, 7, 8],
+    ]
+
+
+def test_corrupt_oldest_half_takes_the_next_documents_tokens() -> None:
+    docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]]
+    assert pe.corrupt_oldest_half(docs, context_len=6) == [
+        [8, 9, 10, 4, 5, 6, 7],
+        [1, 2, 3, 11, 12, 13, 14],
+    ]
+    # Only the final context_len + 1 tokens of each document are kept.
+    assert pe.corrupt_oldest_half(docs, context_len=4) == [
+        [10, 11, 5, 6, 7],
+        [3, 4, 12, 13, 14],
+    ]
     with pytest.raises(ValueError, match=">= 2 documents"):
         _ = pe.corrupt_oldest_half([docs[0]], context_len=6)
-    corrupted = pe.corrupt_oldest_half(docs[:2], context_len=6)
-    assert corrupted[0][:3] == docs[1][:3]
-    assert corrupted[0][3:] == docs[0][3:]
-    scores = pe.score_long_context(session, docs[:2], (4, 6), 2, corrupt=True)
-    assert len(scores) == 2
-    assert all(s.corrupted is not None for s in scores)
+
+
+def test_score_long_context_matches_span_scores(model: AROLanguageModel) -> None:
+    session = StaticInferenceSession(model)
+    docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]]
+    scores = pe.score_long_context(session, docs, (4, 6), 2, corrupt=True)
+    assert [s.context_len for s in scores] == [4, 6]
+    for score in scores:
+        length = score.context_len
+        intact = [doc[-(length + 1) :] for doc in docs]
+        corrupted = pe.corrupt_oldest_half(docs, length)
+        assert score.corrupted is not None
+        for nll, windows in ((score.intact, intact), (score.corrupted, corrupted)):
+            sums, _ = pe.score_token_spans(model, [(w, length - 1) for w in windows])
+            assert nll.tolist() == pytest.approx([-s for s in sums], abs=1e-4)
+    (intact_only,) = pe.score_long_context(session, docs, (4,), 2)
+    assert intact_only.corrupted is None
+
+
+def test_score_long_context_rejects_invalid_requests(model: AROLanguageModel) -> None:
+    session = StaticInferenceSession(model)
+    docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14]]
     with pytest.raises(ValueError, match="non-empty"):
         _ = pe.score_long_context(session, [], (4,), 2)
     with pytest.raises(ValueError, match=">= 2 documents"):
         _ = pe.score_long_context(session, [docs[0]], (4,), 2, corrupt=True)
     with pytest.raises(ValueError, match="target_window"):
-        _ = pe.score_long_context(session, docs[:2], (4,), 5)
+        _ = pe.score_long_context(session, docs, (4,), 5)
     with pytest.raises(ValueError, match="Every document"):
-        _ = pe.score_long_context(session, docs, (4,), 2)
+        _ = pe.score_long_context(session, [*docs, [15, 16]], (4,), 2)
 
 
 def test_long_lm_texts_require_fp32_log_probs(model: AROLanguageModel) -> None:
@@ -312,8 +366,6 @@ def test_pg19_documents_reject_special_tokens(model: AROLanguageModel) -> None:
             _ = _score_single_task(
                 model, tok, "pg19", [{"token_ids": [*clean[:3], bad, *clean[3:]] * 300}]
             )
-    with pytest.raises(ValueError, match="empty continuation"):
-        _ = pe.continuation_utf8_bytes("")
 
 
 def test_load_strict_fp32_master_roundtrip_and_sha(
@@ -377,9 +429,7 @@ def test_winogrande_scores_shared_suffix_only(
         "option2": "Alexander",
         "answer": "2",
     }
-    monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf([row]))
-    monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
-    items = _TASK_FETCHERS["winogrande"]()
+    items = _fetch(monkeypatch, "winogrande", [row] * 1_200)[:1]
     tok = _byte_level()
     result = _score_single_task(model, tok, "winogrande", items)
     suffix = " went home."
@@ -398,16 +448,18 @@ def test_winogrande_scores_shared_suffix_only(
 def test_benchmark_rows_are_rendered_into_prompts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _fetch(task: str, rows: list[dict[str, object]]) -> list[pe.JsonObject]:
-        monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf(rows))
-        monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
-        return _TASK_FETCHERS[task]()
+    def _render(task: str, row: dict[str, object]) -> list[pe.JsonObject]:
+        """Fetch the smallest accepted split made of one repeated row, and return that row's item."""
+        n_rows = BENCHMARK_SPECS_BY_TASK[task].expected_min_rows
+        items = _fetch(monkeypatch, task, [row] * n_rows)
+        assert len(items) == n_rows
+        return items[:1]
 
-    assert _fetch("lambada_openai", [{"text": "A word " + _CAFE}]) == [
+    assert _render("lambada_openai", {"text": "A word " + _CAFE}) == [
         {"prompt": "A word", "target": " " + _CAFE}
     ]
     with pytest.raises(ValueError, match="LAMBADA"):
-        _ = _fetch("lambada_openai", [{"text": "single"}])
+        _ = _render("lambada_openai", {"text": "single"})
     sciq_row: dict[str, object] = {
         "support": "",
         "question": "Why?",
@@ -416,7 +468,7 @@ def test_benchmark_rows_are_rendered_into_prompts(
         "distractor2": "b",
         "distractor3": "c",
     }
-    assert _fetch("sciq", [sciq_row]) == [
+    assert _render("sciq", sciq_row) == [
         {
             "prompt": "\nQuestion: Why?\nAnswer:",
             "choices": [" a", " b", " c", " yes"],
@@ -427,7 +479,7 @@ def test_benchmark_rows_are_rendered_into_prompts(
         {"prompt": "Question: Go\nAnswer:", "choices": [" a ", " b"], "answer": 0}
     ]
     assert (
-        _fetch("piqa", [{"goal": "Go", "sol1": "a ", "sol2": "b", "label": 0}])
+        _render("piqa", {"goal": "Go", "sol1": "a ", "sol2": "b", "label": 0})
         == expected
     )
     arc_row: dict[str, object] = {
@@ -436,28 +488,45 @@ def test_benchmark_rows_are_rendered_into_prompts(
         "answerKey": "1",
     }
     for task in ("arc_easy", "arc_challenge"):
-        assert _fetch(task, [arc_row]) == expected
+        assert _render(task, arc_row) == expected
     hs_row: dict[str, object] = {
         "activity_label": "Run",
+        "ctx": "A BIG",
         "ctx_a": "A",
         "ctx_b": "BIG",
         "endings": ["[other]one", "two [title]stop"],
         "label": "1",
     }
-    assert _fetch("hellaswag", [hs_row]) == [
+    assert _render("hellaswag", hs_row) == [
         {"prompt": "Run: A Big", "choices": [" one", " two. stop"], "answer": 1}
     ]
+    for answer, index in ((False, 0), (True, 1)):
+        (boolq,) = _render(
+            "boolq", {"passage": "P.", "question": "is it", "answer": answer}
+        )
+        assert (boolq["choices"], boolq["answer"]) == ([" no", " yes"], index)
+
+
+def test_benchmark_fetch_rejects_incomplete_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: dict[str, object] = {"goal": "Go", "sol1": "a", "sol2": "b", "label": 0}
+    with pytest.raises(RuntimeError, match="returned 1 rows"):
+        _ = _fetch(monkeypatch, "piqa", [row])
+    del row["label"]
+    with pytest.raises(RuntimeError, match=r"missing required columns \['label'\]"):
+        _ = _fetch(monkeypatch, "piqa", [row] * 1_800)
 
 
 def test_wikitext_articles_split_on_top_level_headings(
     model: AROLanguageModel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lines = (" = A = \n", "a" * 600, " = = Sub = = \n", "b" * 600, " = B = \n", "short")
-    monkeypatch.setattr(
-        pe, "_hf_load_dataset", _fake_hf([{"text": line} for line in lines])
+    # Blank rows, common in the real split, bring it up to the accepted size.
+    padding = [""] * (4_000 - len(lines))
+    items = _fetch(
+        monkeypatch, "wikitext103", [{"text": line} for line in (*lines, *padding)]
     )
-    monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
-    items = _TASK_FETCHERS["wikitext103"]()
     # Subsection headings stay inside their article.
     assert items == [
         {"text": "".join(lines[:4]).strip()},
@@ -520,50 +589,71 @@ def test_pg19_requires_tokenizer_provenance(tmp_path: Path) -> None:
         _ = pe.load_pg19_eval(path, "hash")
 
 
-def test_predictions_out_captures_choice_lambada_and_long_lm(
+def test_predictions_out_records_agree_with_metrics(  # noqa: PLR0914
     model: AROLanguageModel,
 ) -> None:
-    """Per-example prediction capture preserves metrics and encodes compact gzipped JSONL."""
-    import gzip  # noqa: PLC0415
-
+    """Per-example records of a one-example task reproduce its metrics, and capturing leaves metrics unchanged."""
     tok = _byte_level()
     preds: list[pe.JsonObject] = []
+    choice_exs = [pe.ChoiceExample("Q:", (" a", " bb"), 1)]
+    lambada_exs = [pe.LambadaExample("in the", "W")]
+    texts = ["abcdefghij"]
     choice_res = pe.evaluate_choice_task(
-        model,
-        tok,
-        [pe.ChoiceExample("Q:", (" a", " bb"), 1)],
-        task="sciq",
-        predictions_out=preds,
+        model, tok, choice_exs, task="sciq", predictions_out=preds
     )
-    lam_res = pe.evaluate_lambada(
-        model,
-        tok,
-        [pe.LambadaExample("hello", " world")],
-        predictions_out=preds,
-    )
+    lam_res = pe.evaluate_lambada(model, tok, lambada_exs, predictions_out=preds)
     long_res = pe.evaluate_long_lm_texts(
-        model,
-        tok,
-        ["abcdefghij"],
-        lengths=(2, 4),
-        tail_tokens=2,
-        task="wikitext103",
-        predictions_out=preds,
+        model, tok, texts, lengths=(2, 4), tail_tokens=2, predictions_out=preds
     )
-    assert choice_res["n_examples"] == 1
-    assert lam_res["n_examples"] == 1
-    assert long_res["n_docs"] == 1
-    assert [p["kind"] for p in preds] == ["choice", "lambada", "long_lm"]
-    assert preds[0]["task"] == "sciq"
-    assert len(cast("list[object]", preds[1]["top5"])) == 5
-    assert set(cast("dict[str, object]", preds[2]["lengths"])) == {"2", "4"}
+    assert choice_res == pe.evaluate_choice_task(model, tok, choice_exs)
+    assert lam_res == pe.evaluate_lambada(model, tok, lambada_exs)
+    assert long_res == pe.evaluate_long_lm_texts(
+        model, tok, texts, lengths=(2, 4), tail_tokens=2
+    )
+    choice, lambada, long_lm = preds
 
-    raw_gz = pe.encode_predictions_jsonl_gz(preds)
-    decoded = [
-        json.loads(line)
-        for line in gzip.decompress(raw_gz).decode("utf-8").splitlines()
-    ]
-    assert decoded == preds
+    assert (choice["task"], choice["kind"]) == ("sciq", "choice")
+    log_probs = cast("list[float]", choice["log_probs"])
+    norm_scores = cast("list[float]", choice["norm_scores"])
+    assert choice["bytes"] == [2, 3]
+    assert norm_scores == pytest.approx([log_probs[0] / 2, log_probs[1] / 3], abs=1e-5)
+    assert choice["pred_raw"] == log_probs.index(max(log_probs))
+    assert choice["pred_norm"] == norm_scores.index(max(norm_scores))
+    assert choice_res["acc"] == int(bool(choice["correct_raw"]))
+    assert choice_res["acc_norm"] == int(bool(choice["correct_norm"]))
+    assert choice["gold_bpb"] == pytest.approx(choice_res["gold_bpb"], abs=1e-5)
+    # Margins compare the gold choice with its only rival.
+    assert choice["margin_raw"] == pytest.approx(log_probs[1] - log_probs[0], abs=1e-5)
+    assert choice["margin_norm"] == pytest.approx(
+        norm_scores[1] - norm_scores[0], abs=1e-5
+    )
+
+    assert (lambada["task"], lambada["kind"]) == ("lambada_openai", "lambada")
+    assert lambada["correct"] is True
+    log_prob = cast("float", lambada["log_prob"])
+    assert log_prob == pytest.approx(-cast("float", lam_res["word_nll"]), abs=1e-5)
+    assert lambada["bpb"] == pytest.approx(lam_res["bpb"], abs=1e-5)
+    top5 = cast("list[dict[str, object]]", lambada["top5"])
+    probs = [cast("float", entry["prob"]) for entry in top5]
+    assert len(probs) == 5
+    assert probs == sorted(probs, reverse=True)
+    assert top5[0]["token"] == lambada["pred_text"]
+    assert probs[0] == pytest.approx(math.exp(log_prob), abs=1e-4)
+
+    assert (long_lm["task"], long_lm["kind"]) == ("wikitext103", "long_lm")
+    assert long_lm["tail_bytes"] == 2
+    metrics = cast("dict[str, dict[str, float]]", long_res["lengths"])
+    records = cast("dict[str, dict[str, float]]", long_lm["lengths"])
+    assert set(records) == {"2", "4"}
+    for length, record in records.items():
+        assert record["nll"] == pytest.approx(metrics[length]["nll_on"], abs=1e-5)
+        assert record["bpb"] == pytest.approx(metrics[length]["bpb_on"], abs=1e-5)
+
+
+def test_predictions_jsonl_gz_roundtrip() -> None:
+    rows: list[pe.JsonObject] = [{"text": "a\nb " + _CAFE}, {"scores": [0.5, -1.0]}]
+    lines = gzip.decompress(pe.encode_predictions_jsonl_gz(rows)).decode().splitlines()
+    assert [json.loads(line) for line in lines] == rows
     assert gzip.decompress(pe.encode_predictions_jsonl_gz([])) == b""
 
 

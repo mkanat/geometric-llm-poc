@@ -107,7 +107,9 @@ def test_aro_lm_sampling_is_seeded_and_respects_top_k(
         for seed in range(12)
     ]
     allowed = {int(i) for i in small_lm.forward(prompt)[(0, -1)].topk(top_k).indices}
-    assert {int(s[(0, -1)].item()) for s in samples} <= allowed
+    drawn = {int(s[(0, -1)].item()) for s in samples}
+    assert drawn <= allowed
+    assert len(drawn) > 1
 
     def sample(seed: int) -> torch.Tensor:
         gen = torch.Generator().manual_seed(seed)
@@ -118,7 +120,7 @@ def test_aro_lm_sampling_is_seeded_and_respects_top_k(
     first = sample(5)
     assert torch.equal(first[:, :3], prompt)
     assert torch.equal(first, sample(5))
-    assert int(first.max().item()) < small_lm.cfg.vocab_size
+    assert any(not torch.equal(first, sample(seed)) for seed in range(5))
 
 
 def test_sample_from_probs_without_top_k_draws_from_full_distribution() -> None:

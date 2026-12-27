@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
+import torch
 
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -19,13 +21,13 @@ from aro.train.posttrain_eval import (
     VerificationVerdict,
     evaluate_stage,
     promotion_report,
+    validate_eval_roster,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from aro.inference import ActionBatch
-    from aro.train.posttrain_eval import EvalDomain
+    from aro.train.posttrain_eval import EvalDomain, PromotionReport, StageName
 
 _GROUNDING_VARS: tuple[str, ...] = ("normal", "swapped", "missing", "reordered")
 _SFT_DOMAINS: tuple[str, ...] = (
@@ -68,8 +70,31 @@ def _tiny_model() -> AROLanguageModel:
     return AROLanguageModel(cfg)
 
 
+def _ok_verify(_case: EvalCase, _ids: tuple[int, ...]) -> VerificationVerdict:
+    return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
+
+
+@torch.no_grad()
+def _greedy(
+    model: AROLanguageModel, prompt: tuple[int, ...], max_new_tokens: int, stop_token_ids: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Decode one prompt alone, as an unbatched reference for the batched evaluation paths."""
+    out = StaticInferenceSession(model).generate(
+        torch.tensor([prompt]), max_new_tokens=max_new_tokens, temperature=0.0, top_k=0, stop_token_ids=stop_token_ids
+    )
+    return tuple(int(t) for t in out[0, len(prompt) :])
+
+
+@torch.no_grad()
+def _tail_nll(model: AROLanguageModel, window: Sequence[int], n_tail: int) -> float:
+    """Sum the NLL of the last n_tail tokens of a window under a plain forward pass."""
+    lp = model.forward(torch.tensor([list(window[:-1])]))[0].double()
+    start = len(window) - n_tail
+    return -sum(float(lp[(pos - 1, window[pos])].item()) for pos in range(start, len(window)))
+
+
 def test_evaluate_stage_exact_denominators_and_long_context() -> None:
-    """`evaluate_stage` runs greedy FP32 eval, counts scored cases, raw BPB, and long context."""
+    """Counts scored cases, and matches plain-forward raw BPB and long-context NLL."""
     model = _tiny_model()
     _ = model.train()
     panel = EvalPanel(
@@ -86,9 +111,10 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
         long_context_lens=(8, 12),
         long_target_window=4,
     )
+    generated: dict[str, tuple[int, ...]] = {}
 
     def _verifier(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
-        assert len(gen_ids) <= case.max_new_tokens
+        generated[case.case_id] = gen_ids
         ok = case.case_id in {"m1", "c1"}
         return VerificationVerdict(passed=ok, score=1.0 if ok else 0.0, valid_stop=True)
 
@@ -101,26 +127,48 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
         public_macro=0.55,
     )
     assert model.training
+    _ = model.eval()
+    assert generated == {
+        c.case_id: _greedy(model, c.prompt_ids, c.max_new_tokens, c.stop_token_ids) for c in panel.cases
+    }
+    assert [c.case_id for c in rep.cases] == ["m1", "m2", "c1"]
     assert rep.exploratory is True
+    assert rep.public_macro == pytest.approx(0.55)
+    assert set(rep.domains) == {"math", "chat"}
     assert rep.domains["math"].eligible == 2
     assert rep.domains["math"].passed == 1
     assert rep.domains["math"].pass_rate == pytest.approx(0.5)
-    assert set(rep.domains) == {"math", "chat"}
+    assert rep.domains["math"].mean_output_tokens == pytest.approx((len(generated["m1"]) + len(generated["m2"])) / 2)
+
     assert rep.raw_scored_targets == 10
     assert rep.raw_scored_utf8_bytes == 22
-    assert rep.raw_bpb is not None
-    assert rep.raw_bpb > 0.0
-    assert rep.long_context_intact_nll is not None
-    assert set(rep.long_context_intact_nll) == {8, 12}
-    assert rep.long_context_corrupted_nll is not None
-    assert set(rep.long_context_corrupted_nll) == {8, 12}
+    raw_nll = sum(_tail_nll(model, w, len(w) - 1) for w in panel.raw_windows)
+    assert rep.raw_nll_sum == pytest.approx(raw_nll, rel=1e-5)
+    assert rep.raw_bpb == pytest.approx(raw_nll / (22 * math.log(2.0)), rel=1e-5)
 
+    doc_a, doc_b = panel.long_docs
+    intact: dict[int, float] = {}
+    corrupted: dict[int, float] = {}
+    for length in panel.long_context_lens:
+        win_a, win_b = doc_a[-(length + 1) :], doc_b[-(length + 1) :]
+        half = length // 2
+        swapped = (win_b[:half] + win_a[half:], win_a[:half] + win_b[half:])
+        intact[length] = (_tail_nll(model, win_a, 4) + _tail_nll(model, win_b, 4)) / 8
+        corrupted[length] = sum(_tail_nll(model, w, 4) for w in swapped) / 8
+        assert abs(intact[length] - corrupted[length]) > 1e-3
+    assert rep.long_context_doc_count == 2
+    assert rep.long_context_intact_nll == pytest.approx(intact, rel=1e-4)
+    assert rep.long_context_corrupted_nll == pytest.approx(corrupted, rel=1e-4)
+
+
+def test_evaluate_stage_rejects_malformed_raw_windows() -> None:
+    model = _tiny_model()
     bad_panel = EvalPanel("bad", "dev", (), raw_windows=((1, 2),), raw_window_utf8_bytes=())
     with pytest.raises(ValueError, match="shorter"):
-        _ = evaluate_stage(model, bad_panel, _verifier, stage="sft", checkpoint_sha256="a" * 64)
+        _ = evaluate_stage(model, bad_panel, _ok_verify, stage="sft", checkpoint_sha256="a" * 64)
     short_panel = EvalPanel("short", "dev", (), raw_windows=((1,),), raw_window_utf8_bytes=(2,))
     with pytest.raises(ValueError, match="at least 2 tokens"):
-        _ = evaluate_stage(model, short_panel, _verifier, stage="sft", checkpoint_sha256="a" * 64)
+        _ = evaluate_stage(model, short_panel, _ok_verify, stage="sft", checkpoint_sha256="a" * 64)
 
 
 def _make_report(  # noqa: PLR0913
@@ -349,181 +397,217 @@ def _passing_long_ext_pair(  # noqa: PLR0913
     return p_rep, c_rep
 
 
-def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914, PLR0915
-    """Cluster-paired bootstrap keeps twins together, enforces per-cell locked quotas, and separates exploratory dev."""
-    # Full-quota locked SFT confirmation (all 9 required domains, 128 independent groups per SFT core cell).
-    parent, base_good_sft = _passing_sft_pair(panel_kind="locked")
-    good_sft = replace(base_good_sft, public_macro=0.595, raw_bpb=0.91)
-    promo = promotion_report(
-        "sft", parent, good_sft, reference_report=parent, n_resamples=10_000, seed=7
-    )
+def _locked(
+    stage: StageName, parent: StageEvalReport, child: StageEvalReport, reference: StageEvalReport | None = None
+) -> PromotionReport:
+    return promotion_report(stage, parent, child, reference_report=reference, n_resamples=10_000, seed=7)
+
+
+def _dev(
+    stage: StageName, parent: StageEvalReport, child: StageEvalReport, reference: StageEvalReport | None = None
+) -> PromotionReport:
+    return promotion_report(stage, parent, child, reference_report=reference, n_resamples=200)
+
+
+def _assert_blocked(report: PromotionReport, *expected_reasons: str) -> None:
+    """Require exactly the named gates to fire, so an unrelated rejection cannot satisfy the test."""
+    assert report.promote is False
+    assert report.confirmed_claim is False
+    assert len(report.reasons) == len(expected_reasons), report.reasons
+    for reason, expected in zip(report.reasons, expected_reasons, strict=True):
+        assert expected in reason
+
+
+def test_bootstrap_resamples_whole_groups() -> None:
+    """Fifty perfectly correlated cases per group carry two independent observations, not one hundred."""
+
+    def _two_groups(stage: str, first: float, second: float) -> StageEvalReport:
+        report = _make_report(stage, {"grounding": [first] * 50 + [second] * 50}, panel_kind="dev")
+        return replace(report, cases=tuple(replace(c, group_id=f"g{i // 50}") for i, c in enumerate(report.cases)))
+
+    delta = _dev("long_extension", _two_groups("base", 0.0, 0.0), _two_groups("sft", 1.0, 0.0)).primary_delta
+    assert (delta.n_cases, delta.n_groups) == (100, 2)
+    assert delta.delta == pytest.approx(0.5)
+    assert delta.ci95_low == pytest.approx(0.0)
+    assert delta.ci95_high == pytest.approx(1.0)
+
+
+def test_locked_sft_promotion_requires_every_quota() -> None:
+    parent, base_child = _passing_sft_pair(panel_kind="locked")
+    child = replace(base_child, public_macro=0.595, raw_bpb=0.91)
+    promo = _locked("sft", parent, child, parent)
     assert promo.promote is True
     assert promo.confirmed_claim is True
     assert promo.primary_metric == "sft_core"
-    assert promo.domain_deltas["math"].n_groups == 128
-    assert promo.domain_deltas["grounding_answerable"].n_groups == 128
-    assert promo.domain_deltas["tools"].n_groups == 128
+    for cell in ("math", "grounding_answerable", "tools"):
+        assert promo.domain_deltas[cell].n_groups == 128
     assert promo.primary_delta.delta == pytest.approx(1.0)
 
-    # Single-fault: omitting reference_report on SFT flips promote True -> False.
-    no_ref_promo = promotion_report("sft", parent, good_sft, n_resamples=10_000, seed=7)
-    assert no_ref_promo.promote is False
-    assert no_ref_promo.confirmed_claim is False
-
-    # Single-fault: underpowered locked SFT (32 groups per core cell < 128) flips promote True -> False.
-    sft_under_p, sft_under_c = _passing_sft_pair(panel_kind="locked", n=64)
-    sft_under_promo = promotion_report(
-        "sft", sft_under_p, sft_under_c, reference_report=sft_under_p, n_resamples=10_000, seed=7
+    _assert_blocked(_locked("sft", parent, child), "requires reference_report")
+    _assert_blocked(
+        promotion_report("sft", parent, child, reference_report=parent, n_resamples=200, seed=7),
+        "bootstrap resamples 200",
     )
-    assert sft_under_promo.promote is False
-    assert sft_under_promo.confirmed_claim is False
+    for bad_parent, bad_child, reason in (
+        (replace(parent, public_macro=None), child, "requires public_macro"),
+        (replace(parent, raw_bpb=None), child, "requires raw_bpb"),
+        (parent, replace(child, raw_scored_targets=1000), "child raw_scored_targets 1000"),
+        (parent, replace(child, truncated_by_deadline=True), "truncated by wall-clock deadline"),
+        (
+            replace(parent, long_context_doc_count=0),
+            replace(child, long_context_doc_count=0),
+            "matched long windows on parent (0) and child (0)",
+        ),
+    ):
+        _assert_blocked(_locked("sft", bad_parent, bad_child, parent), reason)
 
-    # Single-fault: missing required SFT domains (only core cells present, all at full 128 groups) flips promote True -> False.
-    sft_partial_p = _make_report(
-        "base",
-        {"math": [0.0] * 256, "grounding": [0.0] * 256, "tools": [0.0] * 256},
-        grounding_variants=_GROUNDING_VARS,
+    # 32 independent groups per core cell.
+    small_parent, small_child = _passing_sft_pair(panel_kind="locked", n=64)
+    _assert_blocked(
+        _locked("sft", small_parent, small_child, small_parent),
+        "'math' independent groups 32",
+        "'grounding_answerable' independent groups 32",
+        "'tools' independent groups 32",
     )
-    sft_partial_c = _make_report(
-        "sft",
-        {"math": [1.0] * 256, "grounding": [1.0] * 256, "tools": [1.0] * 256},
-        grounding_variants=_GROUNDING_VARS,
+
+    # Only the core cells, all at full size.
+    core_parent, core_child = (
+        _make_report(
+            stage,
+            {"math": [score] * 256, "grounding": [score] * 256, "tools": [score] * 256},
+            grounding_variants=_GROUNDING_VARS,
+        )
+        for stage, score in (("base", 0.0), ("sft", 1.0))
     )
-    sft_partial_promo = promotion_report(
-        "sft", sft_partial_p, sft_partial_c, reference_report=sft_partial_p, n_resamples=10_000, seed=7
+    _assert_blocked(_locked("sft", core_parent, core_child, core_parent), "missing required domains")
+
+
+def test_dev_sft_promotion_is_exploratory_and_allows_missing_regression_metrics() -> None:
+    parent, child = _passing_sft_pair(panel_kind="dev", n=8)
+    without_metrics = (
+        replace(parent, public_macro=None, raw_bpb=None),
+        replace(child, public_macro=None, raw_bpb=None),
     )
-    assert sft_partial_promo.promote is False
+    for p, c in ((parent, child), without_metrics):
+        promo = _dev("sft", p, c, p)
+        assert promo.promote is True
+        assert promo.confirmed_claim is False
 
-    # Small dev panel with all 9 required SFT domains & grounding variants promotes as exploratory (`confirmed_claim=False`).
-    dev_p, dev_c = _passing_sft_pair(panel_kind="dev", n=8)
-    dev_promo = promotion_report("sft", dev_p, dev_c, reference_report=dev_p, n_resamples=200)
-    assert dev_promo.promote is True
-    assert dev_promo.confirmed_claim is False
 
-    # Full-quota locked RL confirmation (128 independent groups PER verified RL domain = 256 cases each).
-    rl_base, rl_good = _passing_rl_pair(panel_kind="locked")
-    rl_promo = promotion_report("rl", rl_base, rl_good, n_resamples=10_000, seed=7)
-    assert rl_promo.promote is True
-    assert rl_promo.confirmed_claim is True
-    assert rl_promo.primary_metric == "macro_verified"
-    assert rl_promo.primary_delta.delta == pytest.approx(1.0)
+def test_locked_rl_promotion_requires_binary_gains_in_every_verified_domain() -> None:
+    parent, child = _passing_rl_pair(panel_kind="locked")
+    promo = _locked("rl", parent, child)
+    assert promo.promote is True
+    assert promo.confirmed_claim is True
+    assert promo.primary_metric == "macro_verified"
+    assert promo.primary_delta.delta == pytest.approx(1.0)
 
-    # Single-fault: underpowered locked RL (32 independent groups per domain < 128) flips promote True -> False.
-    rl_under_base, rl_under_good = _passing_rl_pair(panel_kind="locked", n=64)
-    rl_under_promo = promotion_report("rl", rl_under_base, rl_under_good, n_resamples=10_000, seed=7)
-    assert rl_under_promo.promote is False
-    assert rl_under_promo.confirmed_claim is False
+    small_parent, small_child = _passing_rl_pair(panel_kind="locked", n=64)
+    _assert_blocked(
+        _locked("rl", small_parent, small_child),
+        *(f"{dom!r} independent groups 32" for dom in _RL_VERIFIED_DOMAINS),
+    )
 
-    # Single-fault: missing verified RL domains (keeping 128 groups & 10,000 resamples) flips promote True -> False.
-    rl_partial_base = _make_report("sft", {"chat": [1.0] * 256, "math": [0.0] * 256, "code": [0.0] * 256})
-    rl_partial_good = _make_report("rl", {"chat": [1.0] * 256, "math": [1.0] * 256, "code": [1.0] * 256})
-    rl_partial_promo = promotion_report("rl", rl_partial_base, rl_partial_good, n_resamples=10_000, seed=7)
-    assert rl_partial_promo.promote is False
+    partial_parent = _make_report("sft", {"chat": [1.0] * 256, "math": [0.0] * 256, "code": [0.0] * 256})
+    partial_child = _make_report("rl", {"chat": [1.0] * 256, "math": [1.0] * 256, "code": [1.0] * 256})
+    _assert_blocked(_locked("rl", partial_parent, partial_child), "missing verified domains")
 
-    # Single-fault: fractional think-bonus change (`0.95 -> 1.0`) with zero binary pass@1 change flips promote True -> False.
+    # A larger think bonus (0.95 to 1.0) leaves the pass rate unchanged.
     think_parent = _make_report("sft", _full_rl_scores(256, 0.95, chat=1.0))
-    think_promo = promotion_report("rl", think_parent, rl_good, n_resamples=10_000, seed=7)
-    assert think_promo.promote is False
+    think_promo = _locked("rl", think_parent, child)
+    _assert_blocked(think_promo, "did not improve", "CI lower bound")
     assert think_promo.primary_delta.delta == pytest.approx(0.0)
 
-    # Full-quota locked long_extension baseline passes, then single-fault quota mutations flip promote True -> False.
-    ext_p, ext_c = _passing_long_ext_pair(panel_kind="locked")
-    ext_ok = promotion_report("long_extension", ext_p, ext_c, n_resamples=10_000, seed=7)
-    assert ext_ok.promote is True
-    assert ext_ok.confirmed_claim is True
 
-    ext_low_raw = promotion_report(
-        "long_extension", replace(ext_p, raw_scored_targets=1000), ext_c, n_resamples=10_000, seed=7
+def test_locked_long_extension_promotion_requires_every_quota() -> None:
+    parent, child = _passing_long_ext_pair(panel_kind="locked")
+    promo = _locked("long_extension", parent, child)
+    assert promo.promote is True
+    assert promo.confirmed_claim is True
+
+    extra_domain = {**child.domains, "chat": DomainMetrics("chat", 0, 0, 0.0, 0.0, 0.0, 0.0)}
+    for bad_parent, bad_child, reason in (
+        (replace(parent, raw_scored_targets=1000), child, "parent raw_scored_targets 1000"),
+        (
+            replace(parent, long_context_doc_count=16),
+            replace(child, long_context_doc_count=16),
+            "matched long windows on parent (16) and child (16)",
+        ),
+        (parent, replace(child, domains=extra_domain), "mismatched evaluated domains"),
+        (
+            *_passing_long_ext_pair(panel_kind="locked", n_short=32, n_long=32),
+            "'grounding' independent groups 32",
+        ),
+        (*_passing_long_ext_pair(panel_kind="locked", short_budget=4096), "short grounding control"),
+    ):
+        _assert_blocked(_locked("long_extension", bad_parent, bad_child), reason)
+
+
+def test_short_grounding_gain_does_not_excuse_flat_long_grounding() -> None:
+    both = _passing_long_ext_pair(panel_kind="locked", short_parent=0.0, long_parent=0.0)
+    assert _locked("long_extension", *both).promote is True
+    flat = _locked(
+        "long_extension", *_passing_long_ext_pair(panel_kind="locked", short_parent=0.0, long_parent=0.0, long_child=0.0)
     )
-    assert ext_low_raw.promote is False
+    assert flat.primary_delta.delta == pytest.approx(0.25)
+    assert flat.primary_delta.ci95_low > 0.0
+    assert flat.domain_deltas["grounding_long"].delta == pytest.approx(0.0)
+    _assert_blocked(flat, "grounding_long did not improve")
 
-    ext_low_long = promotion_report(
-        "long_extension",
-        replace(ext_p, long_context_doc_count=16),
-        replace(ext_c, long_context_doc_count=16),
-        n_resamples=10_000,
-        seed=7,
+
+def test_long_grounding_gain_does_not_conceal_short_grounding_regression() -> None:
+    parent, child = _passing_long_ext_pair(panel_kind="dev", n_short=64, n_long=64)
+    assert _dev("long_extension", parent, child).promote is True
+    regressed = replace(
+        child,
+        cases=tuple(
+            replace(c, passed=False, score=0.0) if c.context_budget == 256 and idx < 16 else c
+            for idx, c in enumerate(child.cases)
+        ),
     )
-    assert ext_low_long.promote is False
+    promo = _dev("long_extension", parent, regressed)
+    assert promo.primary_delta.delta == pytest.approx(0.375)
+    assert promo.domain_deltas["grounding_long"].delta == pytest.approx(1.0)
+    assert promo.domain_deltas["grounding_short"].delta == pytest.approx(-0.25)
+    _assert_blocked(promo, "'grounding_short' regressed")
 
-    ext_low_grp_p, ext_low_grp_c = _passing_long_ext_pair(panel_kind="locked", n_short=32, n_long=32)
-    assert promotion_report("long_extension", ext_low_grp_p, ext_low_grp_c, n_resamples=10_000, seed=7).promote is False
 
-
-def test_promotion_rejection_and_mismatch_guards() -> None:
-    """Contamination, regressions, weak locked CIs, and mismatched panels all reject cleanly."""
+def test_locked_sft_promotion_rejects_regressions_and_unproven_gains() -> None:
     parent = _make_report(
         "base",
         {**_full_sft_scores(256, 0.0), "code": [1.0] * 256},
         grounding_variants=_GROUNDING_VARS,
     )
-    good_child = _make_report(
-        "sft",
-        _full_sft_scores(256, 1.0),
-        grounding_variants=_GROUNDING_VARS,
-    )
-    pass_rep = promotion_report(
-        "sft", parent, good_child, reference_report=parent, n_resamples=10_000, seed=7
-    )
-    assert pass_rep.promote is True
+    good_child = _make_report("sft", _full_sft_scores(256, 1.0), grounding_variants=_GROUNDING_VARS)
+    assert _locked("sft", parent, good_child, parent).promote is True
 
-    # Single-fault: contamination on child.
-    assert not promotion_report(
-        "sft",
-        parent,
-        replace(good_child, contamination_hits=1),
-        reference_report=parent,
-        n_resamples=10_000,
-        seed=7,
-    ).promote
-
-    # Single-fault: public_macro regression (> 0.01 drop).
-    assert not promotion_report(
-        "sft",
-        parent,
-        replace(good_child, public_macro=0.58),
-        reference_report=parent,
-        n_resamples=10_000,
-        seed=7,
-    ).promote
-
-    # Single-fault: raw BPB relative rise (> 2%).
-    assert not promotion_report(
-        "sft",
-        parent,
-        replace(good_child, raw_bpb=0.95),
-        reference_report=parent,
-        n_resamples=10_000,
-        seed=7,
-    ).promote
-
-    # Single-fault: protected domain regression (> 0.02 drop while still above SFT 0.95 floor).
+    # The code regression exceeds 0.02 while the pass rate stays above the 0.95 floor.
     regressed_code_child = _make_report(
         "sft",
         {**_full_sft_scores(256, 1.0), "code": [1.0] * 244 + [0.0] * 12},
         grounding_variants=_GROUNDING_VARS,
     )
-    assert not promotion_report(
-        "sft", parent, regressed_code_child, reference_report=parent, n_resamples=10_000, seed=7
-    ).promote
+    for bad_child, reason in (
+        (replace(good_child, contamination_hits=1), "contamination detected"),
+        (replace(good_child, public_macro=0.58), "public macro regression"),
+        (replace(good_child, raw_bpb=0.95), "raw BPB rose"),
+        (regressed_code_child, "'code' regressed"),
+    ):
+        _assert_blocked(_locked("sft", parent, bad_child, parent), reason)
 
-    # Single-fault: zero improvement over parent (while still beating reference cleanly and meeting all floors).
-    r_zero = promotion_report(
-        "sft", good_child, good_child, reference_report=parent, n_resamples=10_000, seed=7
-    )
-    assert not r_zero.promote
-    assert r_zero.primary_delta.delta == pytest.approx(0.0)
+    # No gain over the parent, with a clean gain over the reference.
+    tied = _locked("sft", good_child, good_child, parent)
+    _assert_blocked(tied, "did not improve", "CI lower bound")
+    assert tied.primary_delta.delta == pytest.approx(0.0)
 
-    # Single-fault: tiny noisy edge over parent (delta > 0, all SFT floors & ref CI pass, but parent CI lower bound <= 0).
+    # A net gain of one case out of 256 is positive but not significant.
     mid_math = [1.0] * 128 + [0.0] * 128
     parent_mid = _make_report(
         "base",
         {**_full_sft_scores(256, 1.0), "math": mid_math},
         grounding_variants=_GROUNDING_VARS,
     )
-    assert promotion_report(
-        "sft", parent_mid, good_child, reference_report=parent, n_resamples=10_000, seed=7
-    ).promote is True
+    assert _locked("sft", parent_mid, good_child, parent).promote is True
     noisy_math = list(mid_math)
     noisy_math[0] = 0.0
     noisy_math[128] = 1.0
@@ -533,325 +617,204 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
         {**_full_sft_scores(256, 1.0), "math": noisy_math},
         grounding_variants=_GROUNDING_VARS,
     )
-    r_noisy = promotion_report(
-        "sft", parent_mid, child_noisy, reference_report=parent, n_resamples=10_000, seed=1
-    )
-    assert r_noisy.primary_delta.delta > 0.0
-    assert r_noisy.primary_delta.ci95_low <= 0.0
-    assert not r_noisy.promote
+    noisy = _locked("sft", parent_mid, child_noisy, parent)
+    assert noisy.primary_delta.delta == pytest.approx(1.0 / 256 / 3)
+    assert noisy.primary_delta.ci95_low <= 0.0
+    _assert_blocked(noisy, "CI lower bound")
 
-    diff_panel = replace(good_child, panel_sha256="q" * 64)
-    with pytest.raises(ValueError, match="same frozen panel"):
-        _ = promotion_report("sft", parent, diff_panel)
+
+def test_promotion_rejects_incomparable_reports() -> None:
+    parent, child = _passing_sft_pair(panel_kind="dev", n=8)
+    with pytest.raises(ValueError, match="Parent and child reports must come from the exact same frozen panel"):
+        _ = _dev("sft", parent, replace(child, panel_sha256="q" * 64), parent)
+    with pytest.raises(ValueError, match="Reference and child reports must come from the exact same frozen panel"):
+        _ = _dev("sft", parent, child, replace(parent, panel_sha256="z" * 64))
     with pytest.raises(ValueError, match="n_resamples"):
-        _ = promotion_report("sft", parent, good_child, n_resamples=10)
-    no_ground = _make_report("base", {"chat": [0.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20})
-    with pytest.raises(ValueError, match="Primary metric"):
-        _ = promotion_report("long_extension", no_ground, no_ground, n_resamples=200)
-    with pytest.raises(ValueError, match="Primary metric"):
-        _ = promotion_report("pref", no_ground, no_ground, n_resamples=200)
-
-
-def test_eval_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914, PLR0915
-    """Subset/group mismatches, missing RL domains, optional metrics, locked quotas, and minimal eval panels."""
-    parent = _make_report(
-        "base",
-        {"chat": [0.0] * 20, "math": [0.5] * 20, "grounding": [0.5] * 20, "tools": [0.5] * 20},
-    )
-    subset_child = _make_report(
-        "sft",
-        {"chat": [1.0] * 10, "math": [0.5] * 20, "grounding": [0.5] * 20, "tools": [0.5] * 20},
-    )
+        _ = promotion_report("sft", parent, child, reference_report=parent, n_resamples=10)
     with pytest.raises(ValueError, match="different case subsets"):
-        _ = promotion_report("sft", parent, subset_child, n_resamples=200)
-    bad_group_cases = tuple(
-        EvalCaseResult(
-            c.case_id, f"other_{c.group_id}", c.domain, c.passed, c.score, c.valid_stop, c.output_tokens
-        )
-        for c in parent.cases
-    )
-    bad_group = replace(parent, stage="sft", checkpoint_sha256="c" * 64, cases=bad_group_cases)
+        _ = _dev("sft", parent, replace(child, cases=child.cases[1:]), parent)
+    regrouped = tuple(replace(c, group_id=f"other_{c.group_id}") for c in child.cases)
     with pytest.raises(ValueError, match="Group ID"):
-        _ = promotion_report("sft", parent, bad_group, n_resamples=200)
-    chat_only = _make_report("sft", {"chat": [0.0] * 8}, public_macro=0.6, raw_bpb=0.9)
-    with pytest.raises(ValueError, match="No matched cases for primary metric 'macro_verified'"):
-        _ = promotion_report("rl", chat_only, chat_only, n_resamples=200)
-    with pytest.raises(ValueError, match="No matched cases for primary metric 'sft_core'"):
-        _ = promotion_report("sft", chat_only, chat_only, n_resamples=200)
+        _ = _dev("sft", parent, replace(child, cases=regrouped), parent)
 
-    # Locked promotion requires both `public_macro` and `raw_bpb`, plus full locked quotas; dev allows omitting optional metrics.
-    p_locked, c_locked = _passing_sft_pair(panel_kind="locked")
-    assert promotion_report("sft", p_locked, c_locked, reference_report=p_locked, n_resamples=10_000, seed=7).promote is True
 
-    assert promotion_report(
-        "sft", replace(p_locked, public_macro=None), c_locked, reference_report=p_locked, n_resamples=10_000, seed=7
-    ).promote is False
-    assert promotion_report(
-        "sft", replace(p_locked, raw_bpb=None), c_locked, reference_report=p_locked, n_resamples=10_000, seed=7
-    ).promote is False
+@pytest.mark.parametrize(
+    ("stage", "metric"),
+    [("long_extension", "grounding"), ("pref", "preference"), ("rl", "macro_verified"), ("sft", "sft_core")],
+)
+def test_promotion_requires_cases_for_the_primary_metric(stage: StageName, metric: str) -> None:
+    chat_only = _make_report("base", {"chat": [0.0] * 8})
+    with pytest.raises(ValueError, match=rf"(?i)primary metric '{metric}'"):
+        _ = _dev(stage, chat_only, chat_only)
 
-    p_dev, c_dev = _passing_sft_pair(panel_kind="dev", n=16)
-    assert promotion_report(
-        "sft",
-        replace(p_dev, public_macro=None, raw_bpb=None),
-        replace(c_dev, public_macro=None, raw_bpb=None),
-        reference_report=p_dev,
-        n_resamples=200,
-    ).promote is True
 
-    # Single-fault locked quota checks: raw_scored_targets, independent groups, and bootstrap resamples.
-    assert promotion_report(
-        "sft", p_locked, replace(c_locked, raw_scored_targets=1000), reference_report=p_locked, n_resamples=10_000, seed=7
-    ).promote is False
-    p_low_grp, c_low_grp = _passing_sft_pair(panel_kind="locked", n=64)
-    assert promotion_report(
-        "sft", p_low_grp, c_low_grp, reference_report=p_low_grp, n_resamples=10_000, seed=7
-    ).promote is False
-    assert promotion_report(
-        "sft", p_locked, c_locked, reference_report=p_locked, n_resamples=200, seed=7
-    ).promote is False
-
-    # EvalPanel.sha256() hashes raw_windows, bytes, long_docs, stop_token_ids, and preference branches (#22).
-    p_a = EvalPanel(
+def test_panel_sha256_covers_every_frozen_field() -> None:
+    case = EvalCase(
+        "c0", "g0", "chat", (0, 4, 5), 2, chosen_ids=(0, 4, 5, 6), rejected_ids=(0, 4, 5, 7), private_digest="abc"
+    )
+    panel = EvalPanel(
         "id",
         "dev",
-        (EvalCase("c0", "g0", "chat", (0, 4, 5), 2, stop_token_ids=(2, 0)),),
+        (case,),
         raw_windows=((0, 4, 5),),
         raw_window_utf8_bytes=(4,),
         long_docs=((1, 2, 3, 4),),
+        long_context_lens=(2,),
+        long_target_window=1,
     )
-    p_b = EvalPanel(
-        "id",
-        "dev",
-        (EvalCase("c0", "g0", "chat", (0, 4, 5), 2, stop_token_ids=(2,)),),
-        raw_windows=((0, 4, 5),),
-        raw_window_utf8_bytes=(4,),
-        long_docs=((1, 2, 3, 4),),
+    changed_cases = (
+        replace(case, case_id="c1"),
+        replace(case, group_id="g1"),
+        replace(case, domain="math"),
+        replace(case, prompt_ids=(0, 4, 6)),
+        replace(case, max_new_tokens=3),
+        replace(case, stop_token_ids=(2,)),
+        replace(case, chosen_ids=(0, 4, 5, 8)),
+        replace(case, rejected_ids=(0, 4, 5, 8)),
+        replace(case, max_turns=2),
+        replace(case, private_digest="abd"),
+        replace(case, context_budget=256),
     )
-    p_c = EvalPanel(
-        "id",
-        "dev",
-        (EvalCase("c0", "g0", "chat", (0, 4, 5), 2, stop_token_ids=(2, 0)),),
-        raw_windows=((0, 4, 6),),
-        raw_window_utf8_bytes=(4,),
-        long_docs=((1, 2, 3, 4),),
+    panels = (
+        panel,
+        replace(panel, panel_id="other"),
+        replace(panel, panel_kind="locked"),
+        replace(panel, verifier_version="v2"),
+        replace(panel, raw_windows=((0, 4, 6),)),
+        replace(panel, raw_window_utf8_bytes=(5,)),
+        replace(panel, long_docs=((1, 2, 3, 5),)),
+        replace(panel, long_context_lens=(3,)),
+        replace(panel, long_target_window=2),
+        *(replace(panel, cases=(c,)) for c in changed_cases),
     )
-    p_d = EvalPanel(
-        "id",
-        "dev",
-        (EvalCase("c0", "g0", "chat", (0, 4, 5), 2, stop_token_ids=(2, 0), private_digest="abc"),),
-        raw_windows=((0, 4, 5),),
-        raw_window_utf8_bytes=(4,),
-        long_docs=((1, 2, 3, 4),),
+    assert replace(panel, cases=(replace(case),)).sha256() == panel.sha256()
+    assert len({p.sha256() for p in panels}) == len(panels)
+
+
+def test_preference_cases_rank_branches_by_mean_log_prob() -> None:
+    model = _tiny_model().eval()
+    prompt = (0, 4, 5)
+    short, long = (*prompt, 6), (*prompt, 8, 9, 10)
+    short_mean, long_mean = -_tail_nll(model, short, 1), -_tail_nll(model, long, 3) / 3
+    cases = (
+        EvalCase("p0", "g0", "preference", prompt, 0, chosen_ids=short, rejected_ids=long),
+        EvalCase("p1", "g1", "preference", prompt, 0, chosen_ids=long, rejected_ids=short),
     )
-    assert len({p_a.sha256(), p_b.sha256(), p_c.sha256(), p_d.sha256()}) == 4
-
-    # Preference-likelihood and interactive multi-turn tool cases execute cleanly in `evaluate_stage` (#5).
-    model = _tiny_model()
-    _ = model.eval()
-    tool_turns_seen: list[int] = []
-    verified_tool_ids: list[tuple[int, ...]] = []
-    mixed_panel = EvalPanel(
-        "mixed",
-        "dev",
-        (
-            EvalCase("c0", "g0", "chat", (0, 4, 5), max_new_tokens=2),
-            EvalCase(
-                "p0",
-                "g1",
-                "preference",
-                (0, 4, 5),
-                max_new_tokens=2,
-                chosen_ids=(0, 4, 5, 6, 7),
-                rejected_ids=(0, 4, 5, 8, 9),
-            ),
-            EvalCase("t0", "g2", "tools", (0, 4, 5), max_new_tokens=6, max_turns=3),
-        ),
+    rep = evaluate_stage(
+        model, EvalPanel("prefs", "dev", cases), _ok_verify, stage="pref", checkpoint_sha256="a" * 64
     )
-
-    def _tool_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
-        tool_turns_seen.append(turn_idx)
-        return (10, 11) if turn_idx < 1 else None
-
-    def _mixed_verify(c: EvalCase, g: tuple[int, ...]) -> VerificationVerdict:
-        if c.domain == "tools":
-            verified_tool_ids.append(g)
-        return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
-
-    # Decode one token per turn so the second tool turn is reached within the token budget.
-    real_sample = StaticInferenceSession.sample_actions
-
-    def _one_token_turns(
-        session: StaticInferenceSession, prompt_ids: Sequence[Sequence[int]], **kwargs: object
-    ) -> ActionBatch:
-        _ = kwargs
-        return real_sample(session, prompt_ids, max_new_tokens=1, temperature=0.0)
-
-    monkeypatch.setattr(StaticInferenceSession, "sample_actions", _one_token_turns)
-    min_rep = evaluate_stage(
-        model,
-        mixed_panel,
-        _mixed_verify,
-        stage="sft",
-        checkpoint_sha256="a" * 64,
-        tool_responder=_tool_resp,
-    )
-    assert min_rep.raw_bpb is None
-    assert min_rep.long_context_intact_nll is None
-    assert min_rep.domains["preference"].eligible == 1
-    assert tool_turns_seen == [0, 1]
-    assert len(verified_tool_ids) == 1
-    assert len(verified_tool_ids[0]) == 1
-    tool_case_res = next(c for c in min_rep.cases if c.case_id == "t0")
-    assert tool_case_res.output_tokens == 2
+    assert [c.passed for c in rep.cases] == [short_mean > long_mean, long_mean > short_mean]
+    assert rep.domains["preference"].passed == 1
+    assert rep.cases[0].chosen_sum == pytest.approx(short_mean, rel=1e-5)
+    assert rep.cases[0].rejected_sum == pytest.approx(long_mean * 3, rel=1e-5)
+    # A panel without raw windows or long documents has no such metrics.
+    assert rep.raw_bpb is None
+    assert rep.long_context_intact_nll is None
     assert not model.training
 
-
-def test_eval_short_preference_and_exhausted_tool_budget() -> None:  # noqa: PLR0914
-    """Short preference branch fails closed; exhausted tool budget truncates; locked gates reject single-fault violations."""
-    model = _tiny_model()
-    _ = model.eval()
-
-    def _ok_verify(_c: EvalCase, _g: tuple[int, ...]) -> VerificationVerdict:
-        return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
-
+    truncated = replace(cases[0], chosen_ids=prompt[:2])
     with pytest.raises(ValueError, match="extend non-empty"):
         _ = evaluate_stage(
-            model,
-            EvalPanel(
-                "bad_p",
-                "dev",
-                (
-                    EvalCase(
-                        "p1",
-                        "g1",
-                        "preference",
-                        (0, 4, 5),
-                        max_new_tokens=2,
-                        chosen_ids=(0, 4),
-                        rejected_ids=(0, 4, 5, 6),
-                    ),
-                ),
-            ),
-            _ok_verify,
-            stage="pref",
-            checkpoint_sha256="a" * 64,
+            model, EvalPanel("bad_p", "dev", (truncated,)), _ok_verify, stage="pref", checkpoint_sha256="a" * 64
         )
 
+
+def test_multiturn_tool_case_continues_from_tool_output_and_verifies_last_turn() -> None:
+    model = _tiny_model().eval()
+    prompt, tool_output = (0, 4, 5), (20, 21)
+    # Stopping on the first greedy token ends the first turn there.
+    (stop_id,) = _greedy(model, prompt, 1, (0,))
+    case = EvalCase("t0", "g0", "tools", prompt, max_new_tokens=6, stop_token_ids=(stop_id, 0), max_turns=3)
+    second_turn = _greedy(model, (*prompt, stop_id, *tool_output), 5, case.stop_token_ids)
+    assert len(second_turn) > 1
+    responses: list[tuple[int, tuple[int, ...]]] = []
+    verified: list[tuple[int, ...]] = []
+
+    def _respond(_case: EvalCase, ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
+        responses.append((turn_idx, ids))
+        return tool_output if turn_idx == 0 else None
+
+    def _verify(_case: EvalCase, ids: tuple[int, ...]) -> VerificationVerdict:
+        verified.append(ids)
+        return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
+
+    rep = evaluate_stage(
+        model,
+        EvalPanel("tools", "dev", (case,)),
+        _verify,
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+        tool_responder=_respond,
+    )
+    assert responses == [(0, (stop_id,)), (1, second_turn)]
+    assert verified == [second_turn]
+    assert rep.cases[0].output_tokens == 1 + len(second_turn)
+
+
+def test_exhausted_tool_token_budget_ends_the_conversation() -> None:
     responder_calls: list[int] = []
 
-    def _record_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
+    def _respond(_case: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
         responder_calls.append(turn_idx)
         return (10,)
 
-    short_tool = evaluate_stage(
-        model,
-        EvalPanel(
-            "short_t",
-            "dev",
-            (EvalCase("t1", "g1", "tools", (0, 4, 5), max_new_tokens=1, max_turns=3),),
-        ),
+    rep = evaluate_stage(
+        _tiny_model().eval(),
+        EvalPanel("short_t", "dev", (EvalCase("t1", "g1", "tools", (0, 4, 5), max_new_tokens=1, max_turns=3),)),
         _ok_verify,
         stage="sft",
         checkpoint_sha256="a" * 64,
-        tool_responder=_record_resp,
+        tool_responder=_respond,
     )
-    assert short_tool.domains["tools"].eligible == 1
+    assert rep.domains["tools"].eligible == 1
     assert responder_calls == [0]
-    assert short_tool.cases[0].output_tokens <= 1
-
-    # Single-fault: deadline truncation flips passing locked SFT promotion True -> False.
-    p_sft, c_sft = _passing_sft_pair(panel_kind="locked")
-    assert promotion_report("sft", p_sft, c_sft, reference_report=p_sft, n_resamples=10_000, seed=7).promote is True
-    assert promotion_report(
-        "sft", p_sft, replace(c_sft, truncated_by_deadline=True), reference_report=p_sft, n_resamples=10_000, seed=7
-    ).promote is False
-
-    # Passing locked long_extension baseline, then single-fault domain-key mismatch, missing short control, and flat long grounding.
-    ext_p, ext_c = _passing_long_ext_pair(panel_kind="locked")
-    assert promotion_report("long_extension", ext_p, ext_c, n_resamples=10_000, seed=7).promote is True
-
-    ext_mism_c = replace(
-        ext_c,
-        domains={**ext_c.domains, "chat": DomainMetrics("chat", 0, 0, 0.0, 0.0, 0.0, 0.0)},
-    )
-    assert promotion_report("long_extension", ext_p, ext_mism_c, n_resamples=10_000, seed=7).promote is False
-
-    ext_noshort_p, ext_noshort_c = _passing_long_ext_pair(panel_kind="locked", short_budget=4096)
-    assert promotion_report("long_extension", ext_noshort_p, ext_noshort_c, n_resamples=10_000, seed=7).promote is False
-
-    # When grounding_short improves (+1.0) so overall grounding improves (+0.25, CI > 0), flat grounding_long still rejects.
-    ext_both_gain_p, ext_both_gain_c = _passing_long_ext_pair(
-        panel_kind="locked", short_parent=0.0, short_child=1.0, long_parent=0.0, long_child=1.0
-    )
-    assert promotion_report("long_extension", ext_both_gain_p, ext_both_gain_c, n_resamples=10_000, seed=7).promote is True
-    ext_flat_long_p, ext_flat_long_c = _passing_long_ext_pair(
-        panel_kind="locked", short_parent=0.0, short_child=1.0, long_parent=0.0, long_child=0.0
-    )
-    r_flat_long = promotion_report("long_extension", ext_flat_long_p, ext_flat_long_c, n_resamples=10_000, seed=7)
-    assert r_flat_long.primary_delta.delta > 0.0
-    assert r_flat_long.domain_deltas["grounding_long"].delta == pytest.approx(0.0)
-    assert r_flat_long.promote is False
+    assert rep.cases[0].output_tokens == 1
 
 
-def test_round5_eval_short_vs_long_grounding_gate_locked_long_docs_and_deadline() -> None:
-    """Locked SFT requires long docs, short grounding regression blocks long_extension, and deadline truncates cleanly."""
-    # Single-fault: locked SFT with zero long-context docs flips promote True -> False.
-    p_sft, c_sft = _passing_sft_pair(panel_kind="locked")
-    assert promotion_report("sft", p_sft, c_sft, reference_report=p_sft, n_resamples=10_000, seed=7).promote is True
-    r_nolong = promotion_report(
-        "sft",
-        replace(p_sft, long_context_doc_count=0),
-        replace(c_sft, long_context_doc_count=0),
-        reference_report=p_sft,
-        n_resamples=10_000,
-        seed=7,
-    )
-    assert r_nolong.promote is False
-
-    # Huge long-context grounding gain MUST NOT conceal a >2% short-context grounding regression.
-    p_ext, c_ext_ok = _passing_long_ext_pair(panel_kind="dev", n_short=64, n_long=64)
-    assert promotion_report("long_extension", p_ext, c_ext_ok, n_resamples=200).promote is True
-    regressed_cases = tuple(
-        replace(c, passed=False, score=0.0) if (c.context_budget == 256 and idx < 16) else c
-        for idx, c in enumerate(c_ext_ok.cases)
-    )
-    c_ext_reg = replace(c_ext_ok, cases=regressed_cases)
-    promo_ext = promotion_report("long_extension", p_ext, c_ext_reg, n_resamples=200)
-    assert promo_ext.primary_delta.delta > 0.0
-    assert promo_ext.domain_deltas["grounding_long"].delta > 0.0
-    assert promo_ext.domain_deltas["grounding_short"].delta < -0.1
-    assert promo_ext.promote is False
-
-    # Past `stop_deadline_unix` halts `evaluate_stage` cleanly with `truncated_by_deadline=True`.
+@pytest.mark.parametrize(
+    "panel",
+    [
+        EvalPanel("batched", "dev", (EvalCase("m1", "g1", "math", (0, 5, 6), max_new_tokens=2),)),
+        EvalPanel("multiturn", "dev", (EvalCase("t1", "g1", "tools", (0, 5, 6), max_new_tokens=2, max_turns=2),)),
+        EvalPanel(
+            "serial",
+            "dev",
+            (EvalCase("p0", "g1", "preference", (0, 5, 6), 2, chosen_ids=(0, 5, 6, 7), rejected_ids=(0, 5, 6, 8)),),
+        ),
+        EvalPanel(
+            "long_context", "dev", (), long_docs=((0, 1, 2, 3, 4, 5),), long_context_lens=(2,), long_target_window=2
+        ),
+    ],
+    ids=["batched", "multiturn", "serial", "long_context"],
+)
+def test_expired_deadline_truncates_evaluation(panel: EvalPanel) -> None:
     model = _tiny_model().eval()
-    panel = EvalPanel("dl", "dev", (EvalCase("m1", "g1", "math", (0, 5, 6), max_new_tokens=2),))
-    trunc_rep = evaluate_stage(
-        model,
-        panel,
-        lambda _c, _g: VerificationVerdict(passed=True, score=1.0, valid_stop=True),
-        stage="sft",
-        checkpoint_sha256="a" * 64,
-        stop_deadline_unix=0.0,
-    )
-    assert trunc_rep.truncated_by_deadline is True
-    assert trunc_rep.cases == ()
-    lc_deadline_panel = EvalPanel(
-        "dl_lc", "dev", (), long_docs=((0, 1, 2, 3, 4, 5),), long_context_lens=(2,), long_target_window=2
-    )
-    lc_trunc = evaluate_stage(
-        model,
-        lc_deadline_panel,
-        lambda _c, _g: VerificationVerdict(passed=True, score=1.0, valid_stop=True),
-        stage="sft",
-        checkpoint_sha256="a" * 64,
-        stop_deadline_unix=0.0,
-    )
-    assert lc_trunc.truncated_by_deadline is True
+
+    def _evaluate(deadline: float | None) -> StageEvalReport:
+        return evaluate_stage(
+            model,
+            panel,
+            _ok_verify,
+            stage="sft",
+            checkpoint_sha256="a" * 64,
+            tool_responder=lambda _c, _ids, _turn: None,
+            stop_deadline_unix=deadline,
+        )
+
+    complete = _evaluate(None)
+    assert complete.truncated_by_deadline is False
+    assert len(complete.cases) == len(panel.cases)
+    assert complete.long_context_doc_count == len(panel.long_docs)
+    expired = _evaluate(0.0)
+    assert expired.truncated_by_deadline is True
+    assert expired.cases == ()
+    assert expired.domains == {}
+    assert expired.long_context_intact_nll is None
+    assert expired.long_context_doc_count == 0
 
 
-def test_kv_batched_eval_matches_serial_and_handles_fallbacks() -> None:
-    """KV-cached batched greedy eval matches serial greedy decoding and preserves serial deadline fallback."""
+def test_kv_batched_eval_matches_serial() -> None:
+    """KV-cached batched greedy eval matches serial greedy decoding."""
     model = _tiny_model().eval()
     kv_outs: dict[str, tuple[int, ...]] = {}
     serial_outs: dict[str, tuple[int, ...]] = {}
@@ -879,37 +842,11 @@ def test_kv_batched_eval_matches_serial_and_handles_fallbacks() -> None:
         stage="sft",
         checkpoint_sha256="a" * 64,
     )
-    compared = 0
-    for cid in ("a", "b"):
-        if 4 not in serial_outs[cid]:
-            assert kv_outs[cid] == serial_outs[cid]
-            compared += 1
-    assert compared >= 1
-
-    ser_dl = evaluate_stage(
-        model,
-        EvalPanel(
-            "ser_dl",
-            "dev",
-            (
-                EvalCase(
-                    "p0",
-                    "gp",
-                    "preference",
-                    (0, 5, 6),
-                    max_new_tokens=2,
-                    chosen_ids=(0, 5, 6, 7),
-                    rejected_ids=(0, 5, 6, 8),
-                ),
-            ),
-        ),
-        lambda _c, _g: ok,
-        stage="pref",
-        checkpoint_sha256="a" * 64,
-        stop_deadline_unix=0.0,
-    )
-    assert ser_dl.truncated_by_deadline is True
-    assert ser_dl.cases == ()
+    # Token 4 only stops the serial run, so outputs are comparable when neither run emits it.
+    assert all(4 not in ids for ids in serial_outs.values())
+    assert set(kv_outs) == {"a", "b"}
+    assert all(kv_outs.values())
+    assert kv_outs == serial_outs
 
 
 def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
@@ -943,24 +880,28 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
     r_ok = promotion_report("sft", base_zero, passing_child, reference_report=base_zero, n_resamples=200)
     assert r_ok.promote is True
     assert r_ok.primary_metric == "sft_core"
-    assert r_ok.primary_delta.delta > 0.0
+    assert r_ok.primary_delta.child_mean == pytest.approx((4 / 32 + 4 / 24 + 5 / 32) / 3)
 
     # Single-fault pass-rate floor breaches each flip promote True -> False.
-    floor_mutations: list[dict[str, list[float]]] = [
-        {"chat_broad": [1.0] * 25 + [0.0] * 7},  # 0.78125 < 0.80
-        {"math": [1.0] * 3 + [0.0] * 29},  # 0.09375 < 0.10
-        {"tools": [1.0] * 4 + [0.0] * 28},  # 0.125 < 0.15
-        {  # grounding_missing = 7/8 = 0.875 < 0.95 while overall & answerable are high
-            "grounding": [0.0 if (_GROUNDING_VARS[i % 4] == "missing" and i == 2) else 1.0 for i in range(32)]
-        },
-        {  # grounding_answerable = 3/24 = 0.125 < 0.15 while missing == 1.0
-            "grounding": [
-                1.0 if (_GROUNDING_VARS[i % 4] == "missing" or i in {0, 1, 3}) else 0.0
-                for i in range(32)
-            ]
-        },
+    floor_mutations: list[tuple[dict[str, list[float]], tuple[str, ...]]] = [
+        ({"chat_broad": [1.0] * 25 + [0.0] * 7}, ("'chat_broad' pass_rate 0.7812",)),
+        ({"math": [1.0] * 3 + [0.0] * 29}, ("'math' pass_rate 0.0938",)),
+        ({"tools": [1.0] * 4 + [0.0] * 28}, ("'tools' pass_rate 0.1250",)),
+        (  # One of the 8 "missing" cases fails.
+            {"grounding": [0.0 if i == 2 else 1.0 for i in range(32)]},
+            ("'grounding_missing' pass_rate 0.8750",),
+        ),
+        (  # 3 of the 24 answerable cases pass, which also puts overall grounding (11/32) below its 0.35 floor.
+            {
+                "grounding": [
+                    1.0 if (_GROUNDING_VARS[i % 4] == "missing" or i in {0, 1, 3}) else 0.0
+                    for i in range(32)
+                ]
+            },
+            ("'grounding' pass_rate 0.3438", "'grounding_answerable' pass_rate 0.1250"),
+        ),
     ]
-    for override in floor_mutations:
+    for override, reasons in floor_mutations:
         mutated = _make_report(
             "sft",
             {**_full_sft_scores(32, 1.0), **override},
@@ -971,7 +912,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
         )
         r_mut = promotion_report("sft", base_zero, mutated, reference_report=base_zero, n_resamples=200)
         assert r_mut.primary_delta.delta > 0.0
-        assert r_mut.promote is False
+        _assert_blocked(r_mut, *reasons)
 
     # Single-fault: grounding has only `_missing` (no `grounding_answerable` core cell) with full 9 domains -> reject.
     only_missing_p = _make_report(
@@ -991,7 +932,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
         grounding_variants=("missing",),
     )
     r_no_ans = promotion_report("sft", only_missing_p, only_missing_c, reference_report=only_missing_p, n_resamples=200)
-    assert r_no_ans.promote is False
+    _assert_blocked(r_no_ans, "missing required core cells: ['grounding_answerable']")
 
     # Single-fault: low valid_stop_rate (< 0.95) on generative domains (`chat` and `code`) flips promote True -> False.
     for dom_name, bad_stop in (("chat", 0.92), ("code", 0.0)):
@@ -999,7 +940,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
         bad_domains[dom_name] = DomainMetrics(dom_name, 32, 32, 1.0, 1.0, bad_stop, 16.0)
         low_stop_child = replace(full_pass, domains=bad_domains)
         r_stop = promotion_report("sft", base_zero, low_stop_child, reference_report=base_zero, n_resamples=200)
-        assert r_stop.promote is False
+        _assert_blocked(r_stop, f"{dom_name!r} valid_stop_rate {bad_stop:.4f}")
 
 
 def test_compiled_and_batched_multiturn_eval_parity() -> None:
@@ -1057,27 +998,13 @@ def test_compiled_and_batched_multiturn_eval_parity() -> None:
         tool_responder=_resp,
         use_compile=True,
     )
+    assert set(eager_out) == {c.case_id for c in panel.cases}
+    assert all(eager_out.values())
     assert comp_out == eager_out
     assert [c.output_tokens for c in rep_comp.cases] == [c.output_tokens for c in rep_eager.cases]
-    # Deadline truncation inside batched multi-turn returns truncated_by_deadline=True cleanly.
-    rep_trunc = evaluate_stage(
-        model,
-        EvalPanel("mt_dl", "dev", panel.cases[2:]),
-        _ver_comp,
-        stage="rl",
-        checkpoint_sha256="a" * 64,
-        tool_responder=_resp,
-        stop_deadline_unix=0.0,
-    )
-    assert rep_trunc.truncated_by_deadline is True
 
 
-def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_reference() -> None:  # noqa: PLR0914, PLR0915
-    """Dev SFT requires all 9 domains + grounding subcells, nonzero math levels, >=0.98 tool chains, and beating reference."""
-    base_dev, child_dev = _passing_sft_pair(panel_kind="dev", n=32)
-    assert promotion_report("sft", base_dev, child_dev, reference_report=base_dev, n_resamples=200).promote is True
-
-    # 1. Single-fault: missing non-core domain on dev (`code_broad` omitted) flips promote True -> False.
+def test_dev_sft_promotion_requires_every_domain_and_grounding_missing_cases() -> None:
     partial_p = _make_report(
         "base",
         {k: v for k, v in _full_sft_scores(32, 0.0).items() if k != "code_broad"},
@@ -1094,9 +1021,9 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
         long_context_doc_count=0,
         grounding_variants=_GROUNDING_VARS,
     )
-    assert promotion_report("sft", partial_p, partial_c, reference_report=partial_p, n_resamples=200).promote is False
+    _assert_blocked(_dev("sft", partial_p, partial_c, partial_p), "missing required domains: ['code_broad']")
 
-    # 2. Single-fault: grounding present on dev without `_missing` subcell flips promote True -> False.
+    # Grounding without any "missing" variant.
     no_miss_p = _make_report(
         "base",
         _full_sft_scores(32, 0.0),
@@ -1113,9 +1040,13 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
         long_context_doc_count=0,
         grounding_variants=("normal", "swapped"),
     )
-    assert promotion_report("sft", no_miss_p, no_miss_c, reference_report=no_miss_p, n_resamples=200).promote is False
+    _assert_blocked(_dev("sft", no_miss_p, no_miss_c, no_miss_p), "grounding subcell: 'grounding_missing'")
 
-    # 3. Level-prefixed math cases: all 3 nonzero passes; zero on math_l1 or missing math_l3 flips promote True -> False.
+
+def test_sft_promotion_requires_passes_at_every_math_level() -> None:
+    base_dev, child_dev = _passing_sft_pair(panel_kind="dev", n=32)
+    assert _dev("sft", base_dev, child_dev, base_dev).promote is True
+
     lvls = ("math_l1", "math_l2", "math_l3")
 
     def _with_math_levels(
@@ -1147,13 +1078,17 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
     assert promotion_report("sft", p_lvl, c_all_lvls, reference_report=p_lvl, n_resamples=200).promote is True
 
     c_zero_l1 = _with_math_levels(child_dev, zero_level="math_l1")
-    assert promotion_report("sft", p_lvl, c_zero_l1, reference_report=p_lvl, n_resamples=200).promote is False
+    _assert_blocked(_dev("sft", p_lvl, c_zero_l1, p_lvl), "'math_l1' pass_rate 0.0000")
 
     p_drop_l3 = _with_math_levels(base_dev, drop_level="math_l3")
     c_drop_l3 = _with_math_levels(child_dev, drop_level="math_l3")
-    assert promotion_report("sft", p_drop_l3, c_drop_l3, reference_report=p_drop_l3, n_resamples=200).promote is False
+    _assert_blocked(_dev("sft", p_drop_l3, c_drop_l3, p_drop_l3), "'math_l3' missing")
 
-    # 4. Warehouse tools chain pass rate < 0.98 flips promote True -> False; final_json_mismatch keeps chain_pass_rate == 1.0.
+
+def test_sft_promotion_counts_only_chain_errors_against_tool_chain_rate() -> None:
+    base_dev, child_dev = _passing_sft_pair(panel_kind="dev", n=32)
+    assert _dev("sft", base_dev, child_dev, base_dev).promote is True
+
     def _with_tool_failure(rep: StageEvalReport, reason: str, fail_count: int) -> StageEvalReport:
         new_cases: list[EvalCaseResult] = []
         seen_t = 0
@@ -1165,46 +1100,36 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
                 new_cases.append(c)
         return replace(rep, cases=tuple(new_cases))
 
-    assert promotion_report(
-        "sft",
-        base_dev,
-        _with_tool_failure(child_dev, "invalid_intermediate_tool_call", 1),
-        reference_report=base_dev,
-        n_resamples=200,
-    ).promote is False
-    assert promotion_report(
-        "sft",
-        base_dev,
-        _with_tool_failure(child_dev, "transition_sequence_mismatch:[]", 1),
-        reference_report=base_dev,
-        n_resamples=200,
-    ).promote is False
-    # 20/32 final_json_mismatch -> tools pass_rate = 12/32 = 0.375 >= 0.15 AND chain_pass_rate = 1.0 >= 0.98 -> PASS!
-    assert promotion_report(
-        "sft",
-        base_dev,
-        _with_tool_failure(child_dev, "final_json_mismatch", 20),
-        reference_report=base_dev,
-        n_resamples=200,
-    ).promote is True
+    for reason in (
+        "invalid_intermediate_tool_call",
+        "expected_final_answer",
+        "transition_sequence_mismatch:[]",
+        "bad_stop:max_tokens",
+    ):
+        _assert_blocked(
+            _dev("sft", base_dev, _with_tool_failure(child_dev, reason, 1), base_dev), "chain_pass_rate 0.9688"
+        )
+    # Wrong final answers do not break the chain, and 12/32 passes clear the 0.15 pass-rate floor.
+    assert _dev("sft", base_dev, _with_tool_failure(child_dev, "final_json_mismatch", 20), base_dev).promote is True
 
-    # 5. Reference report comparison: panel SHA mismatch raises ValueError; tie/noisy/contaminated/truncated reference rejects.
-    diff_ref = replace(base_dev, panel_sha256="z" * 64)
-    with pytest.raises(ValueError, match="same frozen panel"):
-        _ = promotion_report("sft", base_dev, child_dev, reference_report=diff_ref, n_resamples=200)
+
+def test_sft_promotion_requires_a_clean_beaten_reference() -> None:
+    base_dev, child_dev = _passing_sft_pair(panel_kind="dev", n=32)
+    assert _dev("sft", base_dev, child_dev, base_dev).promote is True
 
     r_tie_ref = promotion_report("sft", base_dev, child_dev, reference_report=child_dev, n_resamples=200)
-    assert r_tie_ref.promote is False
+    _assert_blocked(r_tie_ref, "did not improve vs reference")
     assert r_tie_ref.reference_primary_delta is not None
     assert r_tie_ref.reference_primary_delta.delta == pytest.approx(0.0)
 
-    assert promotion_report(
-        "sft", base_dev, child_dev, reference_report=replace(base_dev, contamination_hits=1), n_resamples=200
-    ).promote is False
-    assert promotion_report(
-        "sft", base_dev, child_dev, reference_report=replace(base_dev, truncated_by_deadline=True), n_resamples=200
-    ).promote is False
+    for bad_ref, reason in (
+        (replace(base_dev, contamination_hits=1), "contamination detected on reference"),
+        (replace(base_dev, truncated_by_deadline=True), "reference evaluation truncated"),
+    ):
+        _assert_blocked(_dev("sft", base_dev, child_dev, bad_ref), reason)
 
+
+def test_locked_sft_promotion_requires_significant_gain_over_reference() -> None:
     # Locked comparison against both base parent (0.0) and v4 reference (0.25) promotes with confirmed_claim=True.
     locked_parent, locked_v5_child = _passing_sft_pair(panel_kind="locked")
     locked_v4_ref = _make_report(
@@ -1257,8 +1182,7 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
         n_resamples=10_000,
         seed=7,
     )
-    assert r_locked_noisy_ref.promote is False
-    assert r_locked_noisy_ref.confirmed_claim is False
+    _assert_blocked(r_locked_noisy_ref, "CI lower bound vs reference")
     assert r_locked_noisy_ref.reference_primary_delta is not None
     assert r_locked_noisy_ref.reference_primary_delta.ci95_low <= 0.0
 
@@ -1281,41 +1205,43 @@ def test_preference_promotion_requires_matched_generations_and_protects_them() -
     assert ok.primary_metric == "preference"
     assert ok.domain_deltas["preference_generation"].delta == 0
     dropped = promotion_report("pref", parent, _pref(1.0, 0.0), n_resamples=200)
-    assert not dropped.promote
-    assert any("preference_generation" in s for s in dropped.reasons)
+    _assert_blocked(dropped, "'preference_generation' regressed")
     rank_only = promotion_report(
         "pref", _make_report("pref", {"preference": [0.0, 0.0]}, panel_kind="dev"),
         _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"), n_resamples=200,
     )
-    assert not rank_only.promote
-    assert any("every ranked prompt" in s for s in rank_only.reasons)
+    _assert_blocked(rank_only, *["generation for every ranked prompt"] * 2)
 
     def _broken(report: StageEvalReport, change: str) -> StageEvalReport:
         last = report.cases[-1]
         bad = replace(last, group_id="other") if change == "mismatch" else replace(last, valid_stop=False)
         return replace(report, cases=(*report.cases[:-1], bad))
 
-    for change in ("mismatch", "invalid"):
-        assert not promotion_report(
-            "pref", _broken(parent, change), _broken(candidate, change), n_resamples=200,
-        ).promote
+    for change, reason in (
+        ("mismatch", "generation for every ranked prompt"),
+        ("invalid", "passed without a valid stop"),
+    ):
+        _assert_blocked(_dev("pref", _broken(parent, change), _broken(candidate, change)), reason, reason)
 
 
 def test_frozen_roster_rejects_shared_omissions() -> None:
     """A missing case on both sides must not turn a tie into a gain."""
-    from aro.train.posttrain_eval import validate_eval_roster  # noqa: PLC0415
-
     parent = _make_report("pref", {"preference": [0.0, 1.0]}, panel_kind="dev")
     panel = EvalPanel(parent.panel_id, "dev", tuple(
         EvalCase(c.case_id, c.group_id, c.domain, (0, 4), 0) for c in parent.cases
     ))
     validate_eval_roster(panel, parent)
     a, b = parent.cases
-    for cases in ((a,), (a, a), (a, replace(b, case_id="unknown")), (a, replace(b, group_id="wrong"))):
-        with pytest.raises(ValueError, match=r"roster|Duplicate"):
+    for cases, error in (
+        ((a,), "1 missing, 0 unexpected"),
+        ((a, a), "Duplicate case_id"),
+        ((a, replace(b, case_id="unknown")), "1 missing, 1 unexpected"),
+        ((a, replace(b, group_id="wrong")), "metadata mismatch"),
+    ):
+        with pytest.raises(ValueError, match=error):
             validate_eval_roster(panel, replace(parent, cases=cases))
     short = replace(parent, cases=(a,))
-    with pytest.raises(ValueError, match="roster"):
+    with pytest.raises(ValueError, match="roster disagrees with scored case count"):
         _ = promotion_report("pref", short, short)
 
 
@@ -1331,15 +1257,14 @@ def test_invalid_regression_metrics_block_promotion(metric: str, value: float) -
         return replace(report, raw_bpb=value) if metric == "raw_bpb" else replace(report, public_macro=value)
 
     for p, c in ((parent, invalid(child)), (invalid(parent), child)):
-        verdict = promotion_report("rl", p, c, n_resamples=200)
-        assert not verdict.promote
-        assert not verdict.confirmed_claim
+        _assert_blocked(_dev("rl", p, c), f"{metric} must be")
 
 
 def test_nan_cannot_confirm_locked_rl_gain() -> None:
     parent, child = _passing_rl_pair()
     assert promotion_report("rl", parent, child).confirmed_claim
-    for invalid in (replace(child, public_macro=float("nan")), replace(child, raw_bpb=float("nan"))):
-        verdict = promotion_report("rl", parent, invalid)
-        assert not verdict.promote
-        assert not verdict.confirmed_claim
+    for invalid, reason in (
+        (replace(child, public_macro=float("nan")), "public_macro must be"),
+        (replace(child, raw_bpb=float("nan")), "raw_bpb must be"),
+    ):
+        _assert_blocked(promotion_report("rl", parent, invalid), reason)

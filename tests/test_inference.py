@@ -446,8 +446,9 @@ def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
     uniform = 1.0 / model.cfg.vocab_size
     assert bool((max_probs[-1] - uniform < max_probs[2] - uniform).all())
 
-    # Sim(N) invariance holds at T != 1.
-    rot = random_orthogonal(model.cfg.spatial_dim, include_reflection=True).double()
+    # Sim(N) invariance holds at T != 1. In FP64 the transform is exact to ~1e-15 (FP64 eps is 2.2e-16),
+    # so 1e-12 leaves ample headroom while catching any FP32 round trip (~1e-7) or real symmetry break.
+    rot = random_orthogonal(model.cfg.spatial_dim, include_reflection=True, dtype=torch.float64)
     moved = 2.7 * torch.matmul(model.token_emb, rot.T) + torch.tensor(
         [15.0, -22.0, 9.5], dtype=torch.float64
     )
@@ -457,7 +458,7 @@ def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
                 model.forward_pure_probs(ids, emb_override=moved, temperature=temp),
                 p,
                 rtol=0,
-                atol=1e-5,
+                atol=1e-12,
             )
 
 

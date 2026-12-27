@@ -104,8 +104,8 @@ py_test(
     size = "small",
     srcs = ["test_geometry.py"],
     deps = [
-        ":invariant_checks",
         "//src/aro:geometry",
+        "//src/aro:kernels",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -211,7 +211,6 @@ py_test(
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_train",
         "//src/aro/train:scaling_runner",
         "//src/aro/train:sota_717m",
@@ -269,9 +268,11 @@ py_test(
     deps = [
         ":tiny_release",
         ":tiny_tokenizer",
+        "//src/aro",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_preferences",
         "//src/aro/data:posttrain_sources",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
@@ -282,7 +283,9 @@ py_test(
         "//src/aro/train:modal_train",
         "//src/aro/train:posttrain_config",
         "//src/aro/train:posttrain_sandbox",
+        "//src/aro/train:posttrain_state",
         "//src/aro/train:posttrain_worker",
+        "//src/aro/train:sota_717m",
         "//tools:modal_build_posttrain",
         "//tools:modal_posttrain",
         "@pypi//pytest",
@@ -341,6 +344,7 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/train:posttrain_eval",
         "@pypi//pytest",
+        "@pypi//torch",
     ],
 )
 
@@ -376,6 +380,7 @@ py_test(
     deps = [
         ":tiny_tokenizer",
         "//src/aro:inference",
+        "//src/aro:nn_utils",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:ifeval_verifier",

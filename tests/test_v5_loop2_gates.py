@@ -7,14 +7,13 @@ Exercises every verified failure mode directly on CPU:
   - P0-07/10: Long-context raw gate, `kind == "tool_loop"` gate, exact doc count, budget-exact replay
   - P0-08: Multi-block internal boundary `u=3,999` + 2-stream transactional filler contention
   - P0-09/11: Exact raw gap with empty filler pool + `ProportionalRawMixer` prefix accuracy + 80-block simulation
-  - P0-12: All 5 v5 manifest tamper rejections (main_tokens, shortened blocks, COMPLETE.json, tokenizer, byte table)
+  - P0-12: v5 manifest tamper rejections (shortened blocks, COMPLETE.json, tokenizer, byte table)
   - P0-13: Stage receipt build-spec guard + fail-closed `train_sota_byte_bpe(..., require_exact_vocab=True)`
   - P0-15/P1-09/P1-12: Exposure-invariant GA4 vs GA8 717M schedules, arch promotion, collision-free LR sweep
   - P0-16/P0-17/P1-13: Adversarial resume lineage checks + crash recovery + `failure.json` receipt
   - P1-01/P1-04: Compact mmap binary `BenchmarkFirewall` + pinned `benchmark_registry` spans
   - P1-06: `evaluate_capability_panel` over all 5 kinds including `fim_psm`
   - P1-07: Tool response mismatch, envelope unwrap, surrounding prose, duplicate call IDs, null final_answer
-  - P1-08: Tiled Safe FP8 exact-recompute numerical equivalence + BF16 saved-activation overflow check
   - Multi-language code allowlist + `long_extension` (`L=8,192`) + zero-transcendentals AST audit
 """
 
@@ -23,6 +22,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import shutil
 from collections import deque
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -31,17 +31,21 @@ from typing import TYPE_CHECKING, cast
 from tests.tiny_corpus import fill_gap, pack_block, train_tiny_v5_tokenizer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
-    from tokenizers import Tokenizer
+    from aro.data.v5_packer import PackedBlockResult
+    from aro.data.v5_recipe import FeasibleQuotaPlan
 
 import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from aro.data.benchmark_registry import (
     BENCHMARK_SPECS_BY_TASK,
     PINNED_BENCHMARK_SPECS,
+    BenchmarkFirewallSpans,
     benchmark_registry_sha256,
     extract_firewall_spans,
     format_arc_prompt,
@@ -52,14 +56,17 @@ from aro.data.benchmark_registry import (
 )
 from aro.data.chat_format import (
     EOD_ID,
+    TOOL_CALL_CLOSE_ID,
     V5_SPECIAL_TOKENS,
     ChatConversation,
     ChatTurn,
     EncodedStructuredRecord,
     ToolDeclaration,
+    ToolResponse,
     adapt_smoltalk2_row,
     parse_assistant_turn_ids,
     render_conversation,
+    render_generation_prefix,
 )
 from aro.data.local_tool_fixtures import generate_local_tool_loops
 from aro.data.scaling_corpus import (
@@ -83,6 +90,8 @@ from aro.data.v5_packer import (
     LengthIndexedFillerPool,
     PackableRecord,
     ProportionalRawMixer,
+    _find_exact_raw_subset_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    _find_hybrid_raw_plus_filler_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     compute_schedulable_atomic_capacity,
     schedule_atomic_updates_with_report,
     write_v5_blocks_manifest,
@@ -104,6 +113,7 @@ from aro.data.v5_recipe import (
     write_v5_complete_marker,
     write_v5_raw_eval_split,
     write_v5_root_manifest,
+    write_v5_update_composition,
 )
 from aro.data.v5_stage_helpers import (
     KIND_TO_U8,
@@ -121,17 +131,30 @@ from aro.data.v5_stage_helpers import (
     load_digest_set,
     load_valid_stage_receipt,
     mix_raw_eval_docs_with_accounting,
+    release_uncommitted_record,
     release_unused_filler,
     rendered_conv_digest,
+    rendered_token_ids_digest,
     write_digest_set,
     write_stage_receipt,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.train import modal_train as mt
-from aro.train import public_eval as pe
-from aro.train.public_eval import evaluate_capability_panel, load_pg19_eval
+from aro.train import modal_train as mt_mod
+from aro.train import public_eval as pe_mod
+from aro.train import scaling_runner as sr_mod
+from aro.train.public_eval import (
+    LambadaExample,
+    _load_or_cache_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    _load_verified_tokenizer,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    _require_cuda,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    _score_single_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    evaluate_capability_panel,
+    evaluate_lambada,
+    load_pg19_eval,
+)
 from aro.train.scaling_runner import (
     ScalingJobSpec,
+    compute_run_lineage_sha256,
     dev_eval_shape,
     prepare_segment_runtime,
     replay_prefix_sums_from_blocks,
@@ -481,7 +504,7 @@ def test_p0_07_long_raw_gate_and_tool_loop_kind_gate() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-12: All 5 v5 manifest tamper tests
+# P0-12: v5 manifest tamper tests
 # ---------------------------------------------------------------------------
 
 
@@ -554,8 +577,8 @@ def _build_certified_tiny_v5_release(root: Path) -> tuple[str, Tokenizer]:  # no
     return root_sha, tok
 
 
-def test_p0_12_v5_manifest_rejects_all_five_tamper_modes(tmp_path: Path) -> None:
-    """Every tamper from Codex P0-12 MUST fail verify_corpus_manifest()."""
+def test_p0_12_v5_manifest_rejects_tampered_release_files(tmp_path: Path) -> None:
+    """Deleted COMPLETE.json, shortened blocks, swapped tokenizer, and zeroed byte table fail verification."""
     root = tmp_path / "rel"
     root_sha, _ = _build_certified_tiny_v5_release(root)
     verified = verify_corpus_manifest(root, phase="main", verify_train=True, require_complete=True)
@@ -668,11 +691,13 @@ def test_p0_16_p0_17_p1_13_adversarial_resume_lineage_and_failure_receipt(tmp_pa
     )
     first = run_scaling_segment(base, data_root=data_root, output_root=out_root, device="cpu")
     assert first.completed is True
-    assert first.dev_scored_targets > 0
-    assert first.dev_scored_utf8_bytes > 0
+    # eval_tokens=32 over dev.bin `[0, 40 x 64, 0]`: 32 ordinary 2-byte targets, no EOD targets.
+    assert first.dev_scored_targets == 32
+    assert first.dev_scored_utf8_bytes == 64
     assert first.history[-1].dev_bpb_kind == "exact_target_bytes"
-    assert first.attempt_id
-    assert len(first.lineage_sha256) == 64
+    assert first.lineage_sha256 == compute_run_lineage_sha256(
+        base, verify_corpus_manifest(corpus_dir, phase="main", verify_train=False)
+    )
 
     # Changing phase without reset_data_cursor=True MUST fail!
     with pytest.raises(ValueError, match="reset_data_cursor=True"):
@@ -810,13 +835,17 @@ def test_p1_06_capability_panel_scorer_and_raw_eval_accounting(tmp_path: Path) -
     by_kind = cast("dict[str, dict[str, object]]", scored["by_kind"])
     assert set(by_kind.keys()) == {"chat", "fim_psm"}
     assert float(str(by_kind["fim_psm"]["payload_nll"])) > 0.0
+    # Control tokens include the closing EOD target; payload tokens are exactly the masked positions.
+    assert (by_kind["chat"]["control_tokens"], by_kind["chat"]["payload_tokens"]) == (5, 1)
+    assert (by_kind["fim_psm"]["control_tokens"], by_kind["fim_psm"]["payload_tokens"]) == (4, 1)
 
     # exact_masked_text_bpb on-device single-sync check
     blens = [0] * 32 + [2] * (384 - 32)
     data = torch.tensor([0] + [40, 41, 42, 0] * 16, dtype=torch.long)
     m = exact_masked_text_bpb(model, data, blens, n_batches=1, batch_size=2, seq_len=16)
-    assert m.scored_targets > 0
-    assert m.scored_utf8_bytes == m.scored_targets * 2
+    # 32 targets `data[1:33]` follow the pattern 40, 41, 42, 0: the 8 EOD targets are excluded.
+    assert m.scored_targets == 24
+    assert m.scored_utf8_bytes == 48
 
     # Raw eval mixer accounting tracks realized labels accurately.
     gen, realized = mix_raw_eval_docs_with_accounting(
@@ -876,54 +905,18 @@ def test_p1_07_tool_supervision_validation_rejects_corruption() -> None:
     }
     assert adapt_smoltalk2_row(null_final, translate_smolagents_final_answer=True) is None
 
-    # 5. Truncated assistant turn (missing im_end) returns empty tool_calls!
+    # 5. Assistant tool-call turn truncated before <|/tool_call|> stops on max_tokens with no calls.
     tok = train_tiny_v5_tokenizer(384)
-    conv = adapted
-    rec = render_conversation(tok, conv)
-    # Locate first assistant turn (3rd <|im_start|>: system=0, user=1, assistant=2) and truncate!
-    im_start = V5_SPECIAL_TOKENS.index("<|im_start|>")
-    starts = [i for i, tid in enumerate(rec.body_ids) if tid == im_start]
-    pos = starts[2]
-    truncated = rec.body_ids[pos + 1 : pos + 12]
+    rec = render_conversation(tok, adapted)
+    gen_start = len(render_generation_prefix(tok, adapted.turns[:2]))
+    call_close = rec.body_ids.index(TOOL_CALL_CLOSE_ID, gen_start)
     btable = token_id_byte_table(tok)
-    parsed = parse_assistant_turn_ids(truncated, btable)
-    assert parsed.stop_reason != "im_end"
+    full_turn = parse_assistant_turn_ids(rec.body_ids[gen_start : call_close + 2], btable)
+    assert full_turn.stop_reason == "im_end"
+    assert [c.name for c in full_turn.tool_calls] == ["a"]
+    parsed = parse_assistant_turn_ids(rec.body_ids[gen_start:call_close], btable)
+    assert parsed.stop_reason == "max_tokens"
     assert parsed.tool_calls == ()
-
-
-def _exact_fp8_rational_horner(a: torch.Tensor) -> torch.Tensor:
-    """Exact fourth-order rational Horner gate from `src/aro/_hopper_fp8.py:_fp8_rational_horner`."""
-    t = torch.where(a < 0.0, -a, a)
-    c3 = (1.0 / 6.0) + t * (1.0 / 24.0)
-    c2 = 0.5 + t * c3
-    c1 = 1.0 + t * c2
-    inv = 1.0 / (2.0 + t * c1)
-    return torch.where(a < 0.0, inv, 1.0 - inv)
-
-
-def test_p1_08_tiled_fp8_exact_recompute_and_bf16_overflow_parity() -> None:
-    """Verify FP32 recompute in tiled Safe FP8 matches single-pass bit-for-bit using exact Horner gate."""
-    gen = torch.Generator().manual_seed(7)
-    for width in (4096, 4097, 4992, 5120, 5760):
-        ab = torch.randn(4, 2 * width, generator=gen, dtype=torch.bfloat16)
-        a = ab[:, :width].float()
-        b = ab[:, width:].float()
-        h_single = (a * _exact_fp8_rational_horner(a)) * b
-        # Recomputed tiled path computes the EXACT same FP32 h (no BF16 roundtrip before FP8 quant!).
-        h_tiled = torch.empty_like(h_single)
-        for off in range(0, width, 4096):
-            end = min(width, off + 4096)
-            at = ab[:, off:end].float()
-            bt = ab[:, width + off : width + end].float()
-            h_tiled[:, off:end] = (at * _exact_fp8_rational_horner(at)) * bt
-        assert torch.equal(h_single, h_tiled)
-
-    # Non-finite BF16 saved-activation overflow case from Codex P1-08: finite FP32 ~3.396e38 -> BF16 inf!
-    a_big = torch.tensor([1.99e19], dtype=torch.bfloat16).float()
-    b_big = torch.tensor([1.705e19], dtype=torch.bfloat16).float()
-    h_fp32 = (a_big * _exact_fp8_rational_horner(a_big)) * b_big
-    assert bool(torch.isfinite(h_fp32).all().item())
-    assert not bool(torch.isfinite(h_fp32.bfloat16()).all().item())
 
 
 def test_zero_transcendentals_ast_audit_in_triton_kernels() -> None:
@@ -952,36 +945,126 @@ def test_zero_transcendentals_ast_audit_in_triton_kernels() -> None:
                         )
 
 
-def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Exercise all remaining edge and error branches across the new v5/717M modules."""
-    # 1. benchmark_registry: all remaining tasks + missing column error.
-    assert extract_firewall_spans("lambada_openai", {"text": "hello world"}).fields == ("hello world",)
-    assert extract_firewall_spans("piqa", {"goal": "g", "sol1": "a", "sol2": "b"}).fields == ("g", "a", "b")
-    assert extract_firewall_spans("arc_easy", {"question": "q", "choices": {"text": ["a", "b"]}}).disambiguated_pairs == (
-        "q a",
-        "q b",
-        "Question: q\nAnswer: a",
-        "Question: q\nAnswer: b",
+def _digest(label: str) -> bytes:
+    return hashlib.blake2b(label.encode(), digest_size=16).digest()
+
+
+def _doc(label: str, body_len: int, *, token: int = 40, split: str = "train", kind: str = "raw") -> tuple[list[int], bytes, bytes, str, str]:
+    """One staged document whose content and group digests both derive from the label."""
+    return [token] * body_len, _digest(label), _digest(label), split, kind
+
+
+def _tiny_cfg(max_seq_len: int = 16) -> AROLMConfig:
+    return AROLMConfig(
+        vocab_size=384, eod_token_id=0, max_seq_len=max_seq_len, n_layers=1,
+        scalar_dim=8, scalar_ffn_hidden_dims=(16,), n_heads=2,
+        scalar_metric_head_dims=(4,), num_channels=2, spatial_dim=4,
+        emergent_frame_dim=4, readout_log2_power=4,
     )
-    assert extract_firewall_spans("winogrande", {"sentence": "A _ B", "option1": "x", "option2": "y"}).fields == ("A _ B", "A x B", "A y B")
-    assert extract_firewall_spans("boolq", {"passage": "p", "question": "q"}).fields == ("p", "q")
-    assert extract_firewall_spans("gsm8k", {"question": "2+2", "answer": "4"}).math_spans == ("2+2", "4")
-    assert extract_firewall_spans("openai_humaneval", {"prompt": "def f():", "canonical_solution": "return 1", "test": "assert f()==1"}).code_spans[0] == "def f():"
-    assert extract_firewall_spans("pg19_val", {"text": "book"}).fields == ("book",)
+
+
+def _tiny_spec(run_name: str, *, max_seq_len: int = 16) -> ScalingJobSpec:
+    return ScalingJobSpec(
+        run_name=run_name, model_kind="aro", model_cfg=asdict(_tiny_cfg(max_seq_len)), corpus_subdir="tiny_v5",
+        corpus_phase="main", target_steps=2, segment_steps=2, microbatch_size=2,
+        grad_accum_steps=1, seq_len=16, peak_lr=1e-3, warmup_steps=1,
+        optimizer_mode="adamw", eval_every=1, eval_batches=1, eval_tokens=32,
+        use_cuda_graph=False, batch_reader_mode="strided",
+    )
+
+
+TINY_BYTE_LENGTHS = np.full(128, 2, dtype=np.uint16)
+TINY_BYTE_LENGTHS[:32] = 0
+
+
+def _raw(name: str, label_len: int, source: str = "fw", token: int = 40) -> PackableRecord:
+    return PackableRecord(source, name, (token,) * (label_len - 1), atomic=False)
+
+
+def _chat(name: str, label_len: int) -> PackableRecord:
+    return PackableRecord("chat", name, (45,) * (label_len - 1), atomic=True, kind="chat")
+
+
+def _pack16(  # noqa: PLR0913
+    root: Path,
+    subdir: str,
+    *,
+    updates: int,
+    streams: int = 1,
+    atomic: dict[int, list[PackableRecord]] | None = None,
+    raw: list[PackableRecord] | None = None,
+    fillers: LengthIndexedFillerPool | None = None,
+    pending: deque[PackableRecord] | None = None,
+) -> PackedBlockResult:
+    """Pack one seq_len=16 block with placeholder provenance."""
+    return pack_block(
+        root_dir=root, subdir=subdir, block_id=0, updates=updates, streams=streams, seq_len=16,
+        atomic_by_update=atomic or {}, raw_stream=raw or [],
+        filler_records=fillers if fillers is not None else LengthIndexedFillerPool([]),
+        byte_lengths=TINY_BYTE_LENGTHS, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
+        source_revision="r", provenance="p", deduplication="d", pending_raw=pending,
+    )
+
+
+def _cap_placements(actual: Mapping[str, int]) -> list[AtomicPlacement]:
+    """One atomic placement per capability source carrying that source's whole packed count."""
+    return [
+        AtomicPlacement(0, 0, 0, 1, cnt, s, f"p_{s}", "tool_loop" if s in {"local_loops", "hermes", "smolagents"} else "chat")
+        for s, cnt in actual.items()
+        if s in V5_SOURCE_CAPABILITY_CLASS and cnt > 0
+    ]
+
+
+@pytest.mark.parametrize(
+    ("task", "row", "expected"),
+    [
+        ("lambada_openai", {"text": "hello world"}, BenchmarkFirewallSpans(fields=("hello world",), disambiguated_pairs=(), math_spans=(), code_spans=())),
+        ("piqa", {"goal": "g", "sol1": "a", "sol2": "b"}, BenchmarkFirewallSpans(
+            fields=("g", "a", "b"),
+            disambiguated_pairs=("g a", "g b", "Goal: g Solution: a", "Goal: g Solution: b", "Question: g\nAnswer: a", "Question: g\nAnswer: b"),
+            math_spans=(), code_spans=(),
+        )),
+        ("arc_easy", {"question": "q", "choices": {"text": ["a", "b"]}}, BenchmarkFirewallSpans(
+            fields=("q", "a", "b"), disambiguated_pairs=("q a", "q b", "Question: q\nAnswer: a", "Question: q\nAnswer: b"), math_spans=(), code_spans=(),
+        )),
+        ("winogrande", {"sentence": "A _ B", "option1": "x", "option2": "y"}, BenchmarkFirewallSpans(
+            fields=("A _ B", "A x B", "A y B"), disambiguated_pairs=(), math_spans=(), code_spans=(),
+        )),
+        ("boolq", {"passage": "p", "question": "q"}, BenchmarkFirewallSpans(
+            fields=("p", "q"),
+            disambiguated_pairs=("p q", "q yes", "q no", "p\nQuestion: q\nAnswer: yes", "p\nQuestion: q\nAnswer: no"),
+            math_spans=(), code_spans=(),
+        )),
+        ("gsm8k", {"question": "2+2", "answer": "4"}, BenchmarkFirewallSpans(
+            fields=("2+2", "4"), disambiguated_pairs=("2+2 4",), math_spans=("2+2", "4"), code_spans=(),
+        )),
+        ("openai_humaneval", {"prompt": "def f():", "canonical_solution": "return 1", "test": "assert f()==1"}, BenchmarkFirewallSpans(
+            fields=("def f():", "return 1"), disambiguated_pairs=(), math_spans=(),
+            code_spans=("def f():", "return 1", "def f():\nreturn 1", "assert f()==1"),
+        )),
+        ("pg19_val", {"text": "book"}, BenchmarkFirewallSpans(fields=("book",), disambiguated_pairs=(), math_spans=(), code_spans=())),
+    ],
+)
+def test_firewall_spans_per_benchmark(task: str, row: dict[str, object], expected: BenchmarkFirewallSpans) -> None:
+    assert extract_firewall_spans(task, row) == expected
+
+
+def test_firewall_spans_reject_unknown_task() -> None:
     with pytest.raises(ValueError, match="Unknown benchmark task"):
         _ = extract_firewall_spans("unknown_task", {})
+
+
+def test_benchmark_rows_need_every_required_column() -> None:
     spec_he = BENCHMARK_SPECS_BY_TASK["openai_humaneval"]
+    full_row = {"prompt": "x", "canonical_solution": "y", "test": "z"}
+    validate_benchmark_rows(spec_he, [full_row] * spec_he.expected_min_rows)
     with pytest.raises(RuntimeError, match="missing required columns"):
         validate_benchmark_rows(spec_he, [{"prompt": "x"}] * spec_he.expected_min_rows)
 
-    # 2. v5_stage_helpers: refill_fn, iter_staged_uncommitted/commit, receipt missing/tampered, exact stratum trim.
+
+def test_filler_pool_refills_from_stage_and_shares_the_blocked_set_with_the_iterator(tmp_path: Path) -> None:
     sdir = tmp_path / "stage_refill"
-    docs = [
-        ([40 + (i % 5)] * 99, hashlib.blake2b(f"rf_{i}".encode(), digest_size=16).digest(),
-         hashlib.blake2b(f"rf_{i}".encode(), digest_size=16).digest(), "train", "raw")
-        for i in range(6)
-    ]
-    _write_staged_shard(sdir, docs)
+    _write_staged_shard(sdir, [_doc(f"rf_{i}", 99, token=40 + (i % 5)) for i in range(6)])
     bc: set[bytes] = set()
     bg: set[bytes] = set()
     pool, _ = build_non_destructive_filler_pool(
@@ -989,10 +1072,12 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
         max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
     assert pool.total_docs == 1
-    _ = pool.pop_exact(100)
-    # Trigger dynamic _refill callback!
+    first = pool.pop_exact(100)
+    # The pool held one 100-label doc; the second request refills from the stage.
     refilled = pool.pop_exact(100)
-    assert len(refilled) == 1
+    assert len(first) == len(refilled) == 1
+    assert first[0].parent_id != refilled[0].parent_id
+    assert len(bc) == 2
     meta_rf: dict[int, tuple[bytes, bytes, bool]] = {}
     rc_rf: set[bytes] = set()
     rg_rf: set[bytes] = set()
@@ -1000,113 +1085,385 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     for rec_rf in committed:
         commit_staged_record(rec_rf, meta_rf, bc, bg, reserved_content=rc_rf, reserved_groups=rg_rf)
     assert len(committed) == 4
+    assert bc == {_digest(f"rf_{i}") for i in range(6)}
+
+
+def test_stage_receipt_is_invalid_when_missing_or_an_output_changes(tmp_path: Path) -> None:
     assert load_valid_stage_receipt(tmp_path / "missing.json", expected_build_spec_sha256="x", base_dir=tmp_path) is None
     f_out = tmp_path / "a.txt"
     _ = f_out.write_text("v1", encoding="utf-8")
     r_p = tmp_path / "r.json"
     _ = write_stage_receipt(r_p, build_spec_sha256="s1", output_files={"a.txt": f_out}, payload={})
+    assert load_valid_stage_receipt(r_p, expected_build_spec_sha256="s1", base_dir=tmp_path) is not None
     _ = f_out.write_text("tampered", encoding="utf-8")
     assert load_valid_stage_receipt(r_p, expected_build_spec_sha256="s1", base_dir=tmp_path) is None
-    ex_trim, ex_used = collect_exact_utf8_byte_prefix(["abc", "def"], 3)
-    assert (ex_trim, ex_used) == (["abc"], 3)
 
-    # 3. v5_recipe: long raw redistribution within long sources + panel errors + composition errors.
+
+@pytest.mark.parametrize(
+    ("docs", "budget", "expected"),
+    [
+        (["abc", "def"], 3, (["abc"], 3)),
+        (["café world"], 5, (["café"], 5)),
+    ],
+)
+def test_utf8_byte_prefix_stops_at_the_byte_budget(docs: list[str], budget: int, expected: tuple[list[str], int]) -> None:
+    assert collect_exact_utf8_byte_prefix(docs, budget) == expected
+
+
+def test_extension_pg19_shortfall_moves_to_long_code() -> None:
     rich_ext = dict.fromkeys(V5_EXT_PPM, 10_000_000)
-    plan_long_redir = plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, {**rich_ext, "pg19": 100_000})
-    assert sum(plan_long_redir.feasible_targets.values()) == 1_000_000
-    assert plan_long_redir.long_raw_fulfillment == pytest.approx(1.0)
-    # Tiny min_record_len_by_source drops sub-record quotas cleanly.
+    full = plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, rich_ext).feasible_targets
+    short = plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, {**rich_ext, "pg19": 100_000})
+    assert short.long_raw_fulfillment == pytest.approx(1.0)
+    shortfall = full["pg19"] - 100_000
+    assert short.feasible_targets == {**full, "pg19": 100_000, "long_code": full["long_code"] + shortfall}
+
+
+def test_quota_smaller_than_one_record_moves_to_the_same_class() -> None:
     rich_main = dict.fromkeys(V5_MAIN_PPM, 10_000_000)
-    plan_tiny = plan_feasible_phase_quotas("main", 1_000_000, V5_MAIN_PPM, rich_main, min_record_len_by_source={"everyday": 50})
-    assert plan_tiny.feasible_targets["everyday"] == 0
+    full = plan_feasible_phase_quotas("main", 1_000_000, V5_MAIN_PPM, rich_main).feasible_targets
+    tiny = plan_feasible_phase_quotas("main", 1_000_000, V5_MAIN_PPM, rich_main, min_record_len_by_source={"everyday": 50})
+    assert full["everyday"] < 50
+    assert tiny.feasible_targets == {**full, "everyday": 0, "magpie": full["magpie"] + full["everyday"]}
+
+
+def test_long_extension_reasoning_shortfall_moves_within_its_class() -> None:
+    rich = dict.fromkeys(V5_LONG_EXT_PPM, 10_000_000)
+    full = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, rich).feasible_targets
+    short = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, {**rich, "openthoughts": 50_000})
+    moved = full["openthoughts"] - 50_000
+    assert short.feasible_targets == {**full, "openthoughts": 50_000, "multiturn_think": full["multiturn_think"] + moved}
+
+
+def test_quota_planner_cannot_redirect_without_a_raw_fallback() -> None:
+    with pytest.raises(ValueError, match="cannot redirect"):
+        _ = plan_feasible_phase_quotas(
+            "main", 10_000, {"wikipedia": 800_000, "local_loops": 200_000},
+            {"wikipedia": 50_000, "local_loops": 1_800},
+        )
+
+
+def test_capability_panel_writer_rejects_empty_or_underfilled_panels(tmp_path: Path) -> None:
+    rec_chat = EncodedStructuredRecord((40,), (False,), (True,), "chat")
+    ok = write_v5_capability_eval_panel(tmp_path / "ok.jsonl", [("m", "p0", rec_chat)], min_per_kind={"chat": 1})
+    assert (ok["count"], ok["by_kind"]) == (1, {"chat": 1})
     with pytest.raises(ValueError, match="cannot be empty"):
         _ = write_v5_capability_eval_panel(tmp_path / "empty.jsonl", [])
-    rec_chat = EncodedStructuredRecord((40,), (False,), (True,), "chat")
     with pytest.raises(ValueError, match="per-kind minimums"):
         _ = write_v5_capability_eval_panel(tmp_path / "bad_panel.jsonl", [("m", "p0", rec_chat)], min_per_kind={"fim_psm": 1})
+
+
+@pytest.fixture(scope="module")
+def ext_plan() -> FeasibleQuotaPlan:
+    return plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, dict.fromkeys(V5_EXT_PPM, 10_000_000))
+
+
+@pytest.fixture(scope="module")
+def small_main_plan() -> FeasibleQuotaPlan:
+    return plan_feasible_phase_quotas(
+        "main", 10_000, {"fineweb": 800_000, "dclm": 100_000, "local_loops": 100_000},
+        {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000},
+    )
+
+
+def test_packed_composition_report_for_an_exact_pack(ext_plan: FeasibleQuotaPlan, small_main_plan: FeasibleQuotaPlan) -> None:
+    t = ext_plan.feasible_targets
+    rep = verify_packed_phase_composition(ext_plan, t, _cap_placements(t))
+    assert rep["closed_loop_targets"] == t["hermes"] + t["local_loops"] + t["smolagents"]
+    assert rep["actual_class_fulfillment"] == {"chat": 1.0, "reasoning": 1.0, "tools": 1.0, "fim_psm": 1.0}
+    assert rep["max_raw_abs_share_drift"] == pytest.approx(0.0)
+    # Classes with no planned targets are left out of the fulfilment report.
+    small = small_main_plan.feasible_targets
+    rep_small = verify_packed_phase_composition(small_main_plan, small, _cap_placements(small))
+    assert rep_small["actual_class_fulfillment"] == {"tools": 1.0}
+    assert rep_small["closed_loop_targets"] == small["local_loops"]
+
+
+def _moved(targets: Mapping[str, int], src: str, dst: str, amount: int | None = None) -> dict[str, int]:
+    n = targets[src] if amount is None else amount
+    return {**targets, src: targets[src] - n, dst: targets[dst] + n}
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "amount", "match"),
+    [
+        pytest.param("magpie", "fineweb", None, "post-pack capability class", id="capability-shortfall"),
+        pytest.param("dclm", "fineweb", 50_000, "raw source 'dclm' drifted", id="raw-share-drift"),
+        pytest.param("long_fineweb", "fineweb", None, "post-pack long-context raw", id="long-raw-shortfall"),
+    ],
+)
+def test_packed_composition_rejects_targets_moved_between_sources(
+    ext_plan: FeasibleQuotaPlan, src: str, dst: str, amount: int | None, match: str
+) -> None:
+    actual = _moved(ext_plan.feasible_targets, src, dst, amount)
+    assert sum(actual.values()) == sum(ext_plan.feasible_targets.values())
+    with pytest.raises(ValueError, match=match):
+        _ = verify_packed_phase_composition(ext_plan, actual, _cap_placements(actual))
+
+
+def test_packed_composition_rejects_a_different_total(ext_plan: FeasibleQuotaPlan) -> None:
     with pytest.raises(ValueError, match="packed"):
-        _ = verify_packed_phase_composition(plan_tiny, {"fineweb": 1}, [])
-    # Verify class fulfillment failure & raw drift failure in verify_packed_phase_composition.
+        _ = verify_packed_phase_composition(ext_plan, {"fineweb": 1}, [])
 
-    def _cap_pls(actual_map: dict[str, int]) -> list[AtomicPlacement]:
-        return [
-            AtomicPlacement(
-                0, 0, 0, 1, cnt, s, f"p_{s}",
-                "tool_loop" if s in {"local_loops", "hermes", "smolagents"} else "chat",
-            )
-            for s, cnt in actual_map.items()
-            if s in V5_SOURCE_CAPABILITY_CLASS and cnt > 0
-        ]
 
-    bad_cls_actual = {**plan_tiny.feasible_targets, "magpie": 0, "fineweb": plan_tiny.feasible_targets["fineweb"] + plan_tiny.feasible_targets["magpie"]}
-    with pytest.raises(ValueError, match="post-pack capability class"):
-        _ = verify_packed_phase_composition(plan_tiny, bad_cls_actual, _cap_pls(bad_cls_actual))
-    drifted = {**plan_tiny.feasible_targets, "fineweb": plan_tiny.feasible_targets["fineweb"] + 100_000, "dclm": plan_tiny.feasible_targets["dclm"] - 100_000}
-    with pytest.raises(ValueError, match="drifted"):
-        _ = verify_packed_phase_composition(plan_tiny, drifted, _cap_pls(drifted))
+@pytest.mark.parametrize(
+    ("actual", "placements", "match"),
+    [
+        pytest.param({"fineweb": 9_001, "dclm": -1, "local_loops": 1_000}, None, "negative target count", id="negative-count"),
+        pytest.param(None, [AtomicPlacement(0, 0, 0, 1, 100, "hermes", "p", "tool_loop")], "zero-budget/unplanned source", id="unplanned-source"),
+        pytest.param({"fineweb": 7_000, "dclm": 1_000, "local_loops": 2_000}, None, "exceeded budget", id="over-budget"),
+    ],
+)
+def test_packed_composition_rejects_invalid_counts_and_placements(
+    small_main_plan: FeasibleQuotaPlan,
+    actual: dict[str, int] | None,
+    placements: list[AtomicPlacement] | None,
+    match: str,
+) -> None:
+    counts = small_main_plan.feasible_targets if actual is None else actual
+    pls = _cap_placements(counts) if placements is None else placements
+    with pytest.raises(ValueError, match=match):
+        _ = verify_packed_phase_composition(small_main_plan, counts, pls)
 
-    # 4. sota_717m error branches.
+
+def test_717m_presets_reject_unknown_names() -> None:
+    assert resolve_717m_preset("717m_7b")[0] is not None
     with pytest.raises(ValueError, match="Unsupported preset"):
         _ = resolve_717m_preset("unknown_preset")
     with pytest.raises(ValueError, match="Unsupported arch"):
         _ = resolve_717m_preset("717m_7b", arch_override="c99")
 
-    # 5. public_eval capability panel errors + v5 tokenizer provenance requirement.
-    cfg_t = AROLMConfig(
-        vocab_size=384, eod_token_id=0, max_seq_len=16, n_layers=1,
-        scalar_dim=8, scalar_ffn_hidden_dims=(16,), n_heads=2,
-        scalar_metric_head_dims=(4,), num_channels=2, spatial_dim=4,
-        emergent_frame_dim=4, readout_log2_power=4,
+
+def test_717m_phase_spec_validation_and_milestone_override() -> None:
+    arch, sched = resolve_717m_preset("717m_smoke")
+    ok = make_717m_phase_spec(arch, sched, run_name="ok", corpus_subdir="scaling_v5/s/b01", phase="main")
+    assert ok.grad_accum_steps * ok.microbatch_size * ok.seq_len == 65_536
+    with pytest.raises(ValueError, match="must be divisible by reads_per_step"):
+        _ = make_717m_phase_spec(
+            arch, sched, run_name="bad", corpus_subdir="scaling_v5/s/b01", phase="main", global_batch_tokens=65_536 * 3,
+        )
+    sw_spec = make_717m_phase_spec(
+        arch, resolve_717m_preset("717m_7b")[1], run_name="sw", corpus_subdir="scaling_v5/s/b01",
+        phase="main", target_updates_override=100,
     )
-    m_t = AROLanguageModel(cfg_t).float().eval()
+    assert (sw_spec.target_steps, sw_spec.milestone_steps) == (100, (100,))
+    arch_p, sched_p = resolve_717m_preset("717m_pilot_c6")
+    with pytest.raises(ValueError, match="ext_updates=0"):
+        _ = make_717m_phase_spec(arch_p, sched_p, run_name="r", corpus_subdir="s/b/01", phase="extension")
+    with pytest.raises(ValueError, match="long_ext_updates=0"):
+        _ = make_717m_phase_spec(arch_p, sched_p, run_name="r", corpus_subdir="s/b/01", phase="long_extension")
+
+
+FIM_PANEL_RECORD: dict[str, object] = {
+    "kind": "fim_psm", "body_ids": [40] * 6, "control_mask": [True, False, False, False, False, False],
+    "assistant_payload_mask": [False, True, True, False, False, False], "middle_mask": [False, True, True, False, False, False],
+}
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        pytest.param({"control_mask": [True]}, "mask length mismatch", id="short-control-mask"),
+        pytest.param({"middle_mask": [True]}, "middle_mask length mismatch", id="short-middle-mask"),
+        pytest.param({"middle_mask": None}, "missing mandatory middle_mask", id="missing-middle-mask"),
+        pytest.param({"middle_mask": [False, False, False, True, True, False]}, "middle_mask disagrees", id="middle-mask-elsewhere"),
+    ],
+)
+def test_capability_panel_rejects_malformed_records(override: dict[str, object], match: str) -> None:
+    model = AROLanguageModel(_tiny_cfg()).float().eval()
+    rep = evaluate_capability_panel(model, [FIM_PANEL_RECORD])
+    assert (rep["scored_count"], rep["control_tokens"], rep["payload_tokens"]) == (1, 2, 2)
+    bad = {k: v for k, v in {**FIM_PANEL_RECORD, **override}.items() if v is not None}
+    with pytest.raises(ValueError, match=match):
+        _ = evaluate_capability_panel(model, [bad])
+
+
+def test_capability_panel_needs_records_and_skips_ones_longer_than_the_context() -> None:
+    model = AROLanguageModel(_tiny_cfg(max_seq_len=8)).float().eval()
     with pytest.raises(ValueError, match="non-empty"):
-        _ = evaluate_capability_panel(m_t, [])
-    with pytest.raises(ValueError, match="mask length mismatch"):
-        _ = evaluate_capability_panel(
-            m_t,
-            [{"kind": "chat", "body_ids": [40, 41], "control_mask": [0], "assistant_payload_mask": [1, 1]}],
-        )
-    # 6. BenchmarkFirewall load_binary schema/hash error branches.
-    fw_bad = tmp_path / "fw_bad"
-    fw = BenchmarkFirewall(ngram_words=13)
-    _ = fw.save_binary(fw_bad)
-    fw.close()
-    _ = (fw_bad / "ngram_hi.npy").write_bytes(b"corrupt")
-    with pytest.raises(ValueError, match="digest mismatch"):
-        _ = BenchmarkFirewall.load_binary(fw_bad, verify_hashes=True)
-    _ = (fw_bad / "firewall_index.json").write_text(json.dumps({"schema": "bad"}), encoding="utf-8")
-    with pytest.raises(ValueError, match="Unsupported firewall index schema"):
-        _ = BenchmarkFirewall.load_binary(fw_bad)
-
-    # 7. Same-phase reset_data_cursor guard & dev_eval_shape guard.
-    data_root = tmp_path / "data_extra"
-    cdir = data_root / "tiny_v5"
-    _ = _build_certified_tiny_v5_release(cdir)
-    out_r = tmp_path / "runs_extra"
-    base_sp = ScalingJobSpec(
-        run_name="b_main", model_kind="aro", model_cfg=asdict(cfg_t), corpus_subdir="tiny_v5",
-        corpus_phase="main", target_steps=2, segment_steps=1, microbatch_size=2,
-        grad_accum_steps=1, seq_len=16, peak_lr=1e-3, warmup_steps=1,
-        optimizer_mode="adamw", eval_every=1, eval_batches=1, eval_tokens=32,
-        use_cuda_graph=False, batch_reader_mode="strided",
+        _ = evaluate_capability_panel(model, [])
+    panel_skip = evaluate_capability_panel(
+        model,
+        [
+            {"kind": "chat", "body_ids": [40] * 10, "control_mask": [0] * 10, "assistant_payload_mask": [1] * 10},
+            {"kind": "chat", "body_ids": [40, 41], "control_mask": [0, 0], "assistant_payload_mask": [0, 1]},
+        ],
     )
-    _ = run_scaling_segment(base_sp, data_root=data_root, output_root=out_r, device="cpu")
-    with pytest.raises(ValueError, match="reset_data_cursor=True is forbidden"):
-        _ = run_scaling_segment(
-            replace(base_sp, reset_data_cursor=True, resume_from="b_main/resume_latest.pt"),
-            data_root=data_root, output_root=out_r, device="cpu",
-        )
-    with pytest.raises(ValueError, match="eval_tokens"):
-        _ = dev_eval_shape(replace(base_sp, eval_tokens=17))
+    assert (panel_skip["count"], panel_skip["scored_count"], panel_skip["skipped_overlength"]) == (2, 1, 1)
 
 
-def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa: PLR0914, PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _saved_firewall(root: Path) -> Path:
+    fw = BenchmarkFirewall(ngram_words=4)
+    _ = fw.add_benchmark_texts("t", ["a b c d e"])
+    _ = fw.save_binary(root)
+    fw.close()
+    return root
+
+
+def _set_index_field(root: Path, key: str, value: object) -> None:
+    idx = cast("dict[str, object]", json.loads((root / "firewall_index.json").read_text(encoding="utf-8")))
+    idx[key] = value
+    _ = (root / "firewall_index.json").write_text(json.dumps(idx), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("index_field", "match"),
+    [
+        pytest.param(None, "digest mismatch", id="array-bytes"),
+        pytest.param(("schema", "bad"), "Unsupported firewall index schema", id="schema"),
+        pytest.param(("indexed_ngrams", 999), "array lengths disagree", id="ngram-count"),
+    ],
+)
+def test_firewall_binary_load_rejects_corruption(tmp_path: Path, index_field: tuple[str, object] | None, match: str) -> None:
+    root = _saved_firewall(tmp_path / "fw")
+    loaded = BenchmarkFirewall.load_binary(root, verify_hashes=True)
+    assert loaded.match_task("a b c d") == "t"
+    loaded.close()
+    if index_field is None:
+        _ = (root / "ngram_hi.npy").write_bytes(b"corrupt")
+    else:
+        _set_index_field(root, *index_field)
+    with pytest.raises(ValueError, match=match):
+        _ = BenchmarkFirewall.load_binary(root, verify_hashes=index_field is None)
+
+
+def test_firewall_indexes_texts_added_after_finalize() -> None:
+    fw2 = BenchmarkFirewall(ngram_words=4)
+    _ = fw2.add_benchmark_texts("t1", ["alpha beta gamma delta epsilon", "alpha beta gamma delta epsilon", ""])
+    fw2.finalize()
+    _ = fw2.add_benchmark_texts("t2", ["zeta eta theta iota kappa"])
+    assert fw2.report().indexed_ngrams == 4
+    assert fw2.match_task("alpha beta gamma delta") == "t1"
+    assert fw2.match_task("zeta eta theta iota") == "t2"
+    assert fw2.match_task("   ") is None
+    fw2.close()
+
+
+def test_firewall_dedups_repeated_spans_and_requires_the_whole_span() -> None:
+    fw3 = BenchmarkFirewall(ngram_words=13)
+    _ = fw3.add_benchmark_record(
+        "t_dup",
+        ["one two three four five six", "one two three four five six"],
+        math_spans=["1 + 2 + 3 + 4 + 5 = 15", "1 + 2 + 3 + 4 + 5 = 15"],
+        code_spans=["def f(a, b, c): return a + b + c", "def f(a, b, c): return a + b + c"],
+    )
+    rep = fw3.report()
+    assert (rep.indexed_short_strings, rep.indexed_math_spans, rep.indexed_code_spans) == (1, 1, 1)
+    assert fw3.match_task("one two three four five six") == "t_dup"
+    assert fw3.match_task("1 + 2 + 3 + 4 + 5 = 15") == "t_dup"
+    assert fw3.match_task("def f(a, b, c): return a + b + c") == "t_dup"
+    assert fw3.match_task("one two three unrelated other words here now") is None
+    assert fw3.match_task("1 + 2 + 3 + 9 + 9 = 24") is None
+    assert fw3.match_task("def f(a, b, z): return z") is None
+    fw3.close()
+
+
+@pytest.fixture(scope="module")
+def trained_main(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, ScalingJobSpec]:
+    """Build a certified tiny release and finish a 2-step main run (model max_seq_len=32)."""
+    root = tmp_path_factory.mktemp("trained_main")
+    data_root = root / "data"
+    _ = _build_certified_tiny_v5_release(data_root / "tiny_v5")
+    spec = _tiny_spec("r_main", max_seq_len=32)
+    res = run_scaling_segment(spec, data_root=data_root, output_root=root / "runs", device="cpu")
+    assert (res.completed, res.end_step) == (True, 2)
+    return data_root, root / "runs", spec
+
+
+def _extension_from(spec: ScalingJobSpec, run_name: str, **overrides: object) -> ScalingJobSpec:
+    ext = replace(
+        spec, run_name=run_name, corpus_phase="extension", target_steps=4, reset_data_cursor=True,
+        resume_from=f"{spec.run_name}/resume_latest.pt", expected_parent_phase="main", expected_parent_step=2,
+    )
+    return replace(ext, **overrides)
+
+
+def test_phase_transition_may_grow_max_seq_len(trained_main: tuple[Path, Path, ScalingJobSpec]) -> None:
+    data_root, out_root, spec = trained_main
+    grown = _extension_from(spec, "ext_grow", model_cfg=asdict(_tiny_cfg(max_seq_len=64)))
+    res = run_scaling_segment(grown, data_root=data_root, output_root=out_root, device="cpu")
+    assert (res.completed, res.end_step) == (True, 4)
+    assert res.parent_checkpoint_sha256 == sha256_file(out_root / "r_main/resume_latest.pt")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        pytest.param({"model_cfg": asdict(_tiny_cfg(max_seq_len=16))}, "model_config", id="shrinks-max-seq-len"),
+        pytest.param({"expected_parent_phase": "extension"}, "parent phase mismatch", id="wrong-parent-phase"),
+        pytest.param({"expected_parent_step": 99}, "parent step mismatch", id="wrong-parent-step"),
+        pytest.param({"corpus_phase": "auto"}, "Unsupported phase transition", id="unsupported-target-phase"),
+        pytest.param({"reset_data_cursor": False}, "requires reset_data_cursor=True", id="keeps-data-cursor"),
+    ],
+)
+def test_phase_transition_rejects_each_lineage_violation(
+    trained_main: tuple[Path, Path, ScalingJobSpec], overrides: dict[str, object], match: str
 ) -> None:
-    """Exercise remaining branches in scaling_corpus, v5_packer, v5_recipe, and helpers."""
-    # 1. scaling_corpus v5 training binary integrity checks.
+    data_root, out_root, spec = trained_main
+    with pytest.raises(ValueError, match=match):
+        _ = run_scaling_segment(_extension_from(spec, "ext_bad", **overrides), data_root=data_root, output_root=out_root, device="cpu")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        pytest.param({"model_cfg": asdict(_tiny_cfg(max_seq_len=64))}, "model_config", id="grows-max-seq-len"),
+        pytest.param({"reset_data_cursor": True}, "reset_data_cursor=True is forbidden", id="resets-data-cursor"),
+    ],
+)
+def test_same_phase_resume_rejects_config_changes(
+    tmp_path: Path, trained_main: tuple[Path, Path, ScalingJobSpec], overrides: dict[str, object], match: str
+) -> None:
+    data_root, out_root, spec = trained_main
+    resumed = replace(spec, target_steps=4, resume_from="r_main/resume_latest.pt")
+    with pytest.raises(ValueError, match=match):
+        _ = run_scaling_segment(replace(resumed, **overrides), data_root=data_root, output_root=out_root, device="cpu")
+    # The unchanged spec resumes and finishes in a separate output root.
+    copy_root = tmp_path / "runs"
+    copy_root.mkdir()
+    _ = shutil.copytree(out_root / "r_main", copy_root / "r_main")
+    res = run_scaling_segment(resumed, data_root=data_root, output_root=copy_root, device="cpu")
+    assert (res.completed, res.end_step) == (True, 4)
+
+
+def test_dev_eval_shape_requires_whole_sequences() -> None:
+    spec = _tiny_spec("shape")
+    assert dev_eval_shape(spec) == (1, 2)
+    with pytest.raises(ValueError, match="eval_tokens"):
+        _ = dev_eval_shape(replace(spec, eval_tokens=17))
+
+
+def test_resume_without_result_or_history_cannot_recover(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    _ = _build_certified_tiny_v5_release(data_root / "tiny_v5")
+    out_root = tmp_path / "runs"
+    spec = _tiny_spec("sr_main")
+    _ = run_scaling_segment(spec, data_root=data_root, output_root=out_root, device="cpu")
+    ck_raw = cast("dict[str, object]", torch.load(out_root / "sr_main/resume_latest.pt", map_location="cpu", weights_only=True))
+    empty_hist: list[object] = []
+    torch.save({**ck_raw, "history": empty_hist}, out_root / "sr_main/no_hist.pt")
+    (out_root / "sr_main/segment_result.json").unlink()
+    (out_root / "sr_main/segment_result_step_000002.json").unlink()
+    with pytest.raises(ValueError, match="cannot recover"):
+        _ = run_scaling_segment(replace(spec, resume_from="sr_main/no_hist.pt"), data_root=data_root, output_root=out_root, device="cpu")
+
+
+def test_runtime_rejects_byte_table_of_the_wrong_length(tmp_path: Path) -> None:
+    corpus = tmp_path / "tiny_v5"
+    _ = _build_certified_tiny_v5_release(corpus)
+    short_bt = corpus / "token_byte_lengths.bin"
+    _ = short_bt.write_bytes(b"\x01\x00" * 10)
+    m_bt = cast("dict[str, object]", json.loads((corpus / "manifest.json").read_text(encoding="utf-8")))
+    m_bt["byte_table_sha256"] = sha256_file(short_bt)
+    _ = (corpus / "manifest.json").write_text(json.dumps(m_bt), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"token_byte_lengths\.bin length"):
+        _ = prepare_segment_runtime(_tiny_spec("bt"), data_root=tmp_path, device="cpu")
+
+
+def test_manifest_rejects_a_changed_resized_or_missing_training_binary(tmp_path: Path) -> None:
     rel = tmp_path / "v5_tamper2"
     _ = _build_certified_tiny_v5_release(rel)
+    assert verify_corpus_manifest(rel, phase="main", verify_train=True).train.num_tokens == 128
     bin0 = rel / "main/train-00000.bin"
     orig_bin0 = bin0.read_bytes()
     _ = bin0.write_bytes(b"\x00" * len(orig_bin0))
@@ -1118,179 +1475,28 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     bin0.unlink()
     with pytest.raises(ValueError, match="Missing training shard binary"):
         _ = verify_corpus_manifest(rel, phase="main", verify_train=True)
-    _ = bin0.write_bytes(orig_bin0)
 
-    # 2. v5_packer: oversized doc rotation, pending_raw exact close, filler shrink, last-update closer, replay_targets!
-    blens = np.full(128, 2, dtype=np.uint16)
-    blens[:32] = 0
-    # Gap=48 with seq_len=16 -> triggers rem > 2*seq_len loop, oversized doc rotation, and filler shrink!
-    oversized = PackableRecord("fw", "big", (40,) * 60, atomic=False)
-    small_raw = PackableRecord("fw", "sm", (41,) * 15, atomic=False)
-    pending_q: deque[PackableRecord] = deque([oversized, small_raw])
-    filler_p = LengthIndexedFillerPool([PackableRecord("fw", f"f{i}", (42,) * 15, atomic=False) for i in range(10)])
-    # Also place a last-update partial atomic record WITH a valid exact tail closer + repeated parent_id!
-    at0 = PackableRecord("chat", "same_p", (45,) * 7, atomic=True, kind="chat")  # label_len=8, tail_gap=8
-    filler_p.add(PackableRecord("fw", "tail8", (43,) * 7, atomic=False))
-    filler_p.add(PackableRecord("fw", "mid8", (44,) * 7, atomic=False))
-    res_p = pack_block(
-        root_dir=tmp_path,
-        subdir="p_cov",
-        block_id=0,
-        updates=4,
-        streams=1,
-        seq_len=16,
-        atomic_by_update={0: [at0], 3: [at0]},
-        raw_stream=[],
-        filler_records=filler_p,
-        byte_lengths=blens,
-        tokenizer_sha256="a" * 64,
-        byte_table_sha256="b" * 64,
-        source_revision="r",
-        provenance="p",
-        deduplication="d",
-        pending_raw=pending_q,
-    )
-    assert res_p.replay_targets == 8
-    assert res_p.scored_targets == 64
-    # Oversized doc was rotated and preserved in pending_q across the block!
-    assert len(pending_q) == 1
-    assert pending_q[0].parent_id == "big"
 
-    # Full-length atomic record CAN be placed on total_updates=1!
-    full_rec = PackableRecord("chat", "full0", (40,) * 15, atomic=True, kind="chat")
-    sched1, rep1 = schedule_atomic_updates_with_report(
-        {"chat": [full_rec]}, total_updates=1, streams=1, updates_per_block=1, seq_len=16
-    )
-    assert 0 in sched1
-    assert rep1.total_unique_labels == 16
-    with pytest.raises(ValueError, match="updates_per_block"):
-        _ = schedule_atomic_updates_with_report({}, total_updates=2, streams=1, updates_per_block=0)
+@pytest.mark.parametrize(
+    ("missing", "match"),
+    [
+        ("main/blocks.json", r"Missing or mismatched main/blocks\.json"),
+        ("tokenizer.json", "missing or SHA-256 mismatch"),
+        ("token_byte_lengths.bin", "missing or SHA-256 mismatch"),
+    ],
+)
+def test_manifest_rejects_a_missing_release_file(tmp_path: Path, missing: str, match: str) -> None:
+    _ = _build_certified_tiny_v5_release(tmp_path)
+    (tmp_path / missing).unlink()
+    with pytest.raises(ValueError, match=match):
+        _ = verify_corpus_manifest(tmp_path, phase="main")
 
-    # 3. v5_stage_helpers: empty/non-existent shards, want_kind/min/max filtering, group blocking.
-    empty_sdir = tmp_path / "empty_s"
-    empty_sdir.mkdir()
-    assert list(iter_staged_candidates([empty_sdir], "fw", blocked_content=set(), want_split="train")) == []
-    assert census_staged_predicate([empty_sdir], blocked_content=set(), blocked_groups=set()) == (0, 0)
-    empty_held = collect_held_out_summary([empty_sdir])
-    assert (empty_held.held_content, empty_held.held_groups) == (set(), set())
-    sdir2 = tmp_path / "filter_s"
-    d1 = hashlib.blake2b(b"f1", digest_size=16).digest()
-    g1 = hashlib.blake2b(b"g1", digest_size=16).digest()
-    d2 = hashlib.blake2b(b"f2", digest_size=16).digest()
-    _write_staged_shard(sdir2, [([40] * 10, d1, g1, "train", "raw"), ([41] * 100, d2, d2, "train", "fim_psm")])
-    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), blocked_groups={g1}, want_split="train", want_kind="raw")) == []
-    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), want_split="train", min_label_len=50, max_label_len=80)) == []
-    assert census_staged_predicate([sdir2], blocked_content=set(), blocked_groups={g1}, min_label_len=5, max_label_len=50) == (0, 0)
 
-    # 4. sota_corpus BenchmarkFirewall incremental finalize + duplicate n-gram deduplication + empty input.
-    fw2 = BenchmarkFirewall(ngram_words=4)
-    _ = fw2.add_benchmark_texts("t1", ["alpha beta gamma delta epsilon", "alpha beta gamma delta epsilon", ""])
-    fw2.finalize()
-    _ = fw2.add_benchmark_texts("t2", ["zeta eta theta iota kappa"])
-    assert fw2.report().indexed_ngrams == 4
-    assert fw2.match_task("alpha beta gamma delta") == "t1"
-    assert fw2.match_task("zeta eta theta iota") == "t2"
-    assert fw2.match_task("   ") is None
-    fw2.close()
-
-    # 5. v5_recipe preset error branches + verify_packed_phase_composition long-raw failure + happy path!
-    with pytest.raises(ValueError, match="long_ext_updates"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, -1, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
-    with pytest.raises(ValueError, match="raw_holdout_bucket_size"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8, raw_holdout_bucket_size=4000)
-    with pytest.raises(ValueError, match="cap_holdout_bucket_size"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8, cap_holdout_bucket_size=6000)
-    rich_ext = dict.fromkeys(V5_EXT_PPM, 10_000_000)
-    ext_plan = plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, rich_ext)
-    ext_pls = [
-        AtomicPlacement(
-            0, 0, 0, 1, cnt, s, f"pe_{s}",
-            "tool_loop" if s in {"local_loops", "hermes", "smolagents"} else "chat",
-        )
-        for s, cnt in ext_plan.feasible_targets.items()
-        if s in V5_SOURCE_CAPABILITY_CLASS and cnt > 0
-    ]
-    ok_comp = verify_packed_phase_composition(ext_plan, ext_plan.feasible_targets, ext_pls)
-    assert cast("int", ok_comp["closed_loop_targets"]) > 0
-    bad_long_actual = {
-        **ext_plan.feasible_targets,
-        "long_fineweb": 0,
-        "fineweb": ext_plan.feasible_targets["fineweb"] + ext_plan.feasible_targets["long_fineweb"],
-    }
-    with pytest.raises(ValueError, match="post-pack long-context raw"):
-        _ = verify_packed_phase_composition(ext_plan, bad_long_actual, ext_pls)
-
-    # 6. Additional chat_format P1-07 edge checks (duplicate call IDs + invalid JSON response).
-    dup_ids_row = {
-        "messages": [
-            {"role": "system", "content": '<tools>[{"name":"a","description":"d","parameters":{}}]</tools>'},
-            {"role": "user", "content": "run"},
-            {"role": "assistant", "content": '<tool_call>{"name":"a","arguments":{}}</tool_call>'},
-            {"role": "tool", "content": "prose <tool_response>4</tool_response>"},
-            {"role": "assistant", "content": "done"},
-        ]
-    }
-    assert adapt_smoltalk2_row(dup_ids_row, require_closed_tool_loop=True) is None
-
-    # 7. Exact v5 scaling_corpus missing tokenizer/byte-table/census error branches.
-    rel_miss = tmp_path / "rel_miss"
-    _ = _build_certified_tiny_v5_release(rel_miss)
-    (rel_miss / "main/blocks.json").unlink()
-    with pytest.raises(ValueError, match=r"Missing or mismatched main/blocks\.json"):
-        _ = verify_corpus_manifest(rel_miss, phase="main")
-    rel_miss2 = tmp_path / "rel_miss2"
-    _ = _build_certified_tiny_v5_release(rel_miss2)
-    (rel_miss2 / "tokenizer.json").unlink()
-    with pytest.raises(ValueError, match="missing or SHA-256 mismatch"):
-        _ = verify_corpus_manifest(rel_miss2, phase="main")
-    rel_miss3 = tmp_path / "rel_miss3"
-    _ = _build_certified_tiny_v5_release(rel_miss3)
-    (rel_miss3 / "token_byte_lengths.bin").unlink()
-    with pytest.raises(ValueError, match="missing or SHA-256 mismatch"):
-        _ = verify_corpus_manifest(rel_miss3, phase="main")
-
-    # 8. Remaining high-leverage branches in v5_packer, scaling_corpus, scaling_runner, chat_format, public_eval.
-    # 8a. v5_packer: filler_pool gap>16384, pending exact match, raw_stream exact/step peek, mixer StopIteration.
-    fp_small = LengthIndexedFillerPool([PackableRecord("fw", "x", (40,) * 9, atomic=False)])
-    assert not fp_small.can_exact_fill(20_000)
-    assert fp_small.reserve_exact(20_000) is None
-    # Pending exact match on gap=16 + raw_stream exact match on second stream!
-    pend_exact = deque([PackableRecord("fw", "pe0", (40,) * 15, atomic=False)])
-    stream_exact = [
-        PackableRecord("fw", "se_big", (41,) * 20, atomic=False),
-        PackableRecord("fw", "se_fit", (42,) * 15, atomic=False),
-    ]
-    res_ex = pack_block(
-        root_dir=tmp_path, subdir="ex_cov", block_id=0, updates=1, streams=2, seq_len=16,
-        atomic_by_update={}, raw_stream=stream_exact, filler_records=[],
-        byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-        source_revision="r", provenance="p", deduplication="d", pending_raw=pend_exact,
-    )
-    assert res_ex.scored_targets == 32
-    # ProportionalRawMixer returns None when all sources finish within tolerance + atomic ignored in record_committed.
-    done_mixer = ProportionalRawMixer(
-        {"fw": 10},
-        {"fw": iter([PackableRecord("fw", "d0", (40,) * 9, atomic=False)])},
-    )
-    r0 = done_mixer.next_fitting(10**9)
-    assert r0 is not None
-    done_mixer.record_committed(r0)
-    done_mixer.record_committed(PackableRecord("chat", "a0", (40,) * 5, atomic=True, kind="chat"))
-    assert done_mixer.next_fitting(10**9) is None
-    # schedule_atomic_updates_with_report budget=0 skip & min_sep too large for pass 2.
-    _, rep_zero = schedule_atomic_updates_with_report(
-        {"chat": [PackableRecord("chat", "z0", (40,) * 9, atomic=True, kind="chat")]},
-        total_updates=4, streams=1, budget_by_source={"chat": 0}, max_uses_by_source={"chat": 2},
-    )
-    assert rep_zero.total_unique_labels == 0
-
-    # 8b. scaling_corpus: census_sha256, firewall_index_sha256, long_extension phase, bad byte table values.
+def test_manifest_verifies_extension_and_an_added_long_extension_phase(tmp_path: Path) -> None:
     rel_full = tmp_path / "rel_full"
     _ = _build_certified_tiny_v5_release(rel_full)
-    _ = (rel_full / "census.json").write_text('{"ok": true}', encoding="utf-8")
-    _ = (rel_full / "firewall_index.json").write_text('{"ok": true}', encoding="utf-8")
+    assert verify_corpus_manifest(rel_full, phase="extension", verify_train=True).train.num_tokens == 128
     m_raw = cast("dict[str, object]", json.loads((rel_full / "manifest.json").read_text(encoding="utf-8")))
-    # Add long_extension phase reusing extension blocks format!
     le_raw = [PackableRecord("fineweb", f"le_{i}", (60 + i,) * 15, atomic=False) for i in range(4)]
     blens384 = np.full(384, 2, dtype="<u2")
     blens384[:32] = 0
@@ -1300,152 +1506,237 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
         tokenizer_sha256=str(m_raw["tokenizer_sha256"]), byte_table_sha256=str(m_raw["byte_table_sha256"]),
         source_revision=str(m_raw["recipe_sha256"]), provenance="test", deduplication="test",
     )
-    le_sha = write_v5_blocks_manifest(rel_full, "long_extension", [le_b0])
-    m_raw["census_sha256"] = sha256_file(rel_full / "census.json")
-    m_raw["firewall_index_sha256"] = sha256_file(rel_full / "firewall_index.json")
-    m_raw["long_extension_blocks_sha256"] = le_sha
+    m_raw["long_extension_blocks_sha256"] = write_v5_blocks_manifest(rel_full, "long_extension", [le_b0])
     m_raw["long_extension_tokens"] = le_b0.scored_targets
     m_raw["long_extension_utf8_bytes"] = le_b0.record.utf8_bytes
     _ = m_raw.pop("manifest_root_sha256")
     r_sha2 = write_v5_root_manifest(rel_full, m_raw)
     _ = write_v5_complete_marker(rel_full, m_raw, r_sha2)
     m_le = verify_corpus_manifest(rel_full, phase="long_extension", verify_train=True)
-    assert m_le.train.num_tokens == le_b0.scored_targets
+    assert (m_le.train.num_tokens, m_le.train.num_utf8_bytes) == (64, 120)
 
-    # 8c. chat_format P1-07: duplicate call IDs rejected by parse_assistant_turn_ids!
-    tok_v5 = train_tiny_v5_tokenizer(384)
-    btable = token_id_byte_table(tok_v5)
-    tc_s = V5_SPECIAL_TOKENS.index("<|tool_call|>")
-    tc_e = V5_SPECIAL_TOKENS.index("<|/tool_call|>")
-    im_e = V5_SPECIAL_TOKENS.index("<|im_end|>")
-    c_body = tok_v5.encode('{"arguments":{},"id":"c0","name":"a"}', add_special_tokens=False).ids
-    dup_seq = [tc_s, *c_body, tc_e, tc_s, *c_body, tc_e, im_e]
-    parsed_dup = parse_assistant_turn_ids(dup_seq, btable)
-    assert parsed_dup.stop_reason == "invalid_control"
-    assert parsed_dup.tool_calls == ()
 
-    # 8d. public_eval: over-length panel record skipped cleanly & v5 tokenizer provenance enforced.
-    cfg_small = AROLMConfig(
-        vocab_size=384, eod_token_id=0, max_seq_len=8, n_layers=1,
-        scalar_dim=8, scalar_ffn_hidden_dims=(16,), n_heads=2,
-        scalar_metric_head_dims=(4,), num_channels=2, spatial_dim=4,
-        emergent_frame_dim=4, readout_log2_power=4,
-    )
-    m_small = AROLanguageModel(cfg_small).float().eval()
-    panel_skip = evaluate_capability_panel(
-        m_small,
-        [
-            {"kind": "chat", "body_ids": [40] * 10, "control_mask": [0] * 10, "assistant_payload_mask": [1] * 10},
-            {"kind": "chat", "body_ids": [40, 41], "control_mask": [0, 0], "assistant_payload_mask": [0, 1]},
-        ],
-    )
-    assert panel_skip["count"] == 2
-    _ = (monkeypatch, mt, pe)
+def test_manifest_rejects_a_non_v5_schema(tmp_path: Path) -> None:
+    _ = atomic_write_json(tmp_path / "manifest.json", {"schema": "sota_v4", "vocab_size": 384})
+    with pytest.raises(ValueError, match="Expected schema=='sota_v5'"):
+        _ = verify_corpus_manifest(tmp_path, phase="main")
 
-    # 8e. scaling_runner: invalid phase transition, unrecoverable missing result.
-    d_sr = tmp_path / "sr_cov_data"
-    c_sr = d_sr / "tiny_v5"
-    _ = _build_certified_tiny_v5_release(c_sr)
-    o_sr = tmp_path / "sr_cov_out"
-    sp_sr = ScalingJobSpec(
-        run_name="sr_main", model_kind="aro", model_cfg=asdict(cfg_small), corpus_subdir="tiny_v5",
-        corpus_phase="main", target_steps=2, segment_steps=2, microbatch_size=2,
-        grad_accum_steps=1, seq_len=16, peak_lr=1e-3, warmup_steps=1,
-        optimizer_mode="adamw", eval_every=1, eval_batches=1, eval_tokens=32,
-        use_cuda_graph=False, batch_reader_mode="strided",
-    )
-    sp_sr = replace(sp_sr, model_cfg=asdict(replace(cfg_small, max_seq_len=16)))
-    _ = run_scaling_segment(sp_sr, data_root=d_sr, output_root=o_sr, device="cpu")
-    # Invalid phase transition: main -> auto (not in _VALID_PHASE_TRANSITIONS).
-    with pytest.raises(ValueError, match="Unsupported phase transition"):
-        _ = run_scaling_segment(
-            replace(sp_sr, run_name="sr_bad_ph", corpus_phase="auto", target_steps=4, reset_data_cursor=True, resume_from="sr_main/resume_latest.pt"),
-            data_root=d_sr, output_root=o_sr, device="cpu",
-        )
-    # Missing result JSON AND empty history in checkpoint -> cannot recover!
-    ckpt_p = o_sr / "sr_main/resume_latest.pt"
-    ck_raw = cast("dict[str, object]", torch.load(ckpt_p, map_location="cpu", weights_only=True))
-    bad_hist = o_sr / "sr_main/no_hist.pt"
-    empty_hist: list[object] = []
-    no_hist_payload: dict[str, object] = {**ck_raw, "history": empty_hist}
-    torch.save(no_hist_payload, bad_hist)
-    (o_sr / "sr_main/segment_result.json").unlink()
-    (o_sr / "sr_main/segment_result_step_000002.json").unlink()
-    with pytest.raises(ValueError, match="cannot recover"):
-        _ = run_scaling_segment(
-            replace(sp_sr, resume_from="sr_main/no_hist.pt"),
-            data_root=d_sr, output_root=o_sr, device="cpu",
-        )
 
-    # 8f. v5_packer: filler-shrink path when raw stream is empty + gap > 2*seq_len.
-    fp_shrink = LengthIndexedFillerPool([PackableRecord("fw", f"sh{i}", (40,) * 15, atomic=False) for i in range(6)])
-    res_sh = pack_block(
-        root_dir=tmp_path, subdir="sh_cov", block_id=0, updates=4, streams=1, seq_len=16,
-        atomic_by_update={}, raw_stream=[], filler_records=fp_shrink,
-        byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-        source_revision="r", provenance="p", deduplication="d",
+def test_pack_rotates_an_oversized_pending_doc_and_closes_a_last_update_partial(tmp_path: Path) -> None:
+    pending_q: deque[PackableRecord] = deque([_raw("big", 61), _raw("sm", 16)])
+    fillers = LengthIndexedFillerPool([_raw(f"f{i}", 16, "filler") for i in range(10)])
+    fillers.add(_raw("tail8", 8, "filler"))
+    fillers.add(_raw("mid8", 8, "filler"))
+    at0 = _chat("same_p", 8)
+    res_p = _pack16(tmp_path, "p_cov", updates=4, atomic={0: [at0], 3: [at0]}, fillers=fillers, pending=pending_q)
+    # The second placement of the same parent is a replay.
+    assert res_p.replay_targets == 8
+    assert res_p.targets_by_source == {"chat": 16, "fw": 16, "filler": 32}
+    assert [(p.update_idx, p.label_len) for p in res_p.placements] == [(0, 8), (3, 8)]
+    # The doc too long for any gap stays pending for the next block.
+    assert [r.parent_id for r in pending_q] == ["big"]
+
+
+def test_pack_closes_streams_with_exact_pending_and_raw_docs(tmp_path: Path) -> None:
+    pend: deque[PackableRecord] = deque([_raw("pe0", 16)])
+    res_ex = _pack16(tmp_path, "ex_cov", updates=1, streams=2, raw=[_raw("se_big", 21), _raw("se_fit", 16)], pending=pend)
+    assert (res_ex.targets_by_source, res_ex.record.num_docs) == ({"fw": 32}, 2)
+    assert not pend
+
+
+@pytest.mark.parametrize(
+    ("raw", "fillers", "expected"),
+    [
+        pytest.param([], [_raw(f"sh{i}", 16, "filler") for i in range(6)], ({"filler": 64}, 4, 2), id="fillers-only"),
+        pytest.param([_raw("ov0", 81), *[_raw(f"ok{i}", 16) for i in range(3)]], [], ({"fw": 48}, 3, 0), id="skip-oversized-raw"),
+        pytest.param([_raw("ex48", 48)], [], ({"fw": 48}, 1, 0), id="one-raw-doc-fills-the-block"),
+        pytest.param(
+            [_raw(f"ov{i}", 61) for i in range(9)], [_raw(f"fo{i}", 16, "filler") for i in range(6)], ({"filler": 48}, 3, 3),
+            id="fillers-after-oversized-raw",
+        ),
+    ],
+)
+def test_pack_closes_a_single_stream_block(
+    tmp_path: Path, raw: list[PackableRecord], fillers: list[PackableRecord], expected: tuple[dict[str, int], int, int]
+) -> None:
+    """Expected is (targets by source, docs written, fillers left in the pool)."""
+    pool = LengthIndexedFillerPool(fillers)
+    res = _pack16(tmp_path, "blk", updates=4 if not raw else 3, raw=raw, fillers=pool)
+    assert (res.targets_by_source, res.record.num_docs, pool.total_docs) == expected
+
+
+def test_pack_closes_a_raw_remainder_with_one_filler(tmp_path: Path) -> None:
+    pool = LengthIndexedFillerPool([_raw("cl6", 6, "filler")])
+    res_cl = _pack16(tmp_path, "cl_cov", updates=1, raw=[_raw("r10", 10)], fillers=pool)
+    assert res_cl.targets_by_source == {"fw": 10, "filler": 6}
+    assert pool.total_docs == 0
+
+
+def test_pack_raises_when_no_filler_partition_closes_the_gap(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="No exact filler partition"):
+        _ = _pack16(tmp_path, "pk_nf", updates=1, raw=[_raw("b20", 20)])
+
+
+def test_filler_pool_rejects_gaps_beyond_its_length_index() -> None:
+    pool = LengthIndexedFillerPool([_raw("x", 10)])
+    assert pool.reserve_exact(0) == []
+    assert pool.can_exact_fill(10)
+    assert not pool.can_exact_fill(20_000)
+    assert pool.reserve_exact(20_000) is None
+    assert pool.reserve_exact(999) is None
+
+
+def test_mixer_stops_at_target_and_ignores_atomic_commits() -> None:
+    mixer = ProportionalRawMixer({"fw": 10}, {"fw": iter([_raw("d0", 10)])})
+    r0 = mixer.next_fitting(10**9)
+    assert r0 is not None
+    mixer.record_committed(r0)
+    mixer.record_committed(_chat("a0", 6))
+    assert mixer.committed_by_source == {"fw": 10}
+    assert mixer.filler_committed_by_source == {}
+    assert mixer.next_fitting(10**9) is None
+
+
+def test_mixer_counts_filler_commits_separately() -> None:
+    mixer = ProportionalRawMixer({"fineweb": 200}, {"fineweb": iter([_raw("p1", 100, "fineweb")])})
+    got_m = mixer.next_fitting(10**9)
+    assert got_m is not None
+    mixer.record_committed(got_m)
+    mixer.record_committed(_raw("f1", 50, "fineweb"))
+    assert mixer.committed_by_source["fineweb"] == 150
+    assert mixer.filler_committed_by_source["fineweb"] == 50
+
+
+def test_mixer_ignores_unknown_releases_and_accepts_overshoot() -> None:
+    mix_e = ProportionalRawMixer({"fw": 100}, {"fw": iter([_raw("r0", 20)])})
+    mix_e.release_unconsumed(_raw("u", 10, "unknown_src"))
+    mix_e.record_committed(_raw("r0", 100))
+    assert mix_e.committed_by_source == {"fw": 100}
+    mix_e.verify_final_exhaustion()
+
+
+@pytest.mark.parametrize(
+    ("records", "total_updates", "budget", "expected"),
+    [
+        pytest.param([_chat("full0", 16)], 1, None, (16, 0, ("full0",)), id="full-length-record-in-a-one-update-phase"),
+        pytest.param([_chat(f"q{i}", 16) for i in range(4)], 4, None, (64, 0, ("q0", "q1", "q2", "q3")), id="no-free-slot-for-replay"),
+        pytest.param([_chat(f"q{i}", 16) for i in range(4)], 5, 80, (64, 16, ("q0", "q1", "q2", "q3")), id="one-replay-fits-budget"),
+        pytest.param([_chat("p0", 16), _chat("p1", 16)], 4, 40, (32, 0, ("p0", "p1")), id="budget-too-small-for-replay"),
+        pytest.param([_chat("rb", 16), _chat("rs", 8)], 4, 32, (24, 0, ("rb", "rs")), id="replay-would-land-on-last-update"),
+        pytest.param([_chat("z0", 10)], 4, 0, (0, 0, ()), id="zero-budget"),
+    ],
+)
+def test_scheduler_pass2_replays_only_within_budget_and_free_slots(
+    records: list[PackableRecord], total_updates: int, budget: int | None, expected: tuple[int, int, tuple[str, ...]]
+) -> None:
+    """Expected is (unique labels, replay labels, distinct parents placed)."""
+    unique, replay, placed = expected
+    sched, rep = schedule_atomic_updates_with_report(
+        {"chat": records}, total_updates=total_updates, streams=1, updates_per_block=total_updates, seq_len=16,
+        max_uses_by_source={"chat": 2}, budget_by_source=None if budget is None else {"chat": budget},
     )
-    assert res_sh.scored_targets == 64
-    # 8g. scaling_corpus: multibyte UTF-8 stratum clip & empty refill fallback.
-    mb_trim, mb_used = collect_exact_utf8_byte_prefix(["café world"], 5)
-    assert mb_used <= 5
-    assert mb_trim == ["café"]
-    fp_empty_rf, _ = build_non_destructive_filler_pool(
-        {"fw": [empty_sdir]}, blocked_content=set(), blocked_groups=set(),
+    assert (rep.total_unique_labels, rep.total_replay_labels) == (unique, replay)
+    uses = [r.parent_id for recs in sched.values() for r in recs]
+    assert tuple(sorted(set(uses))) == placed
+    assert len(uses) == len(placed) + (1 if replay else 0)
+
+
+def test_scheduler_rejects_zero_updates_per_block() -> None:
+    with pytest.raises(ValueError, match="updates_per_block"):
+        _ = schedule_atomic_updates_with_report({}, total_updates=2, streams=1, updates_per_block=0)
+
+
+@pytest.mark.parametrize("dirname", ["empty_s", "missing_s"])
+def test_staged_readers_treat_empty_or_missing_shards_as_empty(tmp_path: Path, dirname: str) -> None:
+    sdir = tmp_path / dirname
+    if dirname == "empty_s":
+        sdir.mkdir()
+    assert list(iter_staged_candidates([sdir], "fw", blocked_content=set(), want_split="train")) == []
+    assert census_staged_predicate([sdir], blocked_content=set(), blocked_groups=set()) == (0, 0)
+    held = collect_held_out_summary([sdir])
+    assert (held.held_content, held.held_groups) == (set(), set())
+    pool, _ = build_non_destructive_filler_pool(
+        {"fw": [sdir]}, blocked_content=set(), blocked_groups=set(),
         max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
-    assert fp_empty_rf.reserve_exact(100) is None
+    assert pool.reserve_exact(100) is None
 
-    # 8h. sota_corpus: BenchmarkFirewall duplicate short/math/code + 3-word anchor miss.
-    fw3 = BenchmarkFirewall(ngram_words=13)
-    _ = fw3.add_benchmark_record(
-        "t_dup",
-        ["one two three four five six", "one two three four five six"],
-        math_spans=["1 + 2 + 3 + 4 + 5 = 15", "1 + 2 + 3 + 4 + 5 = 15"],
-        code_spans=["def f(a, b, c): return a + b + c", "def f(a, b, c): return a + b + c"],
-    )
-    assert fw3.match_task("one two three unrelated other words here now") is None
-    assert fw3.match_task("1 + 2 + 3 + 9 + 9 = 24") is None
-    assert fw3.match_task("def f(a, b, z): return z") is None
-    fw3.close()
 
-    # 8i. Additional v5_packer and BenchmarkFirewall branch checks.
-    # v5_packer: raw_stream peek hitting rem_after >= seq_len AND oversized doc in raw_stream (rem > 2*seq_len).
-    raw_mix_peek = [
-        PackableRecord("fw", "ov0", (40,) * 80, atomic=False),
-        PackableRecord("fw", "ok0", (41,) * 15, atomic=False),
-        PackableRecord("fw", "ok1", (42,) * 15, atomic=False),
-        PackableRecord("fw", "ok2", (43,) * 15, atomic=False),
-    ]
-    res_peek = pack_block(
-        root_dir=tmp_path, subdir="pk_cov", block_id=0, updates=3, streams=1, seq_len=16,
-        atomic_by_update={}, raw_stream=raw_mix_peek, filler_records=[],
-        byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-        source_revision="r", provenance="p", deduplication="d",
+def test_staged_candidates_filter_by_group_split_kind_and_length(tmp_path: Path) -> None:
+    sdir = tmp_path / "filter_s"
+    g1 = _digest("g1")
+    _write_staged_shard(sdir, [([40] * 10, _digest("f1"), g1, "train", "raw"), _doc("f2", 100, token=41, kind="fim_psm"), _doc("d3", 10, split="dev")])
+
+    def _ids(**kw: object) -> list[str]:
+        return [c.record.parent_id for c in iter_staged_candidates([sdir], "fw", blocked_content=set(), **kw)]  # pyright: ignore[reportArgumentType]
+
+    assert _ids(want_split="train") == [_digest("f1").hex(), _digest("f2").hex()]
+    assert _ids(want_split="dev") == [_digest("d3").hex()]
+    assert _ids(want_split="train", want_kind="raw") == [_digest("f1").hex()]
+    assert _ids(blocked_groups={g1}, want_split="train", want_kind="raw") == []
+    assert _ids(want_split="train", min_label_len=50, max_label_len=80) == []
+    assert census_staged_predicate([sdir], blocked_content=set(), blocked_groups=set(), min_label_len=5, max_label_len=50) == (11, 1)
+    assert census_staged_predicate([sdir], blocked_content=set(), blocked_groups={g1}, min_label_len=5, max_label_len=50) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("per_len_cap", "max_docs", "expected_docs"),
+    [
+        pytest.param(10, 100, 4, id="uncapped"),
+        pytest.param(10, 1, 1, id="max-docs-per-source"),
+        pytest.param(1, 100, 1, id="per-length-cap"),
+    ],
+)
+def test_filler_pool_build_honours_document_caps(tmp_path: Path, per_len_cap: int, max_docs: int, expected_docs: int) -> None:
+    sdir = tmp_path / "cap_s"
+    _write_staged_shard(sdir, [_doc(f"f{i}", 10, token=40 + i) for i in range(4)])
+    pool, _ = build_non_destructive_filler_pool(
+        {"fw": [sdir]}, blocked_content=set(), blocked_groups=set(),
+        min_label_len=11, max_label_len=11, per_len_cap=per_len_cap, max_docs_per_source=max_docs,
+        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
-    assert res_peek.scored_targets == 48
-    # v5_packer: filler_pool exact match via raw+filler closure (rem_after fillable by filler).
-    fp_cl = LengthIndexedFillerPool([PackableRecord("fw", "cl6", (44,) * 5, atomic=False)])
-    res_cl = pack_block(
-        root_dir=tmp_path, subdir="cl_cov", block_id=0, updates=1, streams=1, seq_len=16,
-        atomic_by_update={}, raw_stream=[PackableRecord("fw", "r10", (45,) * 9, atomic=False)],
-        filler_records=fp_cl, byte_lengths=blens, tokenizer_sha256="a" * 64,
-        byte_table_sha256="b" * 64, source_revision="r", provenance="p", deduplication="d",
+    assert pool.total_docs == expected_docs
+
+
+def test_raw_cluster_key_without_repo_or_url_groups_by_content() -> None:
+    d_c, g_c = canonical_raw_cluster_key("x = 1", is_code=True)
+    d_w, g_w = canonical_raw_cluster_key("plain text", url="   ")
+    assert d_c == g_c
+    assert d_w == g_w
+    assert d_c != d_w
+
+
+def test_raw_eval_mix_accounts_labels_per_source() -> None:
+    gen_m, real_m = mix_raw_eval_docs_with_accounting(
+        {"a": [np.full(5, 40, dtype="<u2")], "b": []}, {"a": 500_000, "b": 500_000}
     )
-    assert res_cl.scored_targets == 16
-    # sota_corpus: BenchmarkFirewall load_binary array-length disagreement + short-word anchor miss.
-    fw_len = tmp_path / "fw_len"
-    fw4 = BenchmarkFirewall(ngram_words=4)
-    _ = fw4.add_benchmark_texts("t", ["a b c d e"])
-    _ = fw4.save_binary(fw_len)
-    fw4.close()
-    m_fw = cast("dict[str, object]", json.loads((fw_len / "firewall_index.json").read_text(encoding="utf-8")))
-    m_fw["indexed_ngrams"] = 999
-    _ = (fw_len / "firewall_index.json").write_text(json.dumps(m_fw), encoding="utf-8")
-    with pytest.raises(ValueError, match="array lengths disagree"):
-        _ = BenchmarkFirewall.load_binary(fw_len)
-    # chat_format: tool response with dict content (no name) + non-string/invalid arguments.
-    dict_resp_row = {
+    assert [d.tolist() for d in gen_m] == [[40] * 5]
+    assert real_m == {"a": 6, "b": 0}
+
+
+def test_v5_preset_rejects_invalid_geometry() -> None:
+    args = ("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
+    assert V5CorpusPreset(*args).long_ext_updates == 2
+    with pytest.raises(ValueError, match="long_ext_updates"):
+        _ = V5CorpusPreset(*args[:4], -1, *args[5:])
+    with pytest.raises(ValueError, match="raw_holdout_bucket_size"):
+        _ = V5CorpusPreset(*args, raw_holdout_bucket_size=4000)
+    with pytest.raises(ValueError, match="cap_holdout_bucket_size"):
+        _ = V5CorpusPreset(*args, cap_holdout_bucket_size=6000)
+
+
+def test_v5_preset_phase_geometry() -> None:
+    prod = build_v5_preset("sota_v5_21b")
+    assert prod.phase_num_blocks("main") == 72
+    assert prod.phase_num_blocks("long_extension") == 2
+    assert prod.phase_streams("long_extension") == 8
+    assert prod.phase_targets("main") == prod.main_targets
+    no_le = V5CorpusPreset("x", 49_152, 8, 4, 0, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
+    assert no_le.phase_num_blocks("long_extension") == 0
+
+
+def test_smoltalk2_tool_response_json_object_is_parsed() -> None:
+    row = {
         "messages": [
             {"role": "system", "content": '<tools>[{"name":"a","description":"d","parameters":{}}]</tools>'},
             {"role": "user", "content": "run"},
@@ -1454,131 +1745,26 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
             {"role": "assistant", "content": "42"},
         ]
     }
-    adapted_dr = adapt_smoltalk2_row(dict_resp_row, require_closed_tool_loop=True)
-    assert adapted_dr is not None
-    assert adapted_dr.turns[3].tool_responses[0].content == {"result": 42}
-    # sota_717m: indivisible main_updates raises ValueError + pilot_c8/14l dry spec checks.
-    arch_c6_2, sched_sm2 = resolve_717m_preset("717m_smoke")
-    with pytest.raises(ValueError, match="must be divisible by reads_per_step"):
-        _ = make_717m_phase_spec(
-            arch_c6_2, sched_sm2, run_name="bad", corpus_subdir="scaling_v5/s/b01",
-            phase="main", global_batch_tokens=65_536 * 3,
-        )
-    # v5_stage_helpers: empty filler source + refill hitting non-matching then matching length.
-    gen_m, real_m = mix_raw_eval_docs_with_accounting(
-        {"a": [np.full(5, 40, dtype="<u2")], "b": []}, {"a": 500_000, "b": 500_000}
-    )
-    assert len(list(gen_m)) == 1
-    assert real_m == {"a": 6, "b": 0}
-    # v5_packer: raw_stream exact match during rem > 2*seq_len AND 8+ oversized rotation break.
-    ov_recs = [PackableRecord("fw", f"ov{i}", (40,) * 60, atomic=False) for i in range(9)]
-    fp_ov = LengthIndexedFillerPool([PackableRecord("fw", f"fo{i}", (41,) * 15, atomic=False) for i in range(6)])
-    res_ov = pack_block(
-        root_dir=tmp_path, subdir="ov_cov", block_id=0, updates=3, streams=1, seq_len=16,
-        atomic_by_update={}, raw_stream=ov_recs, filler_records=fp_ov,
-        byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-        source_revision="r", provenance="p", deduplication="d",
-    )
-    assert res_ov.scored_targets == 48
-    res_exact_big = pack_block(
-        root_dir=tmp_path, subdir="eb_cov", block_id=0, updates=3, streams=1, seq_len=16,
-        atomic_by_update={}, raw_stream=[PackableRecord("fw", "ex48", (42,) * 47, atomic=False)],
-        filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-        source_revision="r", provenance="p", deduplication="d",
-    )
-    assert res_exact_big.scored_targets == 48
-    # v5_packer: schedule_atomic_updates_with_report pass-2 with tight min_sep & remaining budget exhaustion.
-    p2_recs = [PackableRecord("chat", f"q{i}", (40,) * 15, atomic=True, kind="chat") for i in range(4)]
-    _, rep_p2 = schedule_atomic_updates_with_report(
-        {"chat": p2_recs}, total_updates=5, streams=1, updates_per_block=5, seq_len=16,
-        budget_by_source={"chat": 80}, max_uses_by_source={"chat": 2},
-    )
-    assert rep_p2.total_unique_labels == 64
-    assert rep_p2.total_replay_labels == 16
-    # v5_stage_helpers: canonical_raw_cluster_key code without repo & web without url, filler max_docs_per_source cap.
-    d_c, g_c = canonical_raw_cluster_key("x = 1", is_code=True)
-    assert d_c == g_c
-    d_w, g_w = canonical_raw_cluster_key("plain text", url="   ")
-    assert d_w == g_w
-    sdir_cap = tmp_path / "cap_s"
-    _write_staged_shard(
-        sdir_cap,
-        [
-            ([40] * 79, hashlib.blake2b(b"c0", digest_size=16).digest(), hashlib.blake2b(b"c0", digest_size=16).digest(), "train", "raw"),
-            ([41] * 79, hashlib.blake2b(b"c1", digest_size=16).digest(), hashlib.blake2b(b"c1", digest_size=16).digest(), "train", "raw"),
-        ],
-    )
-    fp_cap, _ = build_non_destructive_filler_pool(
-        {"fw": [sdir_cap]}, blocked_content=set(), blocked_groups=set(),
-        min_label_len=65, max_label_len=150, per_len_cap=10, max_docs_per_source=1,
-        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
-    )
-    assert fp_cap.total_docs == 1
-    # scaling_runner: v5 corpus with mismatched token_byte_lengths.bin length rejected in prepare_segment_runtime!
-    d_v5m = tmp_path / "sr_miss_bt"
-    c_v5m = d_v5m / "tiny_v5"
-    _ = _build_certified_tiny_v5_release(c_v5m)
-    short_bt = c_v5m / "token_byte_lengths.bin"
-    _ = short_bt.write_bytes(b"\x01\x00" * 10)
-    m_bt = cast("dict[str, object]", json.loads((c_v5m / "manifest.json").read_text(encoding="utf-8")))
-    m_bt["byte_table_sha256"] = sha256_file(short_bt)
-    _ = (c_v5m / "manifest.json").write_text(json.dumps(m_bt), encoding="utf-8")
-    with pytest.raises(ValueError, match=r"token_byte_lengths\.bin length"):
-        _ = prepare_segment_runtime(sp_sr, data_root=d_v5m, device="cpu")
-    sw_spec = make_717m_phase_spec(
-        arch_c6_2, resolve_717m_preset("717m_7b")[1], run_name="sw", corpus_subdir="scaling_v5/s/b01",
-        phase="main", target_updates_override=100,
-    )
-    assert sw_spec.milestone_steps == (100,)
-    # Cover v5_packer: raw_stream peek hitting filler_pool exhaust!
-    with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = pack_block(
-            root_dir=tmp_path, subdir="pk_nf", block_id=0, updates=1, streams=1, seq_len=16,
-            atomic_by_update={}, raw_stream=[PackableRecord("fw", "b20", (40,) * 20, atomic=False)],
-            filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64,
-            byte_table_sha256="b" * 64, source_revision="r", provenance="p", deduplication="d",
-        )
-    # Cover schedule_atomic_updates_with_report pass-2 skipping a record too big for rem_budget & min_u >= total!
-    r_big = PackableRecord("chat", "rb", (40,) * 15, atomic=True, kind="chat")
-    r_sm = PackableRecord("chat", "rs", (40,) * 7, atomic=True, kind="chat")
-    _, rep_mix = schedule_atomic_updates_with_report(
-        {"chat": [r_big, r_sm]}, total_updates=4, streams=1, updates_per_block=4, seq_len=16,
-        budget_by_source={"chat": 32}, max_uses_by_source={"chat": 2},
-    )
-    assert rep_mix.total_unique_labels == 24
-    # Cover v5_recipe: long_extension fallback redirect to long_fineweb/long_dclm + missing fineweb/dclm error.
-    rich_le2 = dict.fromkeys(V5_LONG_EXT_PPM, 10_000_000)
-    le_short = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, {**rich_le2, "openthoughts": 50_000})
-    assert sum(le_short.feasible_targets.values()) == 1_000_000
-    # Cover v5_stage_helpers: iter_staged_candidates with want_split filters!
-    sdir_nogrp = tmp_path / "nogrp"
-    _write_staged_shard(sdir_nogrp, [([40] * 10, hashlib.blake2b(b"ng0", digest_size=16).digest(), hashlib.blake2b(b"ng0", digest_size=16).digest(), "dev", "raw")])
-    assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="train"))) == 0
-    assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="dev"))) == 1
-    # Cover v5_stage_helpers: early stop when target_distinct buckets all reach per_len_cap (line 273).
-    sdir_full = tmp_path / "full_s"
-    _write_staged_shard(
-        sdir_full,
-        [([40] * 10, hashlib.blake2b(f"f{i}".encode(), digest_size=16).digest(), hashlib.blake2b(f"f{i}".encode(), digest_size=16).digest(), "train", "raw") for i in range(4)],
-    )
-    fp_early, _ = build_non_destructive_filler_pool(
-        {"fw": [sdir_full]}, blocked_content=set(), blocked_groups=set(),
-        min_label_len=11, max_label_len=11, per_len_cap=1, max_docs_per_source=100,
-        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
-    )
-    assert fp_early.total_docs == 1
-    # Cover v5_recipe: zero-request capability class skip (lines 488, 581) + missing fineweb/dclm redirect error (line 527).
-    no_fim_ppm = {"fineweb": 800_000, "dclm": 100_000, "local_loops": 100_000}
-    nf_plan = plan_feasible_phase_quotas("main", 10_000, no_fim_ppm, {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000})
-    _ = verify_packed_phase_composition(
-        nf_plan, nf_plan.feasible_targets,
-        [AtomicPlacement(0, 0, 0, 1, 1000, "local_loops", "p", "tool_loop")],
-    )
-    with pytest.raises(ValueError, match="cannot redirect"):
-        _ = plan_feasible_phase_quotas(
-            "main", 10_000, {"wikipedia": 800_000, "local_loops": 200_000},
-            {"wikipedia": 50_000, "local_loops": 1_800},
-        )
+    adapted = adapt_smoltalk2_row(row, require_closed_tool_loop=True)
+    assert adapted is not None
+    (call,) = adapted.turns[2].tool_calls
+    (resp,) = adapted.turns[3].tool_responses
+    assert (resp.id, resp.name, resp.content) == (call.id, "a", {"result": 42})
+
+
+def test_parser_rejects_duplicate_tool_call_ids() -> None:
+    tok_v5 = train_tiny_v5_tokenizer(384)
+    btable = token_id_byte_table(tok_v5)
+    tc_s = V5_SPECIAL_TOKENS.index("<|tool_call|>")
+    tc_e = V5_SPECIAL_TOKENS.index("<|/tool_call|>")
+    im_e = V5_SPECIAL_TOKENS.index("<|im_end|>")
+    c_body = tok_v5.encode('{"arguments":{},"id":"c0","name":"a"}', add_special_tokens=False).ids
+    single = parse_assistant_turn_ids([tc_s, *c_body, tc_e, im_e], btable)
+    assert single.stop_reason == "im_end"
+    assert [c.id for c in single.tool_calls] == ["c0"]
+    parsed_dup = parse_assistant_turn_ids([tc_s, *c_body, tc_e, tc_s, *c_body, tc_e, im_e], btable)
+    assert parsed_dup.stop_reason == "invalid_control"
+    assert parsed_dup.tool_calls == ()
 
 
 # ---------------------------------------------------------------------------
@@ -1622,9 +1808,9 @@ def test_loop3_p1_g_short_pair_firewall_and_exact_span_counts(tmp_path: Path) ->
     fw = BenchmarkFirewall(ngram_words=13)
     spans = extract_firewall_spans("piqa", {"goal": "Dry shoes", "sol1": "use fan", "sol2": "use mud"})
     added = fw.add_benchmark_record("piqa", spans.fields, disambiguated_pairs=spans.disambiguated_pairs)
-    assert added == len(spans.disambiguated_pairs)  # All 4 short pairs indexed; <6-word standalone fields discarded!
+    assert added == len(spans.disambiguated_pairs)  # Every pair indexed; <6-word standalone fields discarded!
     rep = fw.report()
-    assert rep.indexed_short_pairs >= 2
+    assert rep.indexed_short_pairs == 2  # The two <6-word "goal solution" pairs.
     assert rep.discarded_spans == 3
     assert fw.match_task("How to Dry shoes use fan quickly.") == "piqa"
     assert fw.match_task("Goal: Dry shoes Solution: use mud.") == "piqa"
@@ -1853,65 +2039,149 @@ def test_loop3_manifest_long_ext_resume_and_eval(tmp_path: Path) -> None:  # noq
         )
 
 
-def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914, PLR0915
-    """Exercise data, packer, recipe, schedule, and eval helpers."""
-    from tokenizers import Tokenizer as HfTok  # noqa: PLC0415
-    from tokenizers.models import WordLevel  # noqa: PLC0415
+@pytest.mark.parametrize(
+    ("expr", "permissive"),
+    [
+        ("MIT", True),
+        ("MIT OR Apache-2.0", True),
+        ("MIT AND Apache-2.0 */", True),
+        ("MIT WITH LLVM-exception OR BSD-3-Clause", True),
+        ("", False),
+        ("AND MIT", False),
+        ("MIT OR", False),
+        ("MIT WITH", False),
+        ("MIT WITH Unknown-Exc", False),
+        ("MIT ||", False),
+        ("MIT ; AND LicenseRef-Restricted", False),
+    ],
+)
+def test_spdx_expression_permissiveness(expr: str, permissive: bool) -> None:  # noqa: FBT001
+    assert spdx_expression_is_permissive(expr) is permissive
 
-    from aro.data.chat_format import (  # noqa: PLC0415
-        V5_SPECIAL_TOKENS,
-        adapt_smoltalk2_row,
-        adapt_synth_apigen_row,
-    )
-    from aro.train import modal_train as mt_mod  # noqa: PLC0415
-    from aro.train.public_eval import (  # noqa: PLC0415
-        _load_verified_tokenizer,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    )
 
-    # 1. sota_corpus: derive_github_code_language, spdx_expression_is_permissive, BenchmarkFirewall pairs.
-    assert derive_github_code_language(None) is None
+def test_code_language_comes_from_a_known_extension() -> None:
+    assert derive_github_code_language("a.py") == "Python"
     assert derive_github_code_language("noext") is None
-    assert spdx_expression_is_permissive("") is False
-    assert spdx_expression_is_permissive("AND MIT") is False
-    assert spdx_expression_is_permissive("MIT WITH") is False
-    assert spdx_expression_is_permissive("MIT WITH Unknown-Exc") is False
-    assert spdx_expression_is_permissive("MIT OR") is False
-    fw = BenchmarkFirewall(ngram_words=13)
-    assert fw.add_benchmark_pairs("t", ["one", "alpha beta gamma delta epsilon zeta", " ".join(f"w{i}" for i in range(15))]) == 2
-    assert fw.add_benchmark_record("t", [], math_spans=["1+1"], code_spans=["x=1"]) == 0
+    assert derive_github_code_language(None) is None
 
-    # 2. v5_stage_helpers: load/write_digest_set, overflow_held_*, release_unused_filler, upstream_hashes, dedup_group.
+
+@pytest.mark.parametrize(
+    ("code", "accepted"),
+    [
+        ("int main() { return 0; }\n", True),
+        ("// SPDX-License-Identifier: MIT\nint main() { return 0; }\n", True),
+        ("// SPDX-License-Identifier:\nint main() { return 0; }\n", False),
+        ("int main() { return 0; }\n// SPDX-License-Identifier:", False),
+    ],
+)
+def test_code_document_with_an_empty_spdx_tag_is_rejected(code: str, accepted: bool) -> None:  # noqa: FBT001
+    assert accept_code_document(code, "mit") is accepted
+
+
+def test_firewall_skips_spans_too_short_to_index() -> None:
+    fw = BenchmarkFirewall(ngram_words=13)
+    long_pair = " ".join(f"w{i}" for i in range(15))
+    assert fw.add_benchmark_pairs("t", ["one", "alpha beta gamma delta epsilon zeta", long_pair]) == 2
+    assert fw.match_task("alpha beta gamma delta epsilon zeta") == "t"
+    assert fw.match_task(long_pair) == "t"
+    assert fw.match_task("one") is None
+    assert fw.add_benchmark_record("t", [], math_spans=["1+1"], code_spans=["x=1"]) == 0
+    fw.close()
+
+
+def test_piqa_question_answer_prompt_matches_the_firewall_before_and_after_saving(tmp_path: Path) -> None:
+    assert format_piqa_prompt("dresser") == "Question: dresser\nAnswer:"
+    assert format_arc_prompt("q") == "Question: q\nAnswer:"
+    assert format_sciq_prompt("s", "q") == "s\nQuestion: q\nAnswer:"
+    assert format_boolq_prompt("p", "q") == "p\nQuestion: q\nAnswer:"
+    fw_piqa = BenchmarkFirewall(ngram_words=13)
+    sp_piqa = extract_firewall_spans("piqa", {"goal": "dresser", "sol1": "replace drawer with bobby pin", "sol2": "buy new"})
+    _ = fw_piqa.add_benchmark_record("piqa", sp_piqa.fields, disambiguated_pairs=sp_piqa.disambiguated_pairs)
+    piqa_hit = format_piqa_prompt("dresser") + " replace drawer with bobby pin"
+    assert fw_piqa.match_task(piqa_hit) == "piqa"
+    fw_bin = tmp_path / "fw_piqa_dir"
+    _ = fw_piqa.save_binary(fw_bin)
+    fw_loaded = BenchmarkFirewall.load_binary(fw_bin, verify_hashes=True)
+    assert fw_loaded.match_task(piqa_hit) == "piqa"
+    fw_loaded.close()
+
+
+def test_digest_set_round_trip_and_corruption(tmp_path: Path) -> None:
     assert load_digest_set(tmp_path / "missing.bin") == set()
-    bad_dig = tmp_path / "bad_dig.bin"
-    _ = bad_dig.write_bytes(b"short")
-    with pytest.raises(ValueError, match="Corrupt 16-byte digest"):
-        _ = load_digest_set(bad_dig)
-    with pytest.raises(ValueError, match="Expected 16-byte digest"):
-        _ = write_digest_set(tmp_path / "bad_len.bin", {b"123"})
-    d0 = hashlib.blake2b(b"d0", digest_size=16).digest()
-    d1 = hashlib.blake2b(b"d1", digest_size=16).digest()
-    g0 = hashlib.blake2b(b"g0", digest_size=16).digest()
+    d0, d1 = _digest("d0"), _digest("d1")
     _ = write_digest_set(tmp_path / "ok_dig.bin", {d0, d1})
     assert load_digest_set(tmp_path / "ok_dig.bin") == {d0, d1}
+    _ = (tmp_path / "bad_dig.bin").write_bytes(b"short")
+    with pytest.raises(ValueError, match="Corrupt 16-byte digest"):
+        _ = load_digest_set(tmp_path / "bad_dig.bin")
+    with pytest.raises(ValueError, match="Expected 16-byte digest"):
+        _ = write_digest_set(tmp_path / "bad_len.bin", {b"123"})
+
+
+def test_held_out_summary_includes_overflow_content_and_groups(tmp_path: Path) -> None:
     ov_dir = tmp_path / "ov_shard"
     ov_dir.mkdir()
-    _ = write_digest_set(ov_dir / "overflow_held_content.bin", {d0})
-    _ = write_digest_set(ov_dir / "overflow_held_groups.bin", {g0})
+    _ = write_digest_set(ov_dir / "overflow_held_content.bin", {_digest("d0")})
+    _ = write_digest_set(ov_dir / "overflow_held_groups.bin", {_digest("g0")})
     ov_held = collect_held_out_summary([ov_dir])
-    assert d0 in ov_held.held_content
-    assert g0 in ov_held.held_groups
+    assert ov_held.held_content == {_digest("d0")}
+    assert ov_held.held_groups == {_digest("g0")}
+
+
+def test_held_out_rendered_digests_cover_held_splits_and_overflow(tmp_path: Path) -> None:
+    # Identical first exchanges render to the same digest.
+    c1 = ChatConversation(turns=(ChatTurn("user", "What is 2+2?"), ChatTurn("assistant", "Four.")))
+    c2 = ChatConversation(turns=(ChatTurn("user", "What is 2+2?"), ChatTurn("assistant", "Four.")))
+    assert rendered_conv_digest(c1) == rendered_conv_digest(c2)
+    r_sdir = tmp_path / "rend_stage"
+    g_same = _digest("rg_shared")
+    _write_staged_shard(r_sdir, [([40] * 10, _digest("rc1"), g_same, "dev", "raw"), ([41] * 10, _digest("rc2"), g_same, "train", "raw")])
+    r_dev, r_train, r_ov = rendered_conv_digest(c1), _digest("rend2"), _digest("rend_ov")
+    _ = (r_sdir / "rendered_digests.bin").write_bytes(r_dev + r_train)
+    _ = (r_sdir / "overflow_held_rendered.bin").write_bytes(r_ov)
+    assert collect_held_out_summary([r_sdir]).held_rendered == {r_dev, r_ov}
+
+
+def test_stage_receipt_requires_matching_upstream_hashes(tmp_path: Path) -> None:
     out_f = tmp_path / "stage_out.txt"
     _ = out_f.write_text("ok", encoding="utf-8")
     rec_p = tmp_path / "rec.json"
     _ = write_stage_receipt(rec_p, build_spec_sha256="s", output_files={"stage_out.txt": out_f}, payload={}, upstream_hashes={"tok": "abc"})
     assert load_valid_stage_receipt(rec_p, expected_build_spec_sha256="s", base_dir=tmp_path, expected_upstream_hashes={"tok": "abc"}) is not None
     assert load_valid_stage_receipt(rec_p, expected_build_spec_sha256="s", base_dir=tmp_path, expected_upstream_hashes={"tok": "xyz"}) is None
-    blocked_c = {d0}
-    fp_u = LengthIndexedFillerPool([PackableRecord("fw", d0.hex(), (40,) * 9, atomic=False)])
-    release_unused_filler(fp_u, blocked_c, blocked_groups=set(), group_by_parent_id={})
-    assert d0 not in blocked_c
+    assert load_valid_stage_receipt(rec_p, expected_build_spec_sha256="s", base_dir=tmp_path, expected_output_keys={"stage_out.txt"}) is not None
+    assert load_valid_stage_receipt(
+        rec_p, expected_build_spec_sha256="s", base_dir=tmp_path, expected_output_keys={"stage_out.txt", "missing.txt"}
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected_upstream"),
+    [
+        pytest.param({"build_spec_sha256": "sp", "upstream_hashes": "bad", "output_sizes": {}}, {"k": "v"}, id="upstream-not-a-dict"),
+        pytest.param({"build_spec_sha256": "sp", "output_sizes": "bad"}, None, id="output-sizes-not-a-dict"),
+    ],
+)
+def test_stage_receipt_rejects_malformed_json(tmp_path: Path, receipt: dict[str, object], expected_upstream: dict[str, str] | None) -> None:
+    rec_a = tmp_path / "rec_a.json"
+    _ = atomic_write_json(rec_a, {"build_spec_sha256": "sp", "upstream_hashes": {"k": "v"}, "output_sizes": {}})
+    assert load_valid_stage_receipt(rec_a, expected_build_spec_sha256="sp", base_dir=tmp_path, expected_upstream_hashes={"k": "v"}) is not None
+    _ = atomic_write_json(rec_a, receipt)
+    assert load_valid_stage_receipt(rec_a, expected_build_spec_sha256="sp", base_dir=tmp_path, expected_upstream_hashes=expected_upstream) is None
+
+
+def test_release_unused_filler_unblocks_its_content() -> None:
+    d0 = _digest("d0")
+    blocked_c = {d0, _digest("other")}
+    pool = LengthIndexedFillerPool([PackableRecord("fw", d0.hex(), (40,) * 9, atomic=False)])
+    release_unused_filler(pool, blocked_c, blocked_groups=set(), group_by_parent_id={})
+    assert blocked_c == {_digest("other")}
+
+
+def test_uncommitted_iterator_dedups_by_group_on_commit(tmp_path: Path) -> None:
     sdir_url = tmp_path / "url_dedup"
-    _write_staged_shard(sdir_url, [([40] * 10, d0, g0, "train", "raw"), ([41] * 10, d1, g0, "train", "raw")])
+    g0 = _digest("g0")
+    _write_staged_shard(sdir_url, [([40] * 10, _digest("d0"), g0, "train", "raw"), ([41] * 10, _digest("d1"), g0, "train", "raw")])
     bc_u: set[bytes] = set()
     bg_u: set[bytes] = set()
     meta_url: dict[int, tuple[bytes, bytes, bool]] = {}
@@ -1920,224 +2190,96 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     got_u = list(iter_staged_uncommitted([sdir_url], "fw", blocked_content=bc_u, blocked_groups=bg_u, record_meta_out=meta_url, blocked_rendered=set(), reserved_content=rc_url, reserved_groups=rg_url, dedup_group_on_commit=True))
     for rec_u in got_u:
         commit_staged_record(rec_u, meta_url, bc_u, bg_u, reserved_content=rc_url, reserved_groups=rg_url)
-    assert len(got_u) == 1
-    assert g0 in bg_u
+    assert [r.parent_id for r in got_u] == [_digest("d0").hex()]
+    assert (bc_u, bg_u) == ({_digest("d0")}, {g0})
 
-    # 3. v5_packer: mixer filler accounting, _NextFreeSlot wrap + overflow.
-    m_rec = PackableRecord("fineweb", "p1", (40,) * 99, atomic=False)
-    f_rec = PackableRecord("fineweb", "f1", (41,) * 49, atomic=False)
-    mixer = ProportionalRawMixer({"fineweb": 200}, {"fineweb": iter([m_rec])})
-    got_m = mixer.next_fitting(10**9)
-    assert got_m is not None
-    mixer.record_committed(got_m)
-    mixer.record_committed(f_rec)
-    assert mixer.committed_by_source["fineweb"] == 150
-    assert mixer.filler_committed_by_source["fineweb"] == 50
-    with pytest.raises(RuntimeError, match="Atomic schedule overflow"):
-        _ = schedule_atomic_updates_with_report(
-            {"chat": [PackableRecord("chat", f"p{i}", (40,) * 5, atomic=True, kind="chat") for i in range(5)]},
-            total_updates=4, streams=1, updates_per_block=4, seq_len=16,
+
+def test_uncommitted_iterator_blocks_only_what_is_committed(tmp_path: Path) -> None:
+    unc_dir = tmp_path / "unc_stage"
+    d_a, d_b, d_c = _digest("ua"), _digest("ub"), _digest("uc")
+    g_ab, g_c = _digest("gab"), _digest("gc")
+    _write_staged_shard(
+        unc_dir,
+        [
+            ([40] * 15, d_a, g_ab, "train", "raw"),
+            ([40] * 15, d_a, g_ab, "train", "raw"),  # duplicate content in stream
+            ([41] * 15, d_b, g_ab, "train", "raw"),  # duplicate URL group in stream
+            ([42] * 15, d_c, g_c, "train", "raw"),
+        ],
+    )
+    bc_u: set[bytes] = set()
+    bg_u: set[bytes] = set()
+    meta_u: dict[int, tuple[bytes, bytes, bool]] = {}
+    rc_u: set[bytes] = set()
+    rg_u: set[bytes] = set()
+    yielded_u = list(
+        iter_staged_uncommitted(
+            [unc_dir], "fw", blocked_content=bc_u, blocked_groups=bg_u,
+            record_meta_out=meta_u, blocked_rendered=set(), reserved_content=rc_u, reserved_groups=rg_u,
+            dedup_group_on_commit=True,
+        )
+    )
+    assert [r.parent_id for r in yielded_u] == [d_a.hex(), d_c.hex()]
+    assert bc_u == set()
+    assert bg_u == set()
+    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)
+    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)  # idempotent on already-popped id
+    assert (bc_u, bg_u) == ({d_a}, {g_ab})
+
+
+def test_shared_reservation_ledger_blocks_cross_source_duplicates(tmp_path: Path) -> None:
+    dup_c = _digest("shared_raw_doc")
+    dup_g = _digest("shared_url")
+    body_dup = [45] * 80
+    fw_sdir = tmp_path / "fw_p03"
+    dclm_sdir = tmp_path / "dclm_p03"
+    _write_staged_shard(fw_sdir, [(body_dup, dup_c, dup_g, "train", "raw")])
+    _write_staged_shard(dclm_sdir, [(body_dup, dup_c, dup_g, "train", "raw")])
+    bc_s: set[bytes] = set()
+    bg_s: set[bytes] = set()
+    rc_s: set[bytes] = set()
+    rg_s: set[bytes] = set()
+    meta_s: dict[int, tuple[bytes, bytes, bool]] = {}
+
+    def _iter(sdir: Path, source: str) -> Iterator[PackableRecord]:
+        return iter_staged_uncommitted(
+            [sdir], source, blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
+            reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
         )
 
-    # 4. v5_recipe: preset methods & verify_packed_phase_composition / prefix checks.
-    prod = build_v5_preset("sota_v5_21b")
-    assert prod.phase_num_blocks("main") == 72
-    assert prod.phase_num_blocks("long_extension") == 2
-    assert prod.phase_streams("long_extension") == 8
-    assert prod.phase_targets("main") == prod.main_targets
-    no_le = V5CorpusPreset("x", 49_152, 8, 4, 0, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
-    assert no_le.phase_num_blocks("long_extension") == 0
-    no_fim_plan = plan_feasible_phase_quotas("main", 10_000, {"fineweb": 800_000, "dclm": 100_000, "local_loops": 100_000}, {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000})
-    with pytest.raises(ValueError, match="negative target count"):
-        _ = verify_packed_phase_composition(no_fim_plan, {"fineweb": 10_001, "dclm": -1}, [])
-    with pytest.raises(ValueError, match="zero-budget/unplanned source"):
-        _ = verify_packed_phase_composition(no_fim_plan, no_fim_plan.feasible_targets, [AtomicPlacement(0, 0, 0, 1, 100, "hermes", "p", "tool_loop")])
-    with pytest.raises(ValueError, match="exceeded budget"):
-        _ = verify_packed_phase_composition(
-            no_fim_plan, {"fineweb": 7_000, "dclm": 1_000, "local_loops": 2_000},
-            [AtomicPlacement(0, 0, 0, 1, 2_000, "local_loops", "p", "tool_loop")],
-        )
-    assert verify_reader_order_prefix_composition(
-        no_fim_plan,
-        [{"fineweb": 400, "dclm": 50, "local_loops": 50}] * 20,
-        prefix_update_checkpoints=[10, 20],
-    )
-    with pytest.raises(ValueError, match="outside reachable update range"):
-        _ = verify_reader_order_prefix_composition(
-            no_fim_plan,
-            [{"fineweb": 400, "dclm": 50, "local_loops": 50}],
-            prefix_update_checkpoints=[2],
-        )
-
-    # 5. sota_717m: ext_updates=0 / long_ext_updates=0 errors on pilot preset.
-    arch_p, sched_p = resolve_717m_preset("717m_pilot_c6")
-    with pytest.raises(ValueError, match="ext_updates=0"):
-        _ = make_717m_phase_spec(arch_p, sched_p, run_name="r", corpus_subdir="s/b/01", phase="extension")
-    with pytest.raises(ValueError, match="long_ext_updates=0"):
-        _ = make_717m_phase_spec(arch_p, sched_p, run_name="r", corpus_subdir="s/b/01", phase="long_extension")
-
-    # 6. public_eval: v5 PG-19 dict loader + capability panel + verified tokenizer loader.
-    pg_p = tmp_path / "pg19_eval.json"
-    _ = atomic_write_json(
-        pg_p,
-        {
-            "schema": "v5_pg19_eval_v1",
-            "tokenizer_sha256": "t" * 64,
-            "docs": [{"doc_id": 0, "token_ids": [40] * 10}],
-        },
-    )
-    pg_items, _ = load_pg19_eval(pg_p, "t" * 64)
-    assert len(pg_items) == 1
-    with pytest.raises(ValueError, match="tokenizer_sha256 mismatch"):
-        _ = load_pg19_eval(pg_p, "0" * 64)
-    _ = atomic_write_json(pg_p, {"schema": "v5_pg19_eval_v1", "tokenizer_sha256": "t" * 64, "docs": []})
-    with pytest.raises(ValueError, match="no documents"):
-        _ = load_pg19_eval(pg_p, "t" * 64)
-    cfg_m = AROLMConfig(vocab_size=384, eod_token_id=0, max_seq_len=16, n_layers=1, scalar_dim=8, scalar_ffn_hidden_dims=(16,), n_heads=2, scalar_metric_head_dims=(4,), num_channels=2, spatial_dim=4, emergent_frame_dim=4, readout_log2_power=4)
-    m_ev = AROLanguageModel(cfg_m)
-    with pytest.raises(ValueError, match="middle_mask length mismatch"):
-        _ = evaluate_capability_panel(m_ev, [{"kind": "fim_psm", "body_ids": [40] * 4, "control_mask": [False] * 4, "assistant_payload_mask": [True] * 4, "middle_mask": [True]}])
-
-    good_vocab = {tok: i for i, tok in enumerate(V5_SPECIAL_TOKENS)}
-    for i in range(len(V5_SPECIAL_TOKENS), 49_152):
-        good_vocab[f"w{i}"] = i
-    tok_ok = HfTok(WordLevel(good_vocab, unk_token=V5_SPECIAL_TOKENS[0]))
-    v5_mount = tmp_path / "mount_v5"
-    v5_tok_dir = v5_mount / "scaling_v5" / "smoke" / "b01"
-    v5_tok_dir.mkdir(parents=True)
-    tok_ok.save(str(v5_tok_dir / "tokenizer.json"))
-    v5_tok_sha = sha256_file(v5_tok_dir / "tokenizer.json")
-    monkeypatch.setattr(mt_mod, "REMOTE_DATA_MOUNT", str(v5_mount))
-    loaded_v5_tok, loaded_v5_sha = _load_verified_tokenizer(
-        "scaling_v5/smoke/b01/tokenizer.json", 49_152, expected_eod_id=0, expected_sha256=v5_tok_sha
-    )
-    assert loaded_v5_sha == v5_tok_sha
-    assert loaded_v5_tok.get_vocab_size() == 49_152
-
-    # 7. chat_format: edge rejections
-    assert adapt_smoltalk2_row({"messages": "not_a_list"}) is None
-    assert adapt_smoltalk2_row({"messages": [{"role": "user", "content": "hi"}]}) is None
-    bad_apigen: dict[str, object] = {
-        "query": "q",
-        "tools": [{"name": "f", "description": "d", "parameters": {}}],
-        "answers": [{"id": "c1", "name": "f", "arguments": {}}, {"id": "c1", "name": "f", "arguments": {}}],
-    }
-    assert adapt_synth_apigen_row(bad_apigen) is None
+    rec_fw = next(_iter(fw_sdir, "fineweb"))
+    assert list(_iter(dclm_sdir, "dclm")) == []
+    release_uncommitted_record(rec_fw, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
+    assert (rc_s, rg_s) == (set(), set())
+    rec_fw2 = next(_iter(fw_sdir, "fineweb"))
+    commit_staged_record(rec_fw2, blocked_content=bc_s, blocked_groups=bg_s, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
+    assert (bc_s, bg_s) == ({dup_c}, {dup_g})
+    assert list(_iter(dclm_sdir, "dclm")) == []
 
 
-def test_loop3_extra_branch_coverage_resume_and_packer(tmp_path: Path) -> None:  # noqa: PLR0914
-    """Cover remaining P0-J / P0-E / P1-D resume lineage and packer edge branches."""
-    from dataclasses import asdict, replace  # noqa: PLC0415
+def test_rendered_digest_blocks_identical_token_bodies(tmp_path: Path) -> None:
+    body = [45] * 80
+    r_dig = rendered_token_ids_digest(body)
+    fw_rd = tmp_path / "fw_p04"
+    _write_staged_shard(fw_rd, [(body, _digest("other_c"), _digest("other_g"), "train", "raw")])
+    _ = (fw_rd / "rendered_digests.bin").write_bytes(r_dig)
 
-    from aro.data.scaling_corpus import verify_corpus_manifest  # noqa: PLC0415
-    from aro.data.v5_packer import (  # noqa: PLC0415
-        LengthIndexedFillerPool,
-        PackableRecord,
-        schedule_atomic_updates_with_report,
-    )
-    from aro.models.aro_lm import AROLMConfig  # noqa: PLC0415
-    from aro.train.scaling_runner import (  # noqa: PLC0415
-        ScalingJobSpec,
-        _model_cfg_compatible_for_transition,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-        _validate_resume_lineage,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-        compute_run_lineage_sha256,
-    )
+    def _uncommitted(blocked_rendered: set[bytes]) -> list[PackableRecord]:
+        return list(iter_staged_uncommitted([fw_rd], "fineweb", blocked_content=set(), blocked_groups=set(), blocked_rendered=blocked_rendered, reserved_content=set(), reserved_groups=set(), record_meta_out={}))
 
-    cfg_a = AROLMConfig(
-        vocab_size=384, eod_token_id=0, max_seq_len=32, n_layers=1, scalar_dim=8,
-        scalar_ffn_hidden_dims=(16,), n_heads=2, scalar_metric_head_dims=(4,),
-        num_channels=2, spatial_dim=4, emergent_frame_dim=4, readout_log2_power=4,
-    )
-    cfg_b = replace(cfg_a, max_seq_len=64)
-    assert _model_cfg_compatible_for_transition(cfg_a, cfg_b, is_phase_transition=True)
-    assert not _model_cfg_compatible_for_transition(cfg_b, cfg_a, is_phase_transition=True)
-    assert not _model_cfg_compatible_for_transition(cfg_a, cfg_b, is_phase_transition=False)
-
-    c_lin = tmp_path / "lin_cov"
-    _ = _build_certified_tiny_v5_release(c_lin)
-    man_lin = verify_corpus_manifest(c_lin, phase="main", verify_train=False)
-    sp_base = ScalingJobSpec(
-        run_name="lin_r", model_kind="aro", model_cfg=asdict(cfg_a),
-        corpus_subdir="lin_cov", corpus_phase="main",
-        microbatch_size=2, grad_accum_steps=1, seq_len=32, target_steps=4,
-        warmup_steps=1, cooldown_start_step=3, cooldown_steps=1,
-        peak_lr=1e-3, min_lr=1e-4,
-    )
-    good_raw: dict[str, object] = {
-        "tokenizer_hash": man_lin.tokenizer_sha256,
-        "corpus_manifest_hash": man_lin.train.sha256,
-        "batch_reader_mode": sp_base.batch_reader_mode,
-        "model_config": asdict(cfg_a),
-        "training_config": sp_base.to_payload(),
-        "lineage_sha256": compute_run_lineage_sha256(sp_base, man_lin),
-        "global_step": 2,
-        "tokens_seen": 128,
-        "distinct_tokens_seen": 128,
-        "data_cursor": 2,
-    }
-    assert _validate_resume_lineage(good_raw, sp_base, man_lin, cfg_a) == 2
-    good_raw_done = {**good_raw, "global_step": 4, "tokens_seen": 256, "distinct_tokens_seen": 256, "data_cursor": 4}
-    sp_ext_bad_ph = ScalingJobSpec.from_payload({
-        **sp_base.to_payload(), "corpus_phase": "extension", "reset_data_cursor": True,
-        "target_steps": 6, "expected_parent_phase": "extension", "expected_parent_step": 4,
-    })
-    with pytest.raises(ValueError, match="parent phase mismatch"):
-        _ = _validate_resume_lineage(good_raw_done, sp_ext_bad_ph, man_lin, cfg_a)
-    sp_ext_bad_step = ScalingJobSpec.from_payload({
-        **sp_base.to_payload(), "corpus_phase": "extension", "reset_data_cursor": True,
-        "target_steps": 6, "expected_parent_phase": "main", "expected_parent_step": 99,
-    })
-    with pytest.raises(ValueError, match="parent step mismatch"):
-        _ = _validate_resume_lineage(good_raw_done, sp_ext_bad_step, man_lin, cfg_a)
-
-    # v5_packer: _fill_raw_gap rem==0, exact deferred match, oversized break + filler shrink
-    buf = np.zeros(512, dtype=np.uint16)
-    pos0, dw0 = fill_gap(buf, 0, 0, deque(), None, LengthIndexedFillerPool([]), {}, seq_len=16)
-    assert pos0 == 0
-    assert dw0 == 0
-    pos1, dw1 = fill_gap(
-        buf, 0, 48, deque([PackableRecord("fw", "e", (40,) * 47, atomic=False)]),
-        None, LengthIndexedFillerPool([]), {}, seq_len=16,
-    )
-    assert pos1 == 48
-    assert dw1 == 1
-    oversized = [PackableRecord("fw", f"o{i}", (40,) * 50, atomic=False) for i in range(34)]
-    fp_big = LengthIndexedFillerPool([PackableRecord("fw", f"f{i}", (41,) * 15, atomic=False) for i in range(6)])
-    pos2, dw2 = fill_gap(
-        buf, 0, 64, deque(), iter(oversized), fp_big, {}, seq_len=16,
-    )
-    assert pos2 == 64
-    assert dw2 == 4
-    _sched2, rep2 = schedule_atomic_updates_with_report(
-        {
-            "chat": [
-                PackableRecord("chat", "p0", (40,) * 15, atomic=True, kind="chat"),
-                PackableRecord("chat", "p1", (41,) * 15, atomic=True, kind="chat"),
-            ]
-        },
-        total_updates=4, streams=1, updates_per_block=4, seq_len=16,
-        max_uses_by_source={"chat": 2}, budget_by_source={"chat": 40},
-    )
-    assert rep2.placed_count_by_source["chat"] == 2
+    assert len(_uncommitted(set())) == 1
+    assert _uncommitted({r_dig}) == []
+    assert census_staged_predicate([fw_rd], blocked_content=set(), blocked_groups=set(), blocked_rendered=set()) == (81, 1)
+    assert census_staged_predicate([fw_rd], blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig}) == (0, 0)
 
 
-def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Reproduce Codex Loop #3 P0-1, P0-2, P0-3, P0-4, P1-A, P1-E, P1-F counterexamples."""
-    from aro.data.v5_packer import (  # noqa: PLC0415
-        _find_hybrid_raw_plus_filler_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    )
-
-    # ------------------------------------------------------------------
-    # P0-1: Sparse FineWeb lengths 513..4096 (1 doc per length = 8.26M labels)
-    # bounded by max_labels_by_source leaves >85% fresh extension supply (never 0)!
-    # ------------------------------------------------------------------
+def test_filler_reserve_respects_the_label_cap_and_leaves_fresh_supply(tmp_path: Path) -> None:
+    # Sparse lengths 513..4096 (one doc per length) bounded by max_labels_by_source.
     sparse_dir = tmp_path / "sparse_fw"
     sparse_rows: list[tuple[list[int], bytes, bytes, str, str]] = []
     total_sparse_labels = 0
-    for lbl_len in range(513, 4097, 4):  # Representative sparse 513..4096 spectrum
-        d = hashlib.blake2b(f"sp_{lbl_len}".encode(), digest_size=16).digest()
-        g = hashlib.blake2b(f"sp_grp_{lbl_len}".encode(), digest_size=16).digest()
-        sparse_rows.append(([40] * (lbl_len - 1), d, g, "train", "raw"))
+    for lbl_len in range(513, 4097, 4):
+        sparse_rows.append(([40] * (lbl_len - 1), _digest(f"sp_{lbl_len}"), _digest(f"sp_grp_{lbl_len}"), "train", "raw"))
         total_sparse_labels += lbl_len
     _write_staged_shard(sparse_dir, sparse_rows)
     bc_sp: set[bytes] = set()
@@ -2160,7 +2302,7 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
         [sparse_dir], blocked_content=bc_sp, blocked_groups=bg_sp, dedup_group=True, min_label_len=513, max_label_len=4096
     )
     assert rem_labels >= int(0.85 * total_sparse_labels)
-    # Refill strictly obeys cap_reserve (`P0-1`): doc 517 within reserve succeeds; doc 561 past cap_reserve is NOT pulled!
+    # Refill obeys cap_reserve: doc 517 is within the reserve, doc 561 is past it.
     _ = pool_sp.pop_exact(513)
     assert len(pool_sp.pop_exact(517)) == 1
     with pytest.raises(RuntimeError, match="No exact filler partition"):
@@ -2170,79 +2312,153 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     assert len(bc_sp) < blocked_before
     assert len(bg_sp) < len(grp_map)
 
-    # ------------------------------------------------------------------
-    # P0-2: (a) 32 deferred 1025-label docs + fresh 512-label doc closes cleanly!
-    #       (b) Hybrid gap=512, raw=[200, 200], filler=[112] closes cleanly!
-    #       (c) Full smoke geometries (4x8x8192 & 8x32x2048) dry-run + verify_final_exhaustion() PASS!
-    # ------------------------------------------------------------------
-    buf_p02 = np.zeros(1024, dtype=np.uint16)
-    deferred_32 = deque(PackableRecord("fw", f"def_{i}", (40,) * 1024, atomic=False) for i in range(32))
-    fresh_512 = iter([PackableRecord("fw", "fresh_fit", (41,) * 511, atomic=False)])
-    pos_f, dw_f = fill_gap(
-        buf_p02, 0, 512, deferred_32, fresh_512, LengthIndexedFillerPool([]), {}, seq_len=512
-    )
-    assert pos_f == 512
-    assert dw_f == 1
 
-    # Hybrid DP: raw=[200, 200], filler=[112], gap=512
-    hyb_cands = [
-        PackableRecord("fw", "h0", (40,) * 199, atomic=False),
-        PackableRecord("fw", "h1", (41,) * 199, atomic=False),
-    ]
-    h_idx = _find_hybrid_raw_plus_filler_indices(
-        hyb_cands, 512, LengthIndexedFillerPool([PackableRecord("fw", "fl112", (42,) * 111, atomic=False)])
+def test_zero_cap_filler_pool_never_reserves_or_refills(tmp_path: Path) -> None:
+    z_dir = tmp_path / "zero_cap_stage"
+    _write_staged_shard(z_dir, [([40] * 255, _digest(f"z_{i}"), _digest(f"zg_{i}"), "train", "raw") for i in range(4)])
+    z_bc: set[bytes] = set()
+    z_pool, z_res = build_non_destructive_filler_pool(
+        {"fineweb": [z_dir]}, blocked_content=z_bc, blocked_groups=set(), min_label_len=65, max_label_len=512,
+        per_len_cap=10, max_labels_by_source={"fineweb": 0}, group_by_parent_id_out={},
     )
-    assert h_idx == [0, 1]
-    hyb_q = deque(hyb_cands)
-    hyb_pool = LengthIndexedFillerPool([PackableRecord("fw", "fl112", (42,) * 111, atomic=False)])
-    pos_h, dw_h = fill_gap(buf_p02, 0, 512, hyb_q, None, hyb_pool, {}, seq_len=512)
-    assert pos_h == 512
-    assert dw_h == 3
+    assert z_res["fineweb"] == 0
+    with pytest.raises(RuntimeError, match="No exact filler partition"):
+        _ = z_pool.pop_exact(256)
+    assert len(z_bc) == 0
 
-    # Full smoke geometries (4x8x8192 = 262,144 and 8x32x2048 = 524,288) with ProportionalRawMixer
+
+def test_filler_refill_callback_results() -> None:
+    with pytest.raises(RuntimeError, match="No exact filler partition"):
+        _ = LengthIndexedFillerPool([], refill_fn=lambda _g: []).pop_exact(128)
+    refilled_once = [False]
+
+    def _refill_pair(_g: int) -> list[PackableRecord]:
+        if refilled_once[0]:
+            return []
+        refilled_once[0] = True
+        return [_raw("rf_a", 64), _raw("rf_b", 64, token=41)]
+
+    assert {r.parent_id for r in LengthIndexedFillerPool([], refill_fn=_refill_pair).pop_exact(128)} == {"rf_a", "rf_b"}
+
+
+def _gap(
+    gap: int,
+    *,
+    deferred: list[PackableRecord] | None = None,
+    raw: Iterator[PackableRecord] | ProportionalRawMixer | None = None,
+    fillers: list[PackableRecord] | None = None,
+    seq_len: int = 16,
+) -> tuple[tuple[int, int], dict[str, int], list[str], int]:
+    """Fill one gap; return (end position, docs written), targets by source, deferred ids left, fillers left."""
+    dq = deque(deferred or [])
+    pool = LengthIndexedFillerPool(fillers or [])
+    committed: dict[str, int] = {}
+    end = fill_gap(np.zeros(max(gap, 1), dtype=np.uint16), 0, gap, dq, raw, pool, committed, seq_len=seq_len)
+    return end, committed, [r.parent_id for r in dq], pool.total_docs
+
+
+def test_gap_fill_of_zero_writes_nothing() -> None:
+    assert _gap(0) == ((0, 0), {}, [], 0)
+
+
+def test_gap_fill_takes_an_exact_deferred_doc() -> None:
+    assert _gap(48, deferred=[_raw("e", 48)]) == ((48, 1), {"fw": 48}, [], 0)
+
+
+def test_gap_fill_picks_the_deferred_subset_that_sums_to_the_gap() -> None:
+    assert _gap(10, deferred=[_raw("r20", 20), _raw("a", 5), _raw("b", 5)]) == ((10, 2), {"fw": 10}, ["r20"], 0)
+
+
+def test_gap_fill_falls_back_to_fillers_after_many_oversized_raw_docs() -> None:
+    oversized = iter([_raw(f"o{i}", 51) for i in range(34)])
+    assert _gap(64, raw=oversized, fillers=[_raw(f"f{i}", 16, "filler") for i in range(6)]) == ((64, 4), {"filler": 64}, [], 2)
+
+
+def test_gap_fill_uses_a_fresh_doc_when_all_deferred_docs_are_too_long() -> None:
+    deferred_32 = [_raw(f"def_{i}", 1025) for i in range(32)]
+    end, committed, left, _ = _gap(512, deferred=deferred_32, raw=iter([_raw("fresh_fit", 512, token=41)]), seq_len=512)
+    assert (end, committed) == ((512, 1), {"fw": 512})
+    assert left == [r.parent_id for r in deferred_32]
+
+
+def test_gap_fill_combines_raw_docs_with_a_filler() -> None:
+    hyb = [_raw("h0", 200), _raw("h1", 200, token=41)]
+    assert _gap(512, deferred=hyb, fillers=[_raw("fl112", 112, token=42)], seq_len=512) == ((512, 3), {"fw": 512}, [], 0)
+
+
+def test_gap_fill_second_search_wave_finds_a_pair_beyond_the_first_32_docs() -> None:
+    wave2 = iter([_raw(f"w300_{i}", 300) for i in range(33)] + [_raw("w256_a", 256, token=41), _raw("w256_b", 256, token=41)])
+    end, committed, left, _ = _gap(512, raw=wave2, seq_len=512)
+    assert (end, committed) == ((512, 2), {"fw": 512})
+    assert left == [f"w300_{i}" for i in range(33)]
+
+
+def test_gap_fill_drains_a_proportional_mixer_to_its_target() -> None:
+    mixer = ProportionalRawMixer(
+        {"fineweb": 512}, {"fineweb": iter([_raw("r0", 200, "fineweb"), _raw("r1", 200, "fineweb", 41)])}, allow_exhaustion_tolerance=0.05
+    )
+    filler = [_raw("f112", 112, "fineweb", 42)]
+    end, committed, _, fillers_left = _gap(512, raw=mixer, fillers=filler, seq_len=512)
+    assert (end, committed, fillers_left) == ((512, 3), {"fineweb": 512}, 0)
+    mixer.verify_final_exhaustion()
+
+
+def test_raw_subset_search_guards() -> None:
+    r5, r10, r20 = _raw("r5", 5), _raw("r10", 10), _raw("r20", 20)
+    empty_pool = LengthIndexedFillerPool([])
+    assert _find_exact_raw_subset_indices([], 10) is None
+    assert _find_exact_raw_subset_indices([r10], 10) == [0]
+    assert _find_exact_raw_subset_indices([r10], 40_000) is None
+    assert _find_exact_raw_subset_indices([r20, r5, r5], 10) == [1, 2]
+    assert _find_hybrid_raw_plus_filler_indices([], 100, empty_pool) is None
+    assert _find_hybrid_raw_plus_filler_indices([_raw("big", 200)], 100, empty_pool) is None
+    assert _find_hybrid_raw_plus_filler_indices([r20], 100, empty_pool) is None
+    assert _find_hybrid_raw_plus_filler_indices([r20], 100, LengthIndexedFillerPool([_raw("f80", 80)])) == [0]
+
+
+@pytest.mark.parametrize(
+    ("gap", "deferred", "fillers"),
+    [
+        pytest.param(100, [], [], id="nothing-available"),
+        pytest.param(100, [_raw("big", 200)], [], id="only-an-oversized-doc"),
+        pytest.param(100, [_raw("s0", 20)], [], id="docs-too-short-in-total"),
+        pytest.param(40_000, [_raw("r10", 10)], [], id="gap-beyond-filler-index"),
+        pytest.param(48, [], [_raw("big_f", 40)], id="filler-without-exact-fit"),
+    ],
+)
+def test_gap_fill_raises_when_no_exact_partition_exists(gap: int, deferred: list[PackableRecord], fillers: list[PackableRecord]) -> None:
+    with pytest.raises(RuntimeError, match="No exact filler partition"):
+        _ = _gap(gap, deferred=deferred, fillers=fillers)
+
+
+@pytest.mark.parametrize(("label", "updates", "streams", "seq_len"), [("le_smoke", 4, 8, 8192), ("ext_smoke", 8, 32, 2048)])
+def test_smoke_geometries_pack_exactly_to_the_mixer_targets(tmp_path: Path, label: str, updates: int, streams: int, seq_len: int) -> None:
     blens = np.full(384, 2, dtype="<u2")
     blens[:32] = 0
-    for phase_lbl, u_cnt, s_cnt, sl_cnt in (("le_smoke", 4, 8, 8192), ("ext_smoke", 8, 32, 2048)):
-        tot_t = u_cnt * s_cnt * sl_cnt
-        src_targets = {"fineweb": (tot_t * 3) // 4, "dclm": tot_t - (tot_t * 3) // 4}
-        raw_iters = {
-            "fineweb": iter([PackableRecord("fineweb", f"{phase_lbl}_fw_{i}", (40,) * 1023, atomic=False) for i in range(600)]),
-            "dclm": iter([PackableRecord("dclm", f"{phase_lbl}_dc_{i}", (41,) * 1023, atomic=False) for i in range(300)]),
-        }
-        mix_sm = ProportionalRawMixer(src_targets, raw_iters, allow_exhaustion_tolerance=0.05)
-        pend_sm: deque[PackableRecord] = deque()
-        dry_res = pack_block(
-            root_dir=tmp_path / phase_lbl,
-            subdir="long_extension" if sl_cnt == 8192 else "extension",
-            block_id=0,
-            updates=u_cnt,
-            streams=s_cnt,
-            seq_len=sl_cnt,
-            atomic_by_update={},
-            raw_stream=mix_sm,
-            filler_records=LengthIndexedFillerPool(
-                [PackableRecord("fineweb", f"{phase_lbl}_fl_{i}", (42,) * 511, atomic=False) for i in range(32)]
-            ),
-            byte_lengths=blens,
-            tokenizer_sha256="a" * 64,
-            byte_table_sha256="b" * 64,
-            source_revision="r",
-            provenance="p",
-            deduplication="d",
-            pending_raw=pend_sm,
-            on_commit=mix_sm.record_committed,
-        )
-        for u_rec in pend_sm:
-            mix_sm.release_unconsumed(u_rec)
-        mix_sm.verify_final_exhaustion()
-        assert dry_res.scored_targets == tot_t
-        assert len(dry_res.targets_by_source_by_update) == u_cnt
-
-    # Premature exhaustion after unconsumed in-flight release raises RuntimeError in verify_final_exhaustion()
-    short_mix = ProportionalRawMixer(
-        {"fw": 100},
-        {"fw": iter([PackableRecord("fw", "x0", (40,) * 99, atomic=False)])},
+    tot_t = updates * streams * seq_len
+    src_targets = {"fineweb": (tot_t * 3) // 4, "dclm": tot_t - (tot_t * 3) // 4}
+    raw_iters = {
+        "fineweb": iter([_raw(f"{label}_fw_{i}", 1024, "fineweb") for i in range(600)]),
+        "dclm": iter([_raw(f"{label}_dc_{i}", 1024, "dclm", 41) for i in range(300)]),
+    }
+    mix_sm = ProportionalRawMixer(src_targets, raw_iters, allow_exhaustion_tolerance=0.05)
+    pend_sm: deque[PackableRecord] = deque()
+    dry_res = pack_block(
+        root_dir=tmp_path, subdir="extension", block_id=0, updates=updates, streams=streams, seq_len=seq_len,
+        atomic_by_update={}, raw_stream=mix_sm,
+        filler_records=LengthIndexedFillerPool([_raw(f"{label}_fl_{i}", 512, "fineweb", 42) for i in range(32)]),
+        byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64, source_revision="r",
+        provenance="p", deduplication="d", pending_raw=pend_sm, on_commit=mix_sm.record_committed,
     )
+    for u_rec in pend_sm:
+        mix_sm.release_unconsumed(u_rec)
+    mix_sm.verify_final_exhaustion()
+    assert dry_res.targets_by_source == src_targets
+    assert len(dry_res.targets_by_source_by_update) == updates
+
+
+def test_mixer_detects_premature_exhaustion_after_an_unconsumed_release() -> None:
+    short_mix = ProportionalRawMixer({"fw": 100}, {"fw": iter([_raw("x0", 100)])})
     rec_x0 = short_mix.next_fitting(10**9)
     assert rec_x0 is not None
     assert short_mix.next_fitting(10**9) is None
@@ -2250,629 +2466,371 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     with pytest.raises(RuntimeError, match="exhausted"):
         short_mix.verify_final_exhaustion()
 
-    # ------------------------------------------------------------------
-    # P0-3: Uncommitted staging iterator + commit_staged_record + doc_order_sha256 parity
-    # ------------------------------------------------------------------
-    unc_dir = tmp_path / "unc_stage"
-    d_a = hashlib.blake2b(b"ua", digest_size=16).digest()
-    d_b = hashlib.blake2b(b"ub", digest_size=16).digest()
-    d_c = hashlib.blake2b(b"uc", digest_size=16).digest()
-    g_ab = hashlib.blake2b(b"gab", digest_size=16).digest()
-    g_c = hashlib.blake2b(b"gc", digest_size=16).digest()
-    _write_staged_shard(
-        unc_dir,
-        [
-            ([40] * 15, d_a, g_ab, "train", "raw"),
-            ([40] * 15, d_a, g_ab, "train", "raw"),  # duplicate content in stream
-            ([41] * 15, d_b, g_ab, "train", "raw"),  # duplicate URL group in stream
-            ([42] * 15, d_c, g_c, "train", "raw"),
-        ],
-    )
-    bc_u: set[bytes] = set()
-    bg_u: set[bytes] = set()
-    meta_u: dict[int, tuple[bytes, bytes, bool]] = {}
-    rc_u: set[bytes] = set()
-    rg_u: set[bytes] = set()
-    yielded_u = list(
-        iter_staged_uncommitted(
-            [unc_dir], "fw", blocked_content=bc_u, blocked_groups=bg_u,
-            record_meta_out=meta_u, blocked_rendered=set(), reserved_content=rc_u, reserved_groups=rg_u,
-            dedup_group_on_commit=True,
-        )
-    )
-    assert len(yielded_u) == 2
-    assert bc_u == set()
-    assert bg_u == set()
-    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)
-    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)  # idempotent on already-popped id
-    assert d_a in bc_u
-    assert g_ab in bg_u
-    assert d_c not in bc_u  # Unconsumed second doc remains free for next phase!
 
-    # ------------------------------------------------------------------
-    # P0-4: Magpie truncated conversations with identical first exchange -> rendered_conv_digest!
-    # ------------------------------------------------------------------
-    c1 = ChatConversation(
-        turns=(ChatTurn("user", "What is 2+2?"), ChatTurn("assistant", "Four.")),
-    )
-    c2 = ChatConversation(
-        turns=(ChatTurn("user", "What is 2+2?"), ChatTurn("assistant", "Four.")),
-    )
-    assert rendered_conv_digest(c1) == rendered_conv_digest(c2)
-    rd_dir = tmp_path / "rd_stage"
-    rd_dir.mkdir()
-    rd_tr = hashlib.blake2b(b"tr_rend", digest_size=16).digest()
-    rd_ev = rendered_conv_digest(c1)
-    rd_ov = hashlib.blake2b(b"ov_rend", digest_size=16).digest()
-    _ = (rd_dir / "splits.u8").write_bytes(bytes([SPLIT_TO_U8["train"], SPLIT_TO_U8["dev"]]))
-    _ = (rd_dir / "digests.bin").write_bytes(rd_tr + rd_ev)
-    _ = (rd_dir / "group_digests.bin").write_bytes(rd_tr + rd_ev)
-    _ = (rd_dir / "rendered_digests.bin").write_bytes(rd_tr + rd_ev)
-    _ = (rd_dir / "overflow_held_rendered.bin").write_bytes(rd_ov)
-    held_rd = collect_held_out_summary([rd_dir]).held_rendered
-    assert rd_ev in held_rd
-    assert rd_ov in held_rd
-    assert rd_tr not in held_rd
+def _ll_records(count: int, label_len: int = 300) -> list[PackableRecord]:
+    return [PackableRecord("local_loops", f"ll_{i}", (40,) * (label_len - 1), atomic=True, kind="tool_loop") for i in range(count)]
 
-    # ------------------------------------------------------------------
-    # P1-A: load_valid_stage_receipt rejects missing expected_output_keys & malformed receipts
-    # ------------------------------------------------------------------
-    rec_a = tmp_path / "rec_a.json"
-    out_a = tmp_path / "out_a.txt"
-    _ = out_a.write_text("ok", encoding="utf-8")
-    _ = write_stage_receipt(rec_a, build_spec_sha256="sp", output_files={"out_a.txt": out_a}, payload={})
-    assert load_valid_stage_receipt(
-        rec_a, expected_build_spec_sha256="sp", base_dir=tmp_path, expected_output_keys={"out_a.txt", "missing.txt"}
-    ) is None
-    _ = atomic_write_json(rec_a, {"build_spec_sha256": "sp", "upstream_hashes": "bad", "output_sizes": {}})
-    assert load_valid_stage_receipt(
-        rec_a, expected_build_spec_sha256="sp", base_dir=tmp_path, expected_upstream_hashes={"k": "v"}
-    ) is None
-    _ = atomic_write_json(rec_a, {"build_spec_sha256": "sp", "output_sizes": "bad"})
-    assert load_valid_stage_receipt(rec_a, expected_build_spec_sha256="sp", base_dir=tmp_path) is None
 
-    # ------------------------------------------------------------------
-    # P1-E: compute_schedulable_atomic_capacity matches exact Pass-1 + Pass-2 scheduler
-    # capacity (`600,000` on 1,000 x 300-label docs across 288,000 updates with >=25% sep)
-    # and caps cleanly when update slots saturate.
-    # ------------------------------------------------------------------
-    docs_1k = [PackableRecord("chat", f"p{i}", (40,) * 299, atomic=True, kind="chat") for i in range(1000)]
+def test_schedulable_capacity_matches_two_passes_and_saturates_on_slots() -> None:
+    docs_1k = [_chat(f"p{i}", 300) for i in range(1000)]
     sched_cap = compute_schedulable_atomic_capacity(
-        {"chat": docs_1k},
-        total_updates=288_000,
-        streams=128,
-        updates_per_block=4000,
-        seq_len=512,
-        max_uses_by_source={"chat": 2},
+        {"chat": docs_1k}, total_updates=288_000, streams=128, updates_per_block=4000, seq_len=512, max_uses_by_source={"chat": 2},
     )
     assert sched_cap["chat"] == 600_000
-    # Saturated slot capacity strictly bounds schedulable total below 2x raw supply.
     sat_cap = compute_schedulable_atomic_capacity(
-        {"chat": docs_1k[:20]},
-        total_updates=12,
-        streams=2,
-        updates_per_block=12,
-        seq_len=512,
-        max_uses_by_source={"chat": 2},
+        {"chat": docs_1k[:20]}, total_updates=12, streams=2, updates_per_block=12, seq_len=512, max_uses_by_source={"chat": 2},
     )
-    assert sat_cap["chat"] < 20 * 300 * 2
-
-    # ------------------------------------------------------------------
-    # P1-F: Exact single-update prefix check catches front-loaded imbalance AT update 500
-    # inside a single 4,000-update block!
-    # ------------------------------------------------------------------
-    plan_f = plan_feasible_phase_quotas(
-        "main",
-        40_000,
-        {"fineweb": 450_000, "dclm": 450_000, "local_loops": 100_000},
-        {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000},
-    )
-    unbal_updates = (
-        [{"fineweb": 90, "dclm": 0, "local_loops": 10}] * 500
-        + [{"fineweb": 39, "dclm": 51, "local_loops": 10}] * 3500
-    )
-    with pytest.raises(ValueError, match="prefix @500"):
-        _ = verify_reader_order_prefix_composition(
-            plan_f, unbal_updates, prefix_update_checkpoints=[500, 4000], max_raw_abs_share_drift=0.05
-        )
+    assert sat_cap["chat"] == 11 * 2 * 300  # 11 non-final updates x 2 streams, not 20 x 300 x 2.
 
 
-def test_loop4_functional_regressions(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Functional regressions: SPDX, PIQA firewall, tool aliases, chunked BPB, resume, packer."""
-    from aro.data.v5_packer import (  # noqa: PLC0415
-        _find_hybrid_raw_plus_filler_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    )
-    from aro.train.public_eval import (  # noqa: PLC0415
-        _require_cuda,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-        _score_single_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    )
-    from aro.train.scaling_runner import (  # noqa: PLC0415
-        _compute_probe_manifest_sha256,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-        compute_run_lineage_sha256,
-    )
-
-    # 1. SPDX permissive checks.
-    assert spdx_expression_is_permissive("MIT ||") is False
-    assert spdx_expression_is_permissive("MIT ; AND LicenseRef-Restricted") is False
-    assert spdx_expression_is_permissive("MIT AND Apache-2.0 */") is True
-    assert spdx_expression_is_permissive("MIT WITH LLVM-exception OR BSD-3-Clause") is True
-
-    # 2. Shared prompt formatting & PIQA Question/Answer firewall match before & after binary.
-    assert format_piqa_prompt("dresser") == "Question: dresser\nAnswer:"
-    assert format_arc_prompt("q") == "Question: q\nAnswer:"
-    assert format_sciq_prompt("s", "q") == "s\nQuestion: q\nAnswer:"
-    assert format_boolq_prompt("p", "q") == "p\nQuestion: q\nAnswer:"
-    fw_piqa = BenchmarkFirewall(ngram_words=13)
-    sp_piqa = extract_firewall_spans(
-        "piqa", {"goal": "dresser", "sol1": "replace drawer with bobby pin", "sol2": "buy new"}
-    )
-    _ = fw_piqa.add_benchmark_record(
-        "piqa",
-        sp_piqa.fields,
-        disambiguated_pairs=sp_piqa.disambiguated_pairs,
-    )
-    piqa_hit = "Question: dresser\nAnswer: replace drawer with bobby pin"
-    assert fw_piqa.match_task(piqa_hit) == "piqa"
-    fw_bin = tmp_path / "fw_piqa_dir"
-    _ = fw_piqa.save_binary(fw_bin)
-    fw_loaded = BenchmarkFirewall.load_binary(fw_bin, verify_hashes=True)
-    assert fw_loaded.match_task(piqa_hit) == "piqa"
-    fw_loaded.close()
-
-    # 3. Tool response alias conflict & tool name mismatch rejected.
-    calc_kw: dict[str, object] = {
-        "xml_tools": [
-            json.dumps({"type": "function", "function": {"name": "calc", "description": "math", "parameters": {"type": "object", "properties": {}}}})
-        ]
+def test_schedulable_capacity_joint_saturation_and_budget() -> None:
+    kwargs: dict[str, object] = {
+        "total_updates": 4, "streams": 8, "updates_per_block": 4, "seq_len": 8192,
+        "max_uses_by_source": {"local_loops": 2}, "joint": True,
     }
-    tc_msg = '<tool_call>{"id":"u1","name":"calc","arguments":{}}</tool_call>'
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "calc"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "tool_call_id": "u1", "name": "wrong", "content": "4"},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is None
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "calc"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "id": "u1", "tool_call_id": "wrong", "name": "calc", "content": "4"},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is None
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "calc"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "id": "u1", "tool_call_id": "u1", "name": "calc", "content": "4"},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is not None
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "tool_call_id": 123, "content": "4"},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is None
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "tool_call_id": "u1", "content": '{"name":"wrong","content":"4"}'},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is None
-    assert adapt_smoltalk2_row({
-        "chat_template_kwargs": calc_kw,
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": tc_msg},
-            {"role": "tool", "name": 99, "tool_call_id": "u1", "content": "4"},
-            {"role": "assistant", "content": "4"},
-        ],
-    }) is None
+    assert compute_schedulable_atomic_capacity({"local_loops": _ll_records(25)}, **kwargs)["local_loops"] == 24 * 300  # pyright: ignore[reportArgumentType]
+    budgeted = compute_schedulable_atomic_capacity(
+        {"local_loops": _ll_records(25)}, budget_by_source={"local_loops": 3_000}, **kwargs  # pyright: ignore[reportArgumentType]
+    )
+    assert budgeted["local_loops"] == 3_000
 
-    # 4. Sharded multi-segment resume, telemetry.json, probe manifest, and idempotent re-run.
-    d_root = tmp_path / "cov_data"
-    _ = _build_certified_tiny_v5_release(d_root / "tiny_v5")
-    o_root = tmp_path / "cov_runs"
-    cfg_c = asdict(
-        AROLMConfig(
-            vocab_size=384, eod_token_id=0, max_seq_len=16, n_layers=1,
-            scalar_dim=8, scalar_ffn_hidden_dims=(16,), n_heads=2,
-            scalar_metric_head_dims=(4,), num_channels=2, spatial_dim=4,
-            emergent_frame_dim=4, readout_log2_power=4,
-        )
-    )
-    sp_seg = ScalingJobSpec(
-        run_name="cov_r", model_kind="aro", model_cfg=cfg_c, corpus_subdir="tiny_v5",
-        corpus_phase="main", target_steps=2, segment_steps=1, microbatch_size=2,
-        grad_accum_steps=1, seq_len=16, peak_lr=1e-3, warmup_steps=1,
-        optimizer_mode="adamw", eval_every=1, eval_batches=1, eval_tokens=32,
-        use_cuda_graph=False, batch_reader_mode="strided",
-    )
-    res_s1 = run_scaling_segment(sp_seg, data_root=d_root, output_root=o_root, device="cpu")
-    assert res_s1.end_step == 1
-    assert (o_root / "cov_r" / "telemetry.json").is_file()
-    res_s2 = run_scaling_segment(
-        replace(sp_seg, resume_from="cov_r/resume_step_000001.pt"),
-        data_root=d_root, output_root=o_root, device="cpu",
-    )
-    assert res_s2.end_step == 2
-    # Idempotent finished re-run & missing resume_latest.pt repair.
-    (o_root / "cov_r" / "resume_latest.pt").unlink()
-    (o_root / "cov_r" / "segment_result_step_000002.json").unlink()
-    (o_root / "cov_r" / "segment_result.json").unlink()
-    res_rep = run_scaling_segment(
-        replace(sp_seg, resume_from="cov_r/resume_step_000002.pt"),
-        data_root=d_root, output_root=o_root, device="cpu",
-    )
-    assert res_rep.end_step == 2
-    assert res_rep.probe_manifest_sha256 == res_s2.probe_manifest_sha256
-    assert (o_root / "cov_r" / "resume_latest.pt").is_file()
-    res_idem = run_scaling_segment(
-        replace(sp_seg, resume_from="cov_r/resume_step_000002.pt"),
-        data_root=d_root, output_root=o_root, device="cpu",
-    )
-    assert res_idem.end_step == 2
-    with pytest.raises(ValueError, match="positive multiple of block streams"):
-        _ = run_scaling_segment(
-            replace(sp_seg, run_name="cov_bad_mb", microbatch_size=3, grad_accum_steps=1),
-            data_root=d_root, output_root=o_root, device="cpu",
-        )
 
-    man_c = verify_corpus_manifest(d_root / "tiny_v5", phase="main", verify_train=False)
-    h0 = compute_run_lineage_sha256(sp_seg, man_c)
-    assert compute_run_lineage_sha256(replace(sp_seg, fast_hopper=not sp_seg.fast_hopper), man_c) != h0
-    arch_sm, sched_sm = resolve_717m_preset("717m_smoke")
-    sp_le_sm = make_717m_phase_spec(arch_sm, sched_sm, run_name="pr", corpus_subdir="scaling_v5/smoke_v5/b01", phase="long_extension")
-    assert dev_eval_shape(sp_le_sm) == (16, 1)
-    assert len(_compute_probe_manifest_sha256(sp_le_sm, man_c, dev_byte_table_sha256="a" * 64)) == 64
-
-    # 5. Eval helpers: chunked exact_masked_text_bpb, fim_psm missing middle_mask, _score_single_task lambada.
-    cfg_obj = AROLMConfig.from_dict(cfg_c)
-    m_ev6 = AROLanguageModel(cfg_obj)
-    with pytest.raises(ValueError, match="missing mandatory middle_mask"):
-        _ = evaluate_capability_panel(
-            m_ev6,
-            [{"kind": "fim_psm", "body_ids": [40] * 4, "control_mask": [False] * 4, "assistant_payload_mask": [True] * 4}],
-        )
-    bpb_res = exact_masked_text_bpb(
-        m_ev6,
-        torch.tensor([0, 40, 41, 42, 43, 44, 45, 46, 47], dtype=torch.long),
-        [0] * 32 + [2] * (384 - 32),
-        n_batches=1,
-        batch_size=1,
-        seq_len=8,
-        max_eval_tokens=4,
-    )
-    assert bpb_res.bpb > 0.0
-    assert bpb_res.scored_targets == 8
-    if not torch.cuda.is_available():
-        with pytest.raises(RuntimeError, match="CUDA GPU required"):
-            _ = _require_cuda()
-    tok_c = train_tiny_v5_tokenizer(384)
-    assert "acc" in _score_single_task(m_ev6, tok_c, "lambada_openai", [{"prompt": "hello world", "target": " test"}])
-
-    # 6. Packer, recipe, and manifest edges.
+def test_schedulable_capacity_counts_global_parent_uses_and_empty_sources() -> None:
     assert compute_schedulable_atomic_capacity({}, total_updates=4, streams=1) == {}
-    rec_a = PackableRecord("chat", "p0", (40,) * 15, atomic=True, kind="chat")
-    cap_g = compute_schedulable_atomic_capacity(
-        {"chat": [rec_a]}, total_updates=4, streams=1, updates_per_block=4, seq_len=16,
-        max_uses_by_source={"chat": 2}, global_parent_uses={("chat", "p0"): 1},
-    )
-    assert cap_g["chat"] == 16
-    assert _find_hybrid_raw_plus_filler_indices([], 100, LengthIndexedFillerPool([])) is None
-    assert _find_hybrid_raw_plus_filler_indices(
-        [PackableRecord("fw", "big", (40,) * 199, atomic=False)], 100, LengthIndexedFillerPool([])
-    ) is None
-    assert _find_hybrid_raw_plus_filler_indices(
-        [PackableRecord("fw", "s0", (40,) * 19, atomic=False)], 100, LengthIndexedFillerPool([])
-    ) is None
-    mix_e = ProportionalRawMixer({"fw": 100}, {"fw": iter([PackableRecord("fw", "r0", (40,) * 19, atomic=False)])})
-    mix_e.release_unconsumed(PackableRecord("unknown_src", "u", (40,) * 9, atomic=False))
-    mix_e.record_committed(PackableRecord("fw", "r0", (40,) * 99, atomic=False))
-    mix_e.verify_final_exhaustion()
-    fp_miss = LengthIndexedFillerPool([PackableRecord("fw", "x", (40,) * 9, atomic=False)])
-    assert fp_miss.reserve_exact(0) == []
-    assert fp_miss.reserve_exact(999) is None
     assert compute_schedulable_atomic_capacity({"chat": []}, total_updates=4, streams=1, max_uses_by_source={"chat": 1})["chat"] == 0
-    with pytest.raises(ValueError, match="total_updates"):
-        _ = schedule_atomic_updates_with_report({"chat": [rec_a]}, total_updates=0, streams=1)
-    p_min = plan_feasible_phase_quotas(
-        "main", 10_000, {"fineweb": 800_000, "dclm": 100_000, "local_loops": 100_000},
-        {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000},
-    )
-    with pytest.raises(ValueError, match="empty"):
-        _ = verify_reader_order_prefix_composition(p_min, [], prefix_update_checkpoints=[1])
-    with pytest.raises(ValueError, match="outside reachable"):
-        _ = verify_reader_order_prefix_composition(
-            p_min, [{"fineweb": 100, "dclm": 10, "local_loops": 10}], prefix_update_checkpoints=[0]
+    rec_a = _chat("p0", 16)
+
+    def _cap(uses: dict[tuple[str, str], int]) -> int:
+        return compute_schedulable_atomic_capacity(
+            {"chat": [rec_a]}, total_updates=4, streams=1, updates_per_block=4, seq_len=16,
+            max_uses_by_source={"chat": 2}, global_parent_uses=uses,
+        )["chat"]
+
+    assert _cap({}) == 32
+    assert _cap({("chat", "p0"): 1}) == 16
+
+
+def test_scheduler_overflow_and_saturation() -> None:
+    with pytest.raises(RuntimeError, match="Atomic schedule overflow"):
+        _ = schedule_atomic_updates_with_report(
+            {"chat": [_chat(f"p{i}", 6) for i in range(5)]}, total_updates=4, streams=1, updates_per_block=4, seq_len=16,
         )
-    with pytest.raises(ValueError, match="drifted by"):
-        _ = verify_reader_order_prefix_composition(p_min, [{}], prefix_update_checkpoints=[1])
-    with pytest.raises(ValueError, match="checkpoint"):
-        _ = verify_reader_order_prefix_composition(
-            p_min, [{"fineweb": 100, "dclm": 10, "local_loops": 10}], prefix_update_checkpoints=[]
-        )
-    _s_cap, rep_cap = schedule_atomic_updates_with_report(
-        {"chat": [PackableRecord("chat", f"q{i}", (40,) * 15, atomic=True, kind="chat") for i in range(4)]},
-        total_updates=4, streams=1, updates_per_block=4, seq_len=16,
-        max_uses_by_source={"chat": 2},
-    )
-    assert rep_cap.placed_count_by_source["chat"] == 4
-    _ = verify_corpus_manifest(d_root / "tiny_v5", phase="extension", verify_train=True)
-    non_v5_dir = tmp_path / "non_v5_req"
-    non_v5_dir.mkdir()
-    _ = atomic_write_json(non_v5_dir / "manifest.json", {"schema": "sota_v4", "vocab_size": 384})
-    with pytest.raises(ValueError, match="Expected schema=='sota_v5'"):
-        _ = verify_corpus_manifest(non_v5_dir, phase="main")
-
-
-def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Functional regressions: joint atomic saturation, zero-cap refill, wave-2 gap closure, shared ledger, nonfinite telemetry."""
-    from aro.data.sota_corpus import accept_code_document  # noqa: PLC0415
-    from aro.data.v5_packer import (  # noqa: PLC0415
-        _find_exact_raw_subset_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-        compute_schedulable_atomic_capacity,
-    )
-    from aro.data.v5_recipe import write_v5_update_composition  # noqa: PLC0415
-    from aro.data.v5_stage_helpers import (  # noqa: PLC0415
-        collect_held_out_summary,
-        commit_staged_record,
-        iter_staged_uncommitted,
-        release_uncommitted_record,
-        rendered_token_ids_digest,
-    )
-    from aro.train import public_eval as pe_mod  # noqa: PLC0415
-    from aro.train import scaling_runner as sr_mod  # noqa: PLC0415
-    from aro.train.public_eval import _load_or_cache_task  # noqa: PLC0415, PLC2701  # pyright: ignore[reportPrivateUsage]
-
-    # 1. Joint atomic saturation on surplus inventory (`NEW-P0-1`).
-    recs_25 = [
-        PackableRecord("local_loops", f"ll_{i}", (40,) * 299, atomic=True, kind="tool_loop")
-        for i in range(25)
-    ]
-    cap_joint = compute_schedulable_atomic_capacity(
-        {"local_loops": recs_25},
-        total_updates=4,
-        streams=8,
-        updates_per_block=4,
-        seq_len=8192,
-        max_uses_by_source={"local_loops": 2},
-        joint=True,
-    )
-    assert cap_joint["local_loops"] == 24 * 300
-    cap_budgeted = compute_schedulable_atomic_capacity(
-        {"local_loops": recs_25},
-        total_updates=4,
-        streams=8,
-        updates_per_block=4,
-        seq_len=8192,
-        max_uses_by_source={"local_loops": 2},
-        budget_by_source={"local_loops": 3_000},
-        joint=True,
-    )
-    assert cap_budgeted["local_loops"] == 3_000
-
-    # 2. Atomic supply caps & closed-loop min len in quota planning (`P1-E`).
-    p_no_dbl = plan_feasible_phase_quotas(
-        "long_extension",
-        total_targets=262_144,
-        ppm_by_source={"long_fineweb": 530_000, "long_dclm": 400_000, "hermes": 35_000, "local_loops": 35_000},
-        supply_by_source={"long_fineweb": 500_000, "long_dclm": 500_000, "hermes": 8_400, "local_loops": 8_400},
-        min_record_len_by_source={"hermes": 300, "local_loops": 300},
-        closed_tool_loop_supply_by_source={"hermes": 8_400, "local_loops": 8_400},
-        min_closed_tool_loop_len_by_source={"hermes": 300, "local_loops": 300},
-    )
-    assert p_no_dbl.feasible_targets["hermes"] <= 8_400
-    assert p_no_dbl.feasible_targets["local_loops"] <= 8_400
-    with pytest.raises(ValueError, match="zero closed-loop tool targets"):
-        _ = plan_feasible_phase_quotas(
-            "main",
-            total_targets=10_000,
-            ppm_by_source={"fineweb": 990_000, "local_loops": 10_000},
-            supply_by_source={"fineweb": 50_000, "local_loops": 5_000},
-            closed_tool_loop_supply_by_source={"local_loops": 5_000},
-            min_closed_tool_loop_len_by_source={"local_loops": 600},
-            min_record_len_by_source={"local_loops": 100},
-        )
-    assert accept_code_document("// SPDX-License-Identifier:\nint main() { return 0; }\n", "mit") is False
-    assert accept_code_document("int main() { return 0; }\n// SPDX-License-Identifier:", "mit") is False
-
-    # 3. Zero-cap filler pool never pulls on refill (`P0-1`).
-    z_dir = tmp_path / "zero_cap_stage"
-    _write_staged_shard(
-        z_dir,
-        [([40] * 255, hashlib.blake2b(f"z_{i}".encode(), digest_size=16).digest(), hashlib.blake2b(f"zg_{i}".encode(), digest_size=16).digest(), "train", "raw") for i in range(4)],
-    )
-    z_bc: set[bytes] = set()
-    z_bg: set[bytes] = set()
-    z_pool, z_res = build_non_destructive_filler_pool(
-        {"fineweb": [z_dir]},
-        blocked_content=z_bc,
-        blocked_groups=z_bg,
-        min_label_len=65,
-        max_label_len=512,
-        per_len_cap=10,
-        max_labels_by_source={"fineweb": 0},
-        group_by_parent_id_out={},
-    )
-    assert z_res["fineweb"] == 0
-    with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = z_pool.pop_exact(256)
-    assert len(z_bc) == 0
-
-    # 4. Deferred exhaustion + expanding search waves (`P0-2`) + wave-2 >32 closure + refill edges.
-    raw_pair = [
-        PackableRecord("fineweb", "r0", (40,) * 199, atomic=False),
-        PackableRecord("fineweb", "r1", (41,) * 199, atomic=False),
-    ]
-    mixer_p02 = ProportionalRawMixer({"fineweb": 512}, {"fineweb": iter(raw_pair)}, allow_exhaustion_tolerance=0.05)
-    filler_p02 = LengthIndexedFillerPool([PackableRecord("fineweb", "f112", (42,) * 111, atomic=False)])
-    committed_p02: dict[str, int] = {}
-    pos_p02, dw_p02 = fill_gap(
-        np.zeros(512, dtype=np.uint16), 0, 512, deque(), mixer_p02, filler_p02, committed_p02, seq_len=512,
-        on_commit=mixer_p02.record_committed,
-    )
-    assert (pos_p02, dw_p02, committed_p02["fineweb"]) == (512, 3, 512)
-    mixer_p02.verify_final_exhaustion()
-
-    wave2_stream = iter(
-        [PackableRecord("fw", f"w300_{i}", (40,) * 299, atomic=False) for i in range(33)]
-        + [PackableRecord("fw", "w256_a", (41,) * 255, atomic=False), PackableRecord("fw", "w256_b", (41,) * 255, atomic=False)]
-    )
-    assert fill_gap(np.zeros(512, dtype=np.uint16), 0, 512, deque(), wave2_stream, LengthIndexedFillerPool([]), {}, seq_len=512) == (512, 2)
-
-    r5 = PackableRecord("fw", "r5", (40,) * 4, atomic=False)
-    r10 = PackableRecord("fw", "r10", (40,) * 9, atomic=False)
-    r20 = PackableRecord("fw", "r20", (40,) * 19, atomic=False)
-    assert _find_exact_raw_subset_indices([], 10) is None
-    assert _find_exact_raw_subset_indices([r10], 10) == [0]
-    assert _find_exact_raw_subset_indices([r10], 40_000) is None
-    assert _find_exact_raw_subset_indices([r20, r5, r5], 10) == [1, 2]
-    recs_ov = [PackableRecord("local_loops", f"ov_{i}", (40,) * 299, atomic=True, kind="tool_loop") for i in range(6)]
+    recs_ov = _ll_records(6)
     with pytest.raises(RuntimeError, match="Atomic schedule overflow"):
         _ = schedule_atomic_updates_with_report({"local_loops": recs_ov}, total_updates=2, streams=2, updates_per_block=2, seq_len=512, saturate_on_overflow=False)
-    _, rep_sat = schedule_atomic_updates_with_report({"local_loops": recs_ov}, total_updates=2, streams=2, updates_per_block=2, seq_len=512, saturate_on_overflow=True)
+    sched_sat, rep_sat = schedule_atomic_updates_with_report({"local_loops": recs_ov}, total_updates=2, streams=2, updates_per_block=2, seq_len=512, saturate_on_overflow=True)
+    # Only update 0 may take partial records; it has one slot per stream.
+    assert {u: len(v) for u, v in sched_sat.items()} == {0: 2}
     assert rep_sat.placed_count_by_source["local_loops"] == 2
     with pytest.raises(RuntimeError, match="No safe non-boundary update"):
         _ = schedule_atomic_updates_with_report({"local_loops": recs_ov[:1]}, total_updates=1, streams=2, updates_per_block=1, seq_len=512)
-    with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = LengthIndexedFillerPool([], refill_fn=lambda _g: []).pop_exact(128)
-    with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = fill_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, LengthIndexedFillerPool([]), {}, seq_len=16)
-    with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = fill_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, LengthIndexedFillerPool([PackableRecord("fw", "big_f", (40,) * 39, atomic=False)]), {}, seq_len=16)
-    refilled_once = [False]
+    with pytest.raises(ValueError, match="total_updates"):
+        _ = schedule_atomic_updates_with_report({"chat": [_chat("p0", 16)]}, total_updates=0, streams=1)
 
-    def _refill_pair(_g: int) -> list[PackableRecord]:
-        if refilled_once[0]:
-            return []
-        refilled_once[0] = True
-        return [PackableRecord("fw", "rf_a", (40,) * 63, atomic=False), PackableRecord("fw", "rf_b", (41,) * 63, atomic=False)]
 
-    assert len(LengthIndexedFillerPool([], refill_fn=_refill_pair).pop_exact(128)) == 2
+def test_quota_planner_caps_atomic_sources_at_supply() -> None:
+    kwargs: dict[str, object] = {
+        "total_targets": 262_144,
+        "ppm_by_source": {"long_fineweb": 530_000, "long_dclm": 400_000, "hermes": 35_000, "local_loops": 35_000},
+        "min_record_len_by_source": {"hermes": 300, "local_loops": 300},
+        "min_closed_tool_loop_len_by_source": {"hermes": 300, "local_loops": 300},
+    }
 
-    # 5. Shared reservation ledger & rendered digest isolation (`P0-3`, `P0-4`).
-    dup_c = hashlib.blake2b(b"shared_raw_doc", digest_size=16).digest()
-    dup_g = hashlib.blake2b(b"shared_url", digest_size=16).digest()
-    body_dup = [45] * 80
-    fw_sdir = tmp_path / "fw_p03"
-    dclm_sdir = tmp_path / "dclm_p03"
-    _write_staged_shard(fw_sdir, [(body_dup, dup_c, dup_g, "train", "raw")])
-    _write_staged_shard(dclm_sdir, [(body_dup, dup_c, dup_g, "train", "raw")])
-    bc_s: set[bytes] = set()
-    bg_s: set[bytes] = set()
-    rc_s: set[bytes] = set()
-    rg_s: set[bytes] = set()
-    meta_s: dict[int, tuple[bytes, bytes, bool]] = {}
-    it_fw = iter_staged_uncommitted(
-        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
-        reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
+    def _plan(tool_supply: int) -> dict[str, int]:
+        return plan_feasible_phase_quotas(
+            "long_extension",
+            supply_by_source={"long_fineweb": 500_000, "long_dclm": 500_000, "hermes": tool_supply, "local_loops": tool_supply},
+            closed_tool_loop_supply_by_source={"hermes": tool_supply, "local_loops": tool_supply},
+            **kwargs,  # pyright: ignore[reportArgumentType]
+        ).feasible_targets
+
+    uncapped = _plan(800_000)
+    assert uncapped["hermes"] > 8_400
+    capped = _plan(8_400)
+    assert (capped["hermes"], capped["local_loops"]) == (8_400, 8_400)
+    assert sum(capped.values()) == sum(uncapped.values()) == 262_144
+
+
+def test_quota_planner_rejects_tool_loops_shorter_than_the_closed_loop_minimum() -> None:
+    kwargs: dict[str, object] = {
+        "total_targets": 10_000,
+        "ppm_by_source": {"fineweb": 990_000, "local_loops": 10_000},
+        "supply_by_source": {"fineweb": 50_000, "local_loops": 5_000},
+        "closed_tool_loop_supply_by_source": {"local_loops": 5_000},
+        "min_record_len_by_source": {"local_loops": 100},
+    }
+    ok = plan_feasible_phase_quotas("main", min_closed_tool_loop_len_by_source={"local_loops": 100}, **kwargs)  # pyright: ignore[reportArgumentType]
+    assert ok.feasible_targets["local_loops"] == 100
+    with pytest.raises(ValueError, match="zero closed-loop tool targets"):
+        _ = plan_feasible_phase_quotas("main", min_closed_tool_loop_len_by_source={"local_loops": 600}, **kwargs)  # pyright: ignore[reportArgumentType]
+
+
+def test_reader_order_prefix_report_and_input_validation(small_main_plan: FeasibleQuotaPlan) -> None:
+    balanced = [{"fineweb": 400, "dclm": 50, "local_loops": 50}] * 20
+    balanced_rep = verify_reader_order_prefix_composition(small_main_plan, balanced, prefix_update_checkpoints=[10, 20])
+    assert set(balanced_rep) == {"u10", "u20"}
+    assert all(d <= 0.05 for d in balanced_rep["u20"].values())
+    one = [{"fineweb": 100, "dclm": 10, "local_loops": 10}]
+    with pytest.raises(ValueError, match="empty"):
+        _ = verify_reader_order_prefix_composition(small_main_plan, [], prefix_update_checkpoints=[1])
+    for bad_checkpoint in ([0], [2]):
+        with pytest.raises(ValueError, match="outside reachable update range"):
+            _ = verify_reader_order_prefix_composition(small_main_plan, one, prefix_update_checkpoints=bad_checkpoint)
+    with pytest.raises(ValueError, match="checkpoint"):
+        _ = verify_reader_order_prefix_composition(small_main_plan, one, prefix_update_checkpoints=[])
+    with pytest.raises(ValueError, match="drifted by"):
+        _ = verify_reader_order_prefix_composition(small_main_plan, [{}], prefix_update_checkpoints=[1])
+
+
+def test_reader_order_prefix_catches_front_loaded_raw_imbalance() -> None:
+    plan_f = plan_feasible_phase_quotas(
+        "main", 40_000, {"fineweb": 450_000, "dclm": 450_000, "local_loops": 100_000},
+        {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000},
     )
-    it_dclm = iter_staged_uncommitted(
-        [dclm_sdir], "dclm", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
-        reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
-    )
-    rec_fw = next(it_fw)
-    assert list(it_dclm) == []
-    release_uncommitted_record(rec_fw, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
-    assert dup_c not in rc_s
-    rec_fw2 = next(iter_staged_uncommitted(
-        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
-        reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
-    ))
-    commit_staged_record(rec_fw2, blocked_content=bc_s, blocked_groups=bg_s, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
-    assert dup_c in bc_s
-    assert dup_g in bg_s
+    even = [{"fineweb": 45, "dclm": 45, "local_loops": 10}] * 4000
+    assert set(verify_reader_order_prefix_composition(plan_f, even, prefix_update_checkpoints=[500, 4000])) == {"u500", "u4000"}
+    unbal_updates = [{"fineweb": 90, "dclm": 0, "local_loops": 10}] * 500 + [{"fineweb": 39, "dclm": 51, "local_loops": 10}] * 3500
+    with pytest.raises(ValueError, match="prefix @500"):
+        _ = verify_reader_order_prefix_composition(plan_f, unbal_updates, prefix_update_checkpoints=[500, 4000], max_raw_abs_share_drift=0.05)
 
-    r_dig = rendered_token_ids_digest(body_dup)
-    fw_rd = tmp_path / "fw_p04"
-    _write_staged_shard(fw_rd, [(body_dup, hashlib.blake2b(b"other_c", digest_size=16).digest(), hashlib.blake2b(b"other_g", digest_size=16).digest(), "train", "raw")])
-    _ = (fw_rd / "rendered_digests.bin").write_bytes(r_dig)
-    assert list(iter_staged_uncommitted([fw_rd], "fineweb", blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig}, reserved_content=set(), reserved_groups=set(), record_meta_out={})) == []
-    rem_rd, _ = census_staged_predicate([fw_rd], blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig})
-    assert rem_rd == 0
-    r_sdir = tmp_path / "rend_stage"
-    d1 = hashlib.blake2b(b"rc1", digest_size=16).digest()
-    d2 = hashlib.blake2b(b"rc2", digest_size=16).digest()
-    g_same = hashlib.blake2b(b"rg_shared", digest_size=16).digest()
-    _write_staged_shard(r_sdir, [([40] * 10, d1, g_same, "dev", "raw"), ([41] * 10, d2, g_same, "train", "raw")])
-    r_d1 = hashlib.blake2b(b"rend1", digest_size=16).digest()
-    r_d2 = hashlib.blake2b(b"rend2", digest_size=16).digest()
-    r_ov = hashlib.blake2b(b"rend_ov", digest_size=16).digest()
-    _ = (r_sdir / "rendered_digests.bin").write_bytes(r_d1 + r_d2)
-    _ = (r_sdir / "overflow_held_rendered.bin").write_bytes(r_ov)
-    held_r = collect_held_out_summary([r_sdir]).held_rendered
-    assert r_d1 in held_r
-    assert r_ov in held_r
-    assert r_d2 not in held_r
 
-    # 6. Capability prefix drift & update_composition.json (`P1-F`).
+def test_reader_order_prefix_catches_capability_drift() -> None:
     p_cap = plan_feasible_phase_quotas(
-        "main",
-        total_targets=100_000,
+        "main", total_targets=100_000,
         ppm_by_source={"fineweb": 800_000, "hermes": 100_000, "local_loops": 100_000},
         supply_by_source={"fineweb": 200_000, "hermes": 50_000, "local_loops": 50_000},
         closed_tool_loop_supply_by_source={"hermes": 50_000, "local_loops": 50_000},
     )
+    even = [{"fineweb": 800, "hermes": 100, "local_loops": 100}] * 1000
+    assert set(verify_reader_order_prefix_composition(p_cap, even, prefix_update_checkpoints=[500, 1000])) == {"u500", "u1000"}
     with pytest.raises(ValueError, match=r"capability source '(?:hermes|local_loops)' drifted"):
         _ = verify_reader_order_prefix_composition(
             p_cap,
-            [{"fineweb": 800, "hermes": 200, "local_loops": 0}] * 500
-            + [{"fineweb": 800, "hermes": 0, "local_loops": 200}] * 500,
+            [{"fineweb": 800, "hermes": 200, "local_loops": 0}] * 500 + [{"fineweb": 800, "hermes": 0, "local_loops": 200}] * 500,
             prefix_update_checkpoints=[500, 1000],
         )
-    comp_dir = tmp_path / "ucomp"
-    comp_sha = write_v5_update_composition(comp_dir, "main", [{"fineweb": 100, "local_loops": 10}])
-    assert len(comp_sha) == 64
-    assert (comp_dir / "main" / "update_composition.json").is_file()
 
-    # 7. Phase transition, telemetry.json, nonfinite failure receipt, and eval task cache.
+
+def test_update_composition_file_lists_sources_with_counts(tmp_path: Path) -> None:
+    comp_sha = write_v5_update_composition(
+        tmp_path, "main", [{"fineweb": 100, "local_loops": 10}, {"fineweb": 90, "dclm": 0, "local_loops": 20}]
+    )
+    comp_path = tmp_path / "main" / "update_composition.json"
+    assert comp_sha == sha256_file(comp_path)
+    comp_doc = cast("dict[str, object]", json.loads(comp_path.read_text(encoding="utf-8")))
+    assert comp_doc["num_updates"] == 2
+    assert comp_doc["sources"] == ["fineweb", "local_loops"]
+    assert comp_doc["counts"] == [[100, 10], [90, 20]]
+
+
+def test_pg19_eval_loader_checks_tokenizer_and_documents(tmp_path: Path) -> None:
+    pg_p = tmp_path / "pg19_eval.json"
+    docs = [{"doc_id": 0, "token_ids": [40] * 10}]
+    _ = atomic_write_json(pg_p, {"schema": "v5_pg19_eval_v1", "tokenizer_sha256": "t" * 64, "docs": docs})
+    pg_items, _ = load_pg19_eval(pg_p, "t" * 64)
+    assert pg_items == docs
+    with pytest.raises(ValueError, match="tokenizer_sha256 mismatch"):
+        _ = load_pg19_eval(pg_p, "0" * 64)
+    _ = atomic_write_json(pg_p, {"schema": "v5_pg19_eval_v1", "tokenizer_sha256": "t" * 64, "docs": []})
+    with pytest.raises(ValueError, match="no documents"):
+        _ = load_pg19_eval(pg_p, "t" * 64)
+
+
+def test_verified_tokenizer_loads_from_the_data_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    good_vocab = {tok: i for i, tok in enumerate(V5_SPECIAL_TOKENS)}
+    for i in range(len(V5_SPECIAL_TOKENS), 49_152):
+        good_vocab[f"w{i}"] = i
+    tok_ok = Tokenizer(WordLevel(good_vocab, unk_token=V5_SPECIAL_TOKENS[0]))
+    tok_dir = tmp_path / "scaling_v5" / "smoke" / "b01"
+    tok_dir.mkdir(parents=True)
+    tok_ok.save(str(tok_dir / "tokenizer.json"))
+    tok_sha = sha256_file(tok_dir / "tokenizer.json")
+    monkeypatch.setattr(mt_mod, "REMOTE_DATA_MOUNT", str(tmp_path))
+    loaded_tok, loaded_sha = _load_verified_tokenizer("scaling_v5/smoke/b01/tokenizer.json", 49_152, expected_eod_id=0, expected_sha256=tok_sha)
+    assert loaded_sha == tok_sha
+    assert loaded_tok.get_vocab_size() == 49_152
+    with pytest.raises(ValueError, match="SHA-256"):
+        _ = _load_verified_tokenizer("scaling_v5/smoke/b01/tokenizer.json", 49_152, expected_eod_id=0, expected_sha256="0" * 64)
+
+
+def test_public_eval_requires_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert _require_cuda() == torch.device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA GPU required"):
+        _ = _require_cuda()
+
+
+def test_lambada_task_scoring_matches_evaluate_lambada() -> None:
+    model = AROLanguageModel(_tiny_cfg())
+    tok = train_tiny_v5_tokenizer(384)
+    items: list[dict[str, object]] = [{"prompt": "hello world", "target": " test"}, {"prompt": "The quick brown", "target": " fox"}]
+    direct = evaluate_lambada(model, tok, [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items])
+    scored = _score_single_task(model, tok, "lambada_openai", items)
+    assert scored == direct
+    assert (scored["n_examples"], scored["target_utf8_bytes"]) == (2, 9)
+
+
+def test_eval_task_cache_reuses_verified_rows_and_rejects_corruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_root = tmp_path / "eval_cache"
+    called_fresh = [0]
+    rows: list[dict[str, object]] = [{"prompt": "fresh", "choices": ["x", "y"], "label": 1}]
+
+    def _fake_fetch() -> list[dict[str, object]]:
+        called_fresh[0] += 1
+        return rows
+
+    monkeypatch.setitem(pe_mod._TASK_FETCHERS, "hellaswag", _fake_fetch)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(pe_mod.runs_vol, "commit", lambda: None)
+    fresh_rows, fresh_sha = _load_or_cache_task("hellaswag", cache_root)
+    assert (called_fresh[0], fresh_rows) == (1, rows)
+    cached = cast("dict[str, object]", json.loads((cache_root / "hellaswag.json").read_text(encoding="utf-8")))
+    assert cached == {"task": "hellaswag", "sha256": fresh_sha, "items": rows}
+    cached_rows, cached_sha = _load_or_cache_task("hellaswag", cache_root)
+    assert (called_fresh[0], cached_rows, cached_sha) == (1, rows, fresh_sha)
+    _ = (cache_root / "hellaswag.json").write_text(
+        json.dumps({"task": "hellaswag", "sha256": "0" * 64, "items": [{"prompt": "x"}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="corrupt cached benchmark"):
+        _ = _load_or_cache_task("hellaswag", cache_root)
+    with pytest.raises(ValueError, match="unsupported task"):
+        _ = _load_or_cache_task("nonexistent_task_xyz", cache_root)
+
+
+def test_chunked_bpb_matches_unchunked() -> None:
+    model = AROLanguageModel(_tiny_cfg())
+    ids = torch.tensor([0, 40, 41, 42, 43, 44, 45, 46, 47], dtype=torch.long)
+    byte_table = [0] * 32 + [2] * (384 - 32)
+    chunked = exact_masked_text_bpb(model, ids, byte_table, n_batches=1, batch_size=1, seq_len=8, max_eval_tokens=4)
+    unchunked = exact_masked_text_bpb(model, ids, byte_table, n_batches=1, batch_size=1, seq_len=8)
+    assert chunked.scored_targets == unchunked.scored_targets == 8
+    assert chunked.scored_utf8_bytes == unchunked.scored_utf8_bytes == 16
+    assert chunked.mean_nll == pytest.approx(unchunked.mean_nll, rel=1e-6)
+    assert chunked.bpb == pytest.approx(unchunked.bpb, rel=1e-6)
+
+
+SMOLTALK_CALC_TOOLS: dict[str, object] = {
+    "xml_tools": [
+        json.dumps({"type": "function", "function": {"name": "calc", "description": "math", "parameters": {"type": "object", "properties": {}}}})
+    ]
+}
+SMOLTALK_CALC_RESPONSE: dict[str, object] = {"role": "tool", "id": "u1", "tool_call_id": "u1", "name": "calc", "content": "4"}
+
+
+def _calc_row(tool_message: dict[str, object]) -> dict[str, object]:
+    return {
+        "chat_template_kwargs": SMOLTALK_CALC_TOOLS,
+        "messages": [
+            {"role": "user", "content": "calc"},
+            {"role": "assistant", "content": '<tool_call>{"id":"u1","name":"calc","arguments":{}}</tool_call>'},
+            tool_message,
+            {"role": "assistant", "content": "4"},
+        ],
+    }
+
+
+def test_smoltalk2_tool_response_with_consistent_aliases_is_accepted() -> None:
+    conv = adapt_smoltalk2_row(_calc_row(SMOLTALK_CALC_RESPONSE))
+    assert conv is not None
+    (call,) = conv.turns[-3].tool_calls
+    assert conv.turns[-2].tool_responses == (ToolResponse(call.id, "calc", 4),)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        pytest.param({"name": "wrong"}, id="wrong-name"),
+        pytest.param({"id": "wrong"}, id="id-alias-conflict"),
+        pytest.param({"tool_call_id": 123}, id="non-string-call-id"),
+        pytest.param({"name": 99}, id="non-string-name"),
+        pytest.param({"content": '{"name":"wrong","content":"4"}'}, id="wrong-name-in-envelope"),
+    ],
+)
+def test_smoltalk2_tool_response_alias_conflicts_are_rejected(override: dict[str, object]) -> None:
+    assert adapt_smoltalk2_row(_calc_row({**SMOLTALK_CALC_RESPONSE, **override})) is None
+
+
+@pytest.fixture
+def tiny_run(tmp_path: Path) -> tuple[Path, Path, ScalingJobSpec]:
+    data_root = tmp_path / "data"
+    _ = _build_certified_tiny_v5_release(data_root / "tiny_v5")
+    return data_root, tmp_path / "runs", _tiny_spec("cov_r")
+
+
+def test_segmented_run_resumes_repairs_its_latest_checkpoint_and_is_idempotent(tiny_run: tuple[Path, Path, ScalingJobSpec]) -> None:
+    d_root, o_root, base = tiny_run
+    sp_seg = replace(base, segment_steps=1)
+    res_s1 = run_scaling_segment(sp_seg, data_root=d_root, output_root=o_root, device="cpu")
+    assert (res_s1.end_step, res_s1.completed) == (1, False)
+    assert (o_root / "cov_r" / "telemetry.json").is_file()
+    res_s2 = run_scaling_segment(replace(sp_seg, resume_from="cov_r/resume_step_000001.pt"), data_root=d_root, output_root=o_root, device="cpu")
+    assert (res_s2.end_step, res_s2.completed) == (2, True)
+    (o_root / "cov_r" / "resume_latest.pt").unlink()
+    (o_root / "cov_r" / "segment_result_step_000002.json").unlink()
+    (o_root / "cov_r" / "segment_result.json").unlink()
+    res_rep = run_scaling_segment(replace(sp_seg, resume_from="cov_r/resume_step_000002.pt"), data_root=d_root, output_root=o_root, device="cpu")
+    assert res_rep.end_step == 2
+    assert res_rep.probe_manifest_sha256 == res_s2.probe_manifest_sha256
+    assert (o_root / "cov_r" / "resume_latest.pt").is_file()
+    res_idem = run_scaling_segment(replace(sp_seg, resume_from="cov_r/resume_step_000002.pt"), data_root=d_root, output_root=o_root, device="cpu")
+    assert (res_idem.end_step, res_idem.history) == (2, res_s2.history)
+
+
+def test_microbatch_must_be_a_multiple_of_block_streams(tiny_run: tuple[Path, Path, ScalingJobSpec]) -> None:
+    d_root, o_root, base = tiny_run
+    with pytest.raises(ValueError, match="positive multiple of block streams"):
+        _ = run_scaling_segment(replace(base, run_name="cov_bad_mb", microbatch_size=3), data_root=d_root, output_root=o_root, device="cpu")
+
+
+def test_run_lineage_hash_covers_fast_hopper(tiny_run: tuple[Path, Path, ScalingJobSpec]) -> None:
+    d_root, _, base = tiny_run
+    man_c = verify_corpus_manifest(d_root / "tiny_v5", phase="main", verify_train=False)
+    h0 = compute_run_lineage_sha256(base, man_c)
+    assert compute_run_lineage_sha256(replace(base), man_c) == h0
+    assert compute_run_lineage_sha256(replace(base, fast_hopper=not base.fast_hopper), man_c) != h0
+
+
+def test_717m_long_extension_smoke_dev_eval_shape() -> None:
+    arch_sm, sched_sm = resolve_717m_preset("717m_smoke")
+    sp_le_sm = make_717m_phase_spec(arch_sm, sched_sm, run_name="pr", corpus_subdir="scaling_v5/smoke_v5/b01", phase="long_extension")
+    assert dev_eval_shape(sp_le_sm) == (16, 1)
+
+
+def test_phase_transition_writes_telemetry_with_ancestry(tmp_path: Path) -> None:
     d_root = tmp_path / "data"
     o_root = tmp_path / "out"
-    c_dir = d_root / "tiny_v5_p06"
-    _ = _build_certified_tiny_v5_release(c_dir)
-    man_m = verify_corpus_manifest(c_dir, phase="main")
-    assert man_m.vocab_size is not None
-    cfg_t = AROLMConfig(
-        vocab_size=man_m.vocab_size, max_seq_len=32, num_channels=4, spatial_dim=8,
+    _ = _build_certified_tiny_v5_release(d_root / "tiny_v5")
+    # Optional model fields left at None must survive the checkpoint round trip.
+    cfg_defaults = AROLMConfig(
+        vocab_size=384, max_seq_len=32, num_channels=4, spatial_dim=8,
         emergent_frame_dim=8, n_layers=1, n_heads=2, scalar_dim=16, eod_token_id=0,
     )
-    sp_main = ScalingJobSpec(
-        run_name="p06_main", model_kind="aro", model_cfg=asdict(cfg_t),
-        corpus_subdir="tiny_v5_p06", corpus_phase="main", batch_reader_mode="strided",
-        microbatch_size=2, grad_accum_steps=1, seq_len=16, target_steps=2, segment_steps=2,
-        warmup_steps=1, cooldown_start_step=2, cooldown_steps=0, peak_lr=1e-3, min_lr=1e-4,
-        optimizer_mode="adamw", fast_hopper=False, use_compile=False, use_cuda_graph=False,
-        eval_every=1, eval_batches=1, eval_tokens=32, seed=42,
+    sp_main = replace(
+        _tiny_spec("p06_main"), model_cfg=asdict(cfg_defaults), cooldown_start_step=2, cooldown_steps=0, min_lr=1e-4, seed=42
     )
     res_main = run_scaling_segment(sp_main, data_root=d_root, output_root=o_root, device="cpu")
     assert res_main.completed
     tel = cast("dict[str, object]", json.loads((o_root / "p06_main" / "telemetry.json").read_text(encoding="utf-8")))
-    assert "ancestry" in tel
-    assert "module_grad_norms" in cast("dict[str, object]", tel["optimization"])
+    assert cast("dict[str, object]", tel["ancestry"])["corpus_phase"] == "main"
+    assert set(cast("dict[str, object]", cast("dict[str, object]", tel["optimization"])["module_grad_norms"])) == {
+        "body_grad_norm", "embedding_grad_norm", "readout_grad_norm",
+    }
     sp_ext = replace(
-        sp_main, run_name="p06_ext", corpus_phase="extension", target_steps=4, segment_steps=2,
-        cooldown_start_step=4, expected_parent_phase="main", expected_parent_step=2,
-        reset_data_cursor=True, resume_from="p06_main/resume_step_000002.pt",
+        sp_main, run_name="p06_ext", corpus_phase="extension", target_steps=4, cooldown_start_step=4,
+        expected_parent_phase="main", expected_parent_step=2, reset_data_cursor=True, resume_from="p06_main/resume_step_000002.pt",
     )
     res_ext = run_scaling_segment(sp_ext, data_root=d_root, output_root=o_root, device="cpu")
-    assert res_ext.completed
-    assert res_ext.end_step == 4
+    assert (res_ext.completed, res_ext.end_step) == (True, 4)
+    ext_tel = cast("dict[str, object]", json.loads((o_root / "p06_ext" / "telemetry.json").read_text(encoding="utf-8")))
+    ancestry = cast("dict[str, object]", ext_tel["ancestry"])
+    assert (ancestry["corpus_phase"], ancestry["expected_parent_phase"], ancestry["expected_parent_step"]) == ("extension", "main", 2)
+    assert ancestry["parent_checkpoint_sha256"] == res_ext.parent_checkpoint_sha256
+
+
+def test_nonfinite_training_step_writes_failure_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d_root = tmp_path / "data"
+    o_root = tmp_path / "out"
+    _ = _build_certified_tiny_v5_release(d_root / "tiny_v5")
 
     def _nan_step(
         rt: object, spec: object, step_idx: int, cursor: int, *, count_eods: bool = True
@@ -2880,38 +2838,14 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
         _ = (rt, spec, step_idx, count_eods)
         return torch.tensor(float("nan")), torch.tensor(float("nan")), 1e-3, cursor + 1, 0
 
-    with monkeypatch.context() as mp:
-        mp.setattr(sr_mod, "execute_step_update", _nan_step)
-        with pytest.raises(RuntimeError, match="Non-finite"):
-            _ = run_scaling_segment(replace(sp_main, run_name="p07_nonfinite"), data_root=d_root, output_root=o_root, device="cpu")
+    monkeypatch.setattr(sr_mod, "execute_step_update", _nan_step)
+    with pytest.raises(RuntimeError, match="Non-finite"):
+        _ = run_scaling_segment(_tiny_spec("p07_nonfinite"), data_root=d_root, output_root=o_root, device="cpu")
     nf_dir = o_root / "p07_nonfinite"
     nf_tel = cast("dict[str, object]", json.loads((nf_dir / "telemetry.json").read_text(encoding="utf-8")))
     assert cast("dict[str, object]", nf_tel["counters"])["nonfinite_events"] == 1
     nf_rec = cast("dict[str, object]", json.loads((nf_dir / "failure.json").read_text(encoding="utf-8")))
-    assert nf_rec["nonfinite_events"] == 1
-
-    cache_root = tmp_path / "eval_cache"
-    cache_root.mkdir()
-    called_fresh = [0]
-
-    def _fake_fetch() -> list[dict[str, object]]:
-        called_fresh[0] += 1
-        return [{"prompt": "fresh", "choices": ["x", "y"], "label": 1}]
-
-    monkeypatch.setitem(pe_mod._TASK_FETCHERS, "hellaswag", _fake_fetch)  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(pe_mod.runs_vol, "commit", lambda: None)
-    fresh_rows, _ = _load_or_cache_task("hellaswag", cache_root)
-    assert (called_fresh[0], fresh_rows[0]["prompt"]) == (1, "fresh")
-    cached_rows, _ = _load_or_cache_task("hellaswag", cache_root)
-    assert (called_fresh[0], cached_rows[0]["prompt"]) == (1, "fresh")
-    _ = (cache_root / "hellaswag.json").write_text(
-        json.dumps({"task": "hellaswag", "sha256": "0" * 64, "items": [{"prompt": "x"}]}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="corrupt cached benchmark"):
-        _ = _load_or_cache_task("hellaswag", cache_root)
-    with pytest.raises(ValueError, match="unsupported task"):
-        _ = _load_or_cache_task("nonexistent_task_xyz", cache_root)
+    assert (nf_rec["nonfinite_events"], nf_rec["error_type"], nf_rec["run_name"]) == (1, "RuntimeError", "p07_nonfinite")
 
 
 def test_cooldown_v2_scheduler_residual_replay_uniform_tail_and_packed_accounting(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915

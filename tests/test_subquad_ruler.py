@@ -21,7 +21,7 @@ from aro.geometry import (
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.checkpoint import load_checkpoint
-from aro.nn_utils import backward_loss, seed_all
+from aro.nn_utils import seed_all
 from aro.train.scaling_runner import ScalingJobSpec, save_inference_checkpoint
 from tests.invariant_checks import audit_pure_forward_ops
 
@@ -68,9 +68,13 @@ def test_rational_subquad_formula_and_gradients() -> None:
         1.0 + phi.view(1, 1, 16, 16) / tau.view(1, 3, 1, 1)
     )
     assert float((d2 - ref).abs().max().item()) < 1e-12
-    backward_loss(d2.sum())
-    assert u.grad is not None
-    assert bool(torch.isfinite(u.grad).all().item())
+
+    def dist_sq(raw: torch.Tensor) -> torch.Tensor:
+        return time_ruler_dist_sq(
+            gamma_t, d_scale, phi.view(1, 1, 16, 16), rational_subquad_tau(raw).view(1, 3, 1, 1)
+        )
+
+    assert torch.autograd.gradcheck(dist_sq, (u,))
 
 
 @pytest.fixture(scope="module")
@@ -116,6 +120,7 @@ def test_rational_subquad_is_strictly_causal(
         p_a = subquad_fp64_model.forward_pure_probs(ids)
         p_b = subquad_fp64_model.forward_pure_probs(ids_mod)
     assert float((p_a[:, :10] - p_b[:, :10]).abs().max().item()) <= 1e-15
+    assert not torch.equal(p_a[:, 10:], p_b[:, 10:])
 
 
 def test_rational_subquad_is_sim_invariant(

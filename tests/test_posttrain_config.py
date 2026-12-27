@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal, cast
+from functools import partial
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -88,60 +90,45 @@ def _make_8k_ext_spec(**overrides: object) -> PostTrainSpec:
 
 
 def test_reference_report_requires_checkpoint_identity() -> None:
-    with pytest.raises(ValueError, match="eval_reference_sha256"):
-        _ = _make_8k_ext_spec(eval_reference_report_path="reference.json")
-    _ = _make_8k_ext_spec(eval_reference_report_path="reference.json", eval_reference_sha256="a" * 64)
+    for name in ("eval_reference_report_path", "eval_reference_checkpoint"):
+        with pytest.raises(ValueError, match=f"{name} requires explicit eval_reference_sha256"):
+            _ = _make_8k_ext_spec(**{name: "reference"})
+        _ = _make_8k_ext_spec(**{name: "reference", "eval_reference_sha256": "a" * 64})
+    with pytest.raises(ValueError, match="eval_reference_sha256 must be 64"):
+        _ = _make_8k_ext_spec(eval_reference_sha256="a" * 63)
 
 
-def test_checked_in_configs_load_validate_and_admit() -> None:
-    """Checked-in `configs/posttrain/*.json` files parse cleanly, match invariants, and admit."""
-    loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)
-    spec = loaded.spec
-    data_cfg = loaded.data_config
+def test_checked_in_campaigns_agree_with_their_data_recipes() -> None:
+    """Every checked-in campaign trains with the token target, batch shape and tokenizer its data was built for."""
+    paths = sorted(DEFAULT_CAMPAIGN_CONFIG_PATH.parent.glob("campaign*.json"))
+    assert DEFAULT_CAMPAIGN_CONFIG_PATH in paths
+    campaigns = [load_posttrain_config(path) for path in paths]
+    for loaded in campaigns:
+        spec, data_cfg = loaded.spec, loaded.data_config
+        assert loaded.tokenizer_relpath == data_cfg.tokenizer_relpath
+        assert (spec.sft_scored_tokens, spec.sft_batch_positions, spec.world_size, spec.max_seq_len) == (
+            data_cfg.sft_scored_tokens,
+            data_cfg.batch_positions,
+            data_cfg.world_size,
+            data_cfg.max_seq_len,
+        )
+        assert spec.parent_path is not None
+        assert spec.parent_sha256 is not None
+        assert loaded.expected_corpus_manifest_hash is not None
+        assert re.fullmatch(r"[0-9a-f]{64}", loaded.expected_corpus_manifest_hash)
+        for domain, target in data_cfg.domain_shares.items():
+            assert sum(data_cfg.hf_source_shares[domain].values()) + data_cfg.local_shares.get(
+                domain, 0
+            ) == pytest.approx(target)
+        assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
+        assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
+    # Runs and releases are stored by name, so a new campaign must not reuse either.
+    assert len({loaded.run_name for loaded in campaigns}) == len(campaigns)
+    assert len({loaded.spec.build_id for loaded in campaigns}) == len(campaigns)
+    assert len({loaded.data_config.canonical_sha256() for loaded in campaigns}) == len(campaigns)
 
-    assert loaded.run_name
-    assert spec.build_id
-    assert loaded.tokenizer_relpath
-    if loaded.expected_corpus_manifest_hash is not None:
-        assert len(loaded.expected_corpus_manifest_hash) == 64
-    if spec.eval_reference_sha256 is not None:
-        assert len(spec.eval_reference_sha256) == 64
-    assert spec.pilot_batches > 0
-    assert 0.0 <= spec.pilot_min_mixed_frac <= 1.0
 
-    assert data_cfg == load_data_config(DEFAULT_DATA_CONFIG_PATH)
-    assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
-    assert data_cfg.required_domains == tuple(data_cfg.domain_shares.keys())
-    assert data_cfg.nominal_sft_positions == (
-        nominal_sft_steps_for_scored_tokens(data_cfg.sft_scored_tokens, data_cfg.batch_positions)
-        * data_cfg.batch_positions
-    )
-    assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
-    assert len(data_cfg.canonical_sha256()) == 64
-
-    assert spec.world_size >= 1
-    assert spec.sft_packed_positions == spec.sft_steps * spec.sft_batch_positions
-    assert len(spec.canonical_sha256()) == 64
-
-    est = estimate(spec)
-    assert est.expected_compute_usd >= 0.0
-    assert est.reserved_usd == pytest.approx(1.20 * est.expected_compute_usd, rel=1e-9)
-    scaled_phase_budgets = PhaseBudgets(
-        sft=max(1.0, 1.25 * est.phase_usd.get("sft", 0.0)),
-        pref=max(1.0, 1.25 * est.phase_usd.get("pref", 0.0)),
-        rl=max(1.0, 1.25 * est.phase_usd.get("rl", 0.0)),
-        long_extension=max(1.0, 1.25 * est.phase_usd.get("long_extension", 0.0)),
-        eval=max(1.0, 1.25 * est.phase_usd.get("eval", 0.0)),
-        calibration=max(1.0, 1.25 * est.phase_usd.get("calibration", 0.0)),
-    )
-    spec_ok = replace(
-        spec,
-        budget_ceiling_usd=max(1.0, est.reserved_usd * 1.05),
-        phase_budgets=scaled_phase_budgets,
-    )
-    assert admit(spec_ok).admitted
-
-    # Exact derived property math on an explicit in-test `PostTrainSpec`.
+def test_spec_derives_steps_and_positions_from_counts() -> None:
     explicit = PostTrainSpec(
         gpu="H100:4",
         sft_batch_positions=65_536,
@@ -164,24 +151,31 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert explicit.rl_steps == 64
 
 
-def test_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
+def test_default_sft_campaign_keeps_the_v5_parent_and_budget() -> None:
     previous = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign.json"))
     loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)
-    assert previous.spec.build_id == "pt_cd2_v5"
-    cfg = loaded.data_config
-    prior = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_v7.json"))
-    assert loaded.spec.build_id != prior.spec.build_id
-    assert loaded.run_name != prior.run_name
-    assert cfg.canonical_sha256() != prior.data_config.canonical_sha256()
-    assert cfg.hf_source_shares["chat"]["smoltalk2_magpie"] < prior.data_config.hf_source_shares["chat"]["smoltalk2_magpie"]
     assert loaded.spec.parent_path == previous.spec.parent_path
     assert loaded.spec.parent_sha256 == previous.spec.parent_sha256
-    assert cfg.sft_scored_tokens == previous.data_config.sft_scored_tokens
-    assert cfg.domain_shares == previous.data_config.domain_shares
-    assert sum(cfg.local_shares.values()) <= cfg.max_local_scored_share
-    assert cfg.require_tested_imported_code
-    assert set(cfg.capability_panel_sha256) == {"dev_capability.jsonl", "final_capability.jsonl"}
+    assert loaded.data_config.sft_scored_tokens == previous.data_config.sft_scored_tokens
+    assert loaded.data_config.domain_shares == previous.data_config.domain_shares
+
+
+def test_published_v5_recipe_hash_is_unchanged_by_later_fields() -> None:
+    """The `pt_cd2_v5` receipt stores this hash, so fields added later must not enter it."""
+    previous = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign.json"))
+    assert previous.spec.build_id == "pt_cd2_v5"
+    assert previous.spec.tested_code_config_sha256 is None
     assert "capability_panel_sha256" not in previous.data_config.to_dict()
+    assert "require_tested_imported_code" not in previous.data_config.to_dict()
+    assert (
+        previous.data_config.canonical_sha256()
+        == "e98c6613ca00366a15aba497905d017d420cadcacfd38d3f7758f3aad02955a5"
+    )
+
+
+def test_capability_panels_are_pinned_by_distinct_hashes() -> None:
+    cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH)
+    assert set(cfg.capability_panel_sha256) == {"dev_capability.jsonl", "final_capability.jsonl"}
     no_pins = replace(cfg, capability_panel_sha256={})
     assert no_pins.canonical_sha256() != cfg.canonical_sha256()
     for pins in (
@@ -192,23 +186,21 @@ def test_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
     ):
         with pytest.raises(ValueError, match="capability panels"):
             _ = replace(cfg, capability_panel_sha256=pins)
-    assert loaded.spec.tested_code_config_sha256 == cfg.canonical_sha256()
-    assert previous.spec.tested_code_config_sha256 is None
+
+
+def test_tested_code_recipe_is_bound_to_sft_and_calibration_lineage() -> None:
+    loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)
+    assert loaded.data_config.require_tested_imported_code
+    assert loaded.spec.tested_code_config_sha256 == loaded.data_config.canonical_sha256()
     without = replace(loaded.spec, tested_code_config_sha256=None)
     assert without.canonical_sha256() != loaded.spec.canonical_sha256()
-    assert without.phase_canonical_sha256("sft") != loaded.spec.phase_canonical_sha256("sft")
-    assert without.phase_canonical_sha256("calibrate") != loaded.spec.phase_canonical_sha256("calibrate")
-    assert cfg.hf_source_shares["grounded"]["smoltalk2_table_gpt"] == 0
-    for domain, target in cfg.domain_shares.items():
-        assert sum(cfg.hf_source_shares[domain].values()) + cfg.local_shares.get(domain, 0) == pytest.approx(target)
-    assert PostTrainDataConfig.from_dict(cfg.to_dict()) == cfg
-    assert "require_tested_imported_code" not in previous.data_config.to_dict()
-    assert (
-        previous.data_config.canonical_sha256()
-        == "e98c6613ca00366a15aba497905d017d420cadcacfd38d3f7758f3aad02955a5"
-    )
+    for phase in ("sft", "calibrate"):
+        assert without.phase_canonical_sha256(phase) != loaded.spec.phase_canonical_sha256(phase)
+    assert without.phase_canonical_sha256("rl") == loaded.spec.phase_canonical_sha256("rl")
+    # The v5 recipe imports code from a source that has no tests.
+    previous = load_data_config(DEFAULT_DATA_CONFIG_PATH.with_name("data.json"))
     with pytest.raises(ValueError, match="No executable test contract"):
-        _ = replace(previous.data_config, require_tested_imported_code=True)
+        _ = replace(previous, require_tested_imported_code=True)
 
 
 def test_sft_recipe_distinguishes_source_priority_but_ignores_panel_key_order() -> None:
@@ -226,6 +218,8 @@ def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
     base = load_data_config(DEFAULT_DATA_CONFIG_PATH)
     assert replace(base, include_long_buckets=True).use_long_buckets is True
     assert replace(base, max_seq_len=4096).use_long_buckets is True
+    # Half of the packed positions are assumed to be scored, rounded up to a whole batch.
+    assert replace(base, sft_scored_tokens=65_537, batch_positions=65_536).nominal_sft_positions == 3 * 65_536
 
     bad_fields: list[tuple[str, dict[str, object]]] = [
         ("sft_scored_tokens", {"sft_scored_tokens": 0}),
@@ -249,7 +243,8 @@ def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
         ),
         ("unknown domain", {"local_shares": {**base.local_shares, "bogus": 0.01}}),
         ("must be non-negative", {"local_shares": {**base.local_shares, "chat": -0.01}}),
-        ("local_python_tool_share", {"local_python_tool_share": 0.99}),
+        ("local_python_tool_share cannot exceed", {"local_python_tool_share": 0.99}),
+        ("SFT parent exclusions", {"preference_parent_build_id": "pt_cd2_v5"}),
     ]
     for pattern, kwargs in bad_fields:
         with pytest.raises(ValueError, match=pattern):
@@ -263,6 +258,8 @@ def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
         _ = PostTrainDataConfig.from_dict(missing_raw)
     with pytest.raises(TypeError, match="hf_source_shares must be a mapping"):
         _ = PostTrainDataConfig.from_dict({**raw, "hf_source_shares": []})
+    with pytest.raises(TypeError, match="capability_panel_sha256 must be a mapping"):
+        _ = PostTrainDataConfig.from_dict({**raw, "capability_panel_sha256": []})
     with pytest.raises(TypeError, match="domain key must be str"):
         _ = PostTrainDataConfig.from_dict({**raw, "hf_source_shares": cast("object", {1: {}})})
     with pytest.raises(TypeError, match="mapping of string -> float"):
@@ -404,7 +401,11 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
         _ = gpu_hourly_rate_usd("TPUv9")
 
     assert segment_authorized_liability_usd(0, "H100!", 1) == pytest.approx(0.0)
-    assert segment_authorized_liability_usd(60, "H100!", 1, sandbox_allowance_usd=0.1) > 0.1
+    # A timeout is billed with its 30 s shutdown margin and its sandbox allowance.
+    liability = segment_authorized_liability_usd(60, "H100:4", 4, sandbox_allowance_usd=0.1)
+    assert liability == pytest.approx(90 * 4 * h100_rate / 3_600 + 0.1)
+    assert affordable_timeout_seconds(liability + 1e-9, "H100:4", 4, sandbox_allowance_usd=0.1) == 60
+    assert affordable_timeout_seconds(liability - 1e-3, "H100:4", 4, sandbox_allowance_usd=0.1) == 59
     assert affordable_timeout_seconds(0.0, "H100!", 1) == 0
     assert affordable_timeout_seconds(0.001, "H100!", 1) == 0
     assert affordable_timeout_seconds(1000.0, "H100!", 1, max_timeout_s=300) == 300
@@ -416,7 +417,7 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
     assert pref_off.pref_steps == 0
 
     checks: list[tuple[str, dict[str, object], PostTrainSpec]] = [
-        ("max_seq_len", {"max_seq_len": 1024}, base),
+        ("max_seq_len must be 2048, 4096, or 8192", {"max_seq_len": 1024}, base),
         ("stage='long_extension'", {"stage": "long_extension"}, base),
         ("extra_pretrain_tokens", {"extra_pretrain_tokens": 100}, ext_run),
         ("long_extension='run'", {"max_seq_len": 2048}, ext_run),
@@ -428,7 +429,8 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
         ("sft_scored_tokens", {"sft_scored_tokens": -1}, base),
         ("long_sft_fraction", {"long_sft_fraction": 1.5}, base),
         ("pref_method='off'", {"pref_pairs": 32}, pref_off),
-        ("pref_batch_pairs", {"pref_batch_pairs": 3}, base),
+        ("pref_slot_positions", {"pref_slot_positions": 4096}, base),
+        ("pref_batch_pairs must be a positive multiple of world_size", {"pref_batch_pairs": 3}, base),
         ("pref_pairs", {"pref_pairs": 33}, base),
         ("group_size", {"group_size": 1}, base),
         ("2 \\* world_size", {"rl_prompts_per_batch": 6}, base),
@@ -450,7 +452,7 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
         with pytest.raises(ValueError, match=pattern):
             _ = replace(target_spec, **kwargs)  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match="rl_action_tok_per_s must be finite and positive"):
         _ = ThroughputRates(rl_action_tok_per_s=0.0)
     with pytest.raises(ValueError, match="rl_mean_gen_tokens"):
         _ = ThroughputRates(rl_mean_gen_tokens=0.0)
@@ -522,10 +524,14 @@ def test_pricing_admission_and_affordable_rl_suggestion() -> None:  # noqa: PLR0
     # KL penalty, DPO reference scoring, B200 GPU, and 8K long_extension pricing.
     rl_only = replace(base, stage="rl")
     with_kl = replace(rl_only, rl_kl_coeff=0.01)
-    assert estimate(with_kl).rl.usd > estimate(rl_only).rl.usd
+    assert estimate(with_kl).rl.usd == pytest.approx(1.15 * estimate(rl_only).rl.usd)
     assert estimate(rl_only).cpu_sandbox.usd > 0.0
-    assert estimate(replace(base, pref_method="dpo")).pref.usd > estimate(base).pref.usd
-    assert estimate(replace(base, gpu="B200:2")).sft.usd > est.sft.usd
+    # DPO also runs the frozen reference, which adds a third to the cost of SimPO.
+    assert estimate(replace(base, pref_method="dpo")).pref.usd == pytest.approx(4 / 3 * est.pref.usd)
+    # At equal per-GPU throughput, cost follows the hourly rate and not the number of GPUs.
+    b200 = estimate(replace(base, gpu="B200:2"))
+    assert b200.sft.usd == pytest.approx(est.sft.usd * gpu_hourly_rate_usd("B200") / gpu_hourly_rate_usd("H100"))
+    assert b200.sft.wall_hours == pytest.approx(2 * est.sft.wall_hours)
     ext_spec = _make_8k_ext_spec()
     ext_est = estimate(ext_spec)
     assert ext_est.extension.usd > 0.0
@@ -663,33 +669,32 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     assert calibration_probes_for_mode("all", has_pref=True, has_rl=True) == frozenset({"sft", "pref", "rl", "eval"})
     assert calibration_probes_for_mode("all", has_pref=False, has_rl=False) == frozenset({"sft", "eval"})
 
-    def _cache_idx(
-        *,
-        baseline_sha256: str = "a" * 64,
-        eval_panel: Literal["dev", "locked"] = "dev",
-        eval_stage: str = "sft",
-        seed: int = 42,
-        public_eval_max_examples: int = 128,
-    ) -> str:
-        return eval_baseline_cache_index_relpath(
-            baseline_sha256=baseline_sha256,
-            eval_panel=eval_panel,
-            eval_stage=eval_stage,
-            cases_per_domain=32,
-            grounded_cases=32,
-            eval_max_new_tokens=1024,
-            max_seq_len=2048,
-            seed=seed,
-            public_eval_max_examples=public_eval_max_examples,
-        )
-
-    idx_rel = _cache_idx()
-    assert idx_rel == _cache_idx()
-    assert _cache_idx(baseline_sha256="b" * 64) != idx_rel
-    assert _cache_idx(seed=43) != idx_rel
-    assert _cache_idx(eval_panel="locked") != idx_rel
-    assert _cache_idx(eval_stage="pref") != idx_rel
-    assert _cache_idx(public_eval_max_examples=64) != idx_rel
+    # A cached baseline report is reusable only for exactly the same evaluation.
+    cache_index = partial(
+        eval_baseline_cache_index_relpath,
+        baseline_sha256="a" * 64,
+        eval_panel="dev",
+        eval_stage="sft",
+        cases_per_domain=32,
+        grounded_cases=32,
+        eval_max_new_tokens=1024,
+        max_seq_len=2048,
+        seed=42,
+        public_eval_max_examples=128,
+    )
+    paths = (
+        cache_index(),
+        cache_index(baseline_sha256="b" * 64),
+        cache_index(eval_panel="locked"),
+        cache_index(eval_stage="rl"),
+        cache_index(cases_per_domain=64),
+        cache_index(grounded_cases=64),
+        cache_index(eval_max_new_tokens=512),
+        cache_index(max_seq_len=8192),
+        cache_index(seed=43),
+        cache_index(public_eval_max_examples=64),
+    )
+    assert len(set(paths)) == len(paths)
 
     cal_pref_zero = replace(base, stage="calibrate", calibrate_for="pref", pref_method="simpo", pref_pairs=0)
     with pytest.raises(ValueError, match="No executable calibration probes"):
@@ -755,7 +760,9 @@ def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
             p_base, pref_slot_positions=p_base.pref_slot_positions // 2,
         ).phase_canonical_sha256(stage)
 
-    for st in ("sft", "pref", "rl", "eval", "calibrate", "long_extension"):
+    phases = ("sft", "pref", "rl", "eval", "calibrate", "long_extension")
+    assert len({p_base.phase_canonical_sha256(st) for st in phases}) == len(phases)
+    for st in phases:
         p = (
             replace(_make_8k_ext_spec(), stage="long_extension", eval_after="locked")
             if st == "long_extension"
@@ -763,7 +770,6 @@ def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
         )
         jobs = planned_jobs(p)
         assert jobs[0].kind == st
-        assert len(p.phase_canonical_sha256(st)) == 64
         if st in {"sft", "pref", "rl", "long_extension"}:
             assert jobs[-1].kind == "eval_locked"
 
@@ -951,6 +957,8 @@ def test_targeted_preference_campaign() -> None:
     assert cfg.data_config.targeted_preference_version == 2
     assert cfg.data_config.preference_parent_build_id == "pt_cd2_v5"
     assert cfg.data_config.preference_parent_manifest_sha256 == "dba370e3540f6197db5d2f201b15b9491339d6a48a5ce51431c5e1660ca871df"
+    with pytest.raises(ValueError, match="exactly 2048 pairs"):
+        _ = replace(cfg.data_config, pref_pairs=1024)
     for bad in ("", "..", "/root/x", "../x"):
         with pytest.raises(ValueError, match="pinned SFT parent"):
             _ = replace(cfg.data_config, preference_parent_build_id=bad)

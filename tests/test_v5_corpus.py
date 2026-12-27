@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -137,7 +139,7 @@ def _train_tiny_v5_tokenizer(tmp_path: Path) -> tuple[Tokenizer, str, tuple[byte
 
 
 def test_v5_tokenizer_qwen_regex_and_verified_loader(tmp_path: Path) -> None:
-    tok, tok_sha, byte_table, blens = _train_tiny_v5_tokenizer(tmp_path)
+    tok, _, byte_table, blens = _train_tiny_v5_tokenizer(tmp_path)
     assert len(V5_SPECIAL_TOKENS) == NUM_V5_SPECIAL_TOKENS == 32
     assert list(blens[:32]) == [0] * 32
     assert all(len(b) > 0 for b in byte_table[32:])
@@ -166,7 +168,6 @@ def test_v5_tokenizer_qwen_regex_and_verified_loader(tmp_path: Path) -> None:
         assert all(tid >= NUM_V5_SPECIAL_TOKENS for tid in ids)
         assert b"".join(byte_table[i] for i in ids) == f"a {sp} b".encode()
     assert encode_literal(tok, "") == ()
-    assert tok_sha
 
 
 def test_canonical_json_and_bounded_ast_parser() -> None:
@@ -525,7 +526,7 @@ def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) ->
     assert sum(res.targets_by_source.values()) == res.scored_targets
     assert res.record.token_count == res.stored_ids
     _ = write_v5_blocks_manifest(tmp_path, "main", [res])
-    assert len(stable_pack_digest({"ok": True})) == 64
+    assert stable_pack_digest({"ok": True, "a": [1]}) == hashlib.sha256(b'{"a":[1],"ok":true}').hexdigest()
 
     # Read back through the real production `StridedBlockReader`!
     manifest = load_block_manifest(tmp_path / "main" / "blocks.json")
@@ -728,9 +729,13 @@ def test_v5_recipe_quotas_routing_eval_writers_and_root_manifest(tmp_path: Path)
     root_fields: dict[str, object] = {"recipe_sha256": smoke.recipe_sha256(), "tokenizer_sha256": "a" * 64}
     root_sha = write_v5_root_manifest(tmp_path, root_fields)
     _ = write_v5_complete_marker(tmp_path, root_fields, root_sha)
-    assert len(root_sha) == 64
-    assert (tmp_path / "COMPLETE.json").is_file()
-    assert (tmp_path / "manifest.json").is_file()
+    assert root_sha == stable_pack_digest(root_fields)
+    written_manifest = cast("dict[str, object]", json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8")))
+    assert written_manifest == {**root_fields, "manifest_root_sha256": root_sha}
+    complete = cast("dict[str, object]", json.loads((tmp_path / "COMPLETE.json").read_text(encoding="utf-8")))
+    assert complete["manifest_root_sha256"] == root_sha
+    assert complete["recipe_sha256"] == smoke.recipe_sha256()
+    assert complete["tokenizer_sha256"] == "a" * 64
 
 
 def test_v5_long_eval_quotas_use_long_capable_sources_only() -> None:
@@ -1321,13 +1326,19 @@ def test_cooldown_v2_recipe_b01_invariance_tail_verifier_and_builder_helpers(tmp
     _ = write_v5_capability_eval_panel(eval_dir / "final_capability.jsonl", [("code_psm", fim_hex, cap_rec)])
 
     f_content, f_tokens, f_long_pfx, pfx_len = _build_frozen_eval_exclusion_digests(eval_dir, tok)
-    assert rendered_token_ids_digest(dev_ids) in f_tokens
-    assert rendered_token_ids_digest(fin_ids) in f_tokens
-    assert rendered_token_ids_digest(cap_rec.body_ids) in f_tokens
-    assert rendered_token_ids_digest(long_ids) in f_long_pfx
+    assert f_long_pfx == {rendered_token_ids_digest(long_ids)}
+    assert f_tokens == {
+        rendered_token_ids_digest(dev_ids),
+        rendered_token_ids_digest(fin_ids),
+        rendered_token_ids_digest(cap_rec.body_ids),
+        *f_long_pfx,
+    }
     assert pfx_len == len(long_ids)
-    assert ExactDocDeduplicator.content_digest(dev_text, preserve_code_format=False) in f_content
-    assert bytes.fromhex(fim_hex) in f_content
+    fin_text = "    def compute_norm(xs: list[float]) -> float:\n"
+    assert f_content == {
+        *(ExactDocDeduplicator.content_digest(t, preserve_code_format=p) for t in (dev_text, fin_text) for p in (False, True)),
+        bytes.fromhex(fim_hex),
+    }
 
     # 5. Stage 3 Cooldown V2 job specs preserve holdout seed 42, shuffle seed 42+1009, and exact selectors.
     raw_jobs, cap_jobs = build_cooldown_v2_stage3_jobs(
@@ -1617,8 +1628,7 @@ def test_cooldown_v2_p0_2_magpie_first_exchange_exclusion_and_routing(tmp_path: 
     )
 
     f_content, f_tokens, _, _ = _build_frozen_eval_exclusion_digests(eval_dir, tok)
-    assert rendered_token_ids_digest(rec_first_nosys.body_ids) in f_tokens
-    assert rendered_token_ids_digest(rec_first_sys.body_ids) in f_tokens
+    assert {rendered_token_ids_digest(rec_first_nosys.body_ids), rendered_token_ids_digest(rec_first_sys.body_ids)} <= f_tokens
 
     # Both multi-turn V2 Magpie rows MUST be excluded because their first exchange is in frozen eval!
     dec_nosys = evaluate_magpie_cd2_row(
@@ -1655,9 +1665,9 @@ def test_cooldown_v2_p0_2_magpie_first_exchange_exclusion_and_routing(tmp_path: 
         render_conversation(tok, c_full_sys).body_ids, system_turn_prefix=sys_pfx
     )
     assert pfx_nosys is not None
-    assert rendered_token_ids_digest(pfx_nosys) in f_tokens
     assert pfx_sys is not None
-    assert rendered_token_ids_digest(pfx_sys) in f_tokens
+    assert np.array_equal(pfx_nosys, rec_first_nosys.body_ids)
+    assert np.array_equal(pfx_sys, rec_first_sys.body_ids)
 
     # 2. Holdout routing: full routes to train, first exchange routes to dev -> MUST be excluded!
     holdout_first_row = _find_row_with_splits(want_full_split="train", want_first_split="dev", with_system=False)
@@ -1973,17 +1983,24 @@ def test_cooldown_v2_p1_1_fim_parent_alias_reconstruction(tmp_path: Path) -> Non
 
 def test_cooldown_v2_p2_final_1000_updates_verifier_and_stage3_retries() -> None:
     """P2: Verify final-1000-updates chat/reasoning/tools certification and Stage 3 retries=0."""
+    import ast  # noqa: PLC0415
     import inspect  # noqa: PLC0415
 
     from tools import modal_build_corpus as mbc  # noqa: PLC0415
 
-    # 1. Stage 3 Modal functions must have retries=0 (no expensive deterministic ingestion retries).
-    src_text = inspect.getsource(mbc)
-    for fn_name in ("def stage3_ingest_raw_shard", "def stage3_ingest_capability_source"):
-        pos = src_text.index(fn_name)
-        decorator_block = src_text[max(0, pos - 350) : pos]
-        assert "retries=0" in decorator_block
-        assert "max_retries" not in decorator_block
+    # 1. Stage 3 Modal functions must declare retries=0 (no expensive deterministic ingestion retries).
+    #    Modal exposes no retry policy on the Function object, so read the decorator keywords.
+    mbc_tree = ast.parse(inspect.getsource(mbc))
+    fn_defs = {n.name: n for n in ast.walk(mbc_tree) if isinstance(n, ast.FunctionDef)}
+    for fn_name in ("stage3_ingest_raw_shard", "stage3_ingest_capability_source"):
+        retry_kws = [
+            kw
+            for dec in fn_defs[fn_name].decorator_list
+            if isinstance(dec, ast.Call)
+            for kw in dec.keywords
+            if kw.arg is not None and "retries" in kw.arg
+        ]
+        assert [(kw.arg, ast.literal_eval(kw.value)) for kw in retry_kws] == [("retries", 0)]
 
     # 2. verify_cooldown_v2_tail_composition certifies final 1,000 reader updates for chat, reasoning, tools.
     blocks_ok: list[dict[str, object]] = [

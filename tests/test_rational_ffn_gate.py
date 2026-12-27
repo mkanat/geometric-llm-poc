@@ -58,6 +58,8 @@ def test_rational_sigmoid_values_symmetry_and_smooth_derivative() -> None:
     assert float(g.max().item()) <= 1.0
     # g(0) = 0.5 and symmetry g(-z) = 1 - g(z)
     assert abs(float(g[6].item()) - 0.5) < 1e-15
+    # g(1) = 1 - 1 / (2 + 1 + 1/2 + 1/6 + 1/24)
+    assert abs(float(g[8].item()) - 65.0 / 89.0) < 1e-15
     assert float((g + g.flip(0) - 1.0).abs().max().item()) < 1e-15
 
     # Exact smooth derivative g'(0) = 0.25 and g'(+-1e-6) ~= 0.25 (zero kink!)
@@ -71,18 +73,19 @@ def test_rational_sigmoid_values_symmetry_and_smooth_derivative() -> None:
     assert float(pts.grad[2:-2].min().item()) > 0.0
 
 
-def test_rational_sigmoid_fp32_tails_have_finite_gradients() -> None:
+def test_rational_sigmoid_fp32_tails_match_fp64() -> None:
+    # t**4 / 24 overflows FP32 at 1e12.
     pts32 = torch.tensor(
-        [-1000.0, -50.0, -5.0, 0.0, 5.0, 50.0, 1000.0],
+        [-1e12, -1000.0, -50.0, -5.0, 0.0, 5.0, 50.0, 1000.0, 1e12],
         dtype=torch.float32,
         requires_grad=True,
     )
-    g32 = rational_sigmoid(pts32)
-    backward_loss(g32.sum())
-    assert pts32.grad is not None
-    assert bool(torch.isfinite(g32).all().item())
-    assert bool(torch.isfinite(pts32.grad).all().item())
-    assert abs(float(pts32.grad[3].item()) - 0.25) < 1e-7
+    pts64 = pts32.detach().double().requires_grad_()
+    g32, g64 = rational_sigmoid(pts32), rational_sigmoid(pts64)
+    (d32,) = torch.autograd.grad(g32.sum(), pts32)
+    (d64,) = torch.autograd.grad(g64.sum(), pts64)
+    torch.testing.assert_close(g32.double(), g64, rtol=1e-6, atol=1e-30)
+    torch.testing.assert_close(d32.double(), d64, rtol=1e-6, atol=1e-30)
 
 
 def test_rational_swiglu_packed_gradcheck_including_zero() -> None:
@@ -155,14 +158,15 @@ def test_p128_readout_purity_extreme_gaps_and_static_decode() -> None:
     assert len(audit.transcendental_ops) == 0
     assert abs(float((probs.sum(dim=-1) - 1.0).abs().max().item())) < 1e-6
 
-    # Extreme gaps stay finite and normalized with log2_power=7 (p=128)
+    # Extreme gaps vanish instead of overflowing with log2_power=7 (p=128)
     w = alg_gap_weights(
         torch.tensor([[0.0, 1.0, 1e3, 1e6, 1e9]], dtype=torch.float32),
         torch.tensor(16.0, dtype=torch.float32),
         log2_power=7,
     )
-    assert bool(torch.isfinite(w).all().item())
-    assert abs(float(w.sum().item()) - 1.0) < 1e-6
+    near = (1.0 + 16.0 / 128.0) ** -128
+    expected = torch.tensor([[1.0, near, 0.0, 0.0, 0.0]]) / (1.0 + near)
+    torch.testing.assert_close(w, expected, rtol=1e-5, atol=0)
 
     m64 = m.double().eval()
     p_base = m64.forward_pure_probs(x)

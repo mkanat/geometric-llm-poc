@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import subprocess
-from dataclasses import fields, replace
+from dataclasses import MISSING, fields, replace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -27,7 +26,10 @@ from aro.nn_utils import (
     ensure_adamw_fused_flag,
     step_optimizer,
 )
-from aro.train.modal_train import run_scaling_segment_payload
+from aro.train.modal_train import (
+    configure_triton_libdevice,
+    run_scaling_segment_payload,
+)
 from aro.train.scaling_runner import (
     ScalingJobSpec,
     check_cost_admission,
@@ -141,9 +143,13 @@ def test_wsd_lr_warmup_stable_and_linear_cooldown() -> None:
 def test_next_strided_packed_batch_reads_streams_and_guards_short_data() -> None:
     big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
     xb0, yb0 = next_strided_packed_batch(big, 0, effective_batch=4, seq_len=4)
-    xb1, _ = next_strided_packed_batch(big, 1, effective_batch=4, seq_len=4)
-    assert torch.equal(yb0[:, :-1], xb0[:, 1:])
-    assert not torch.equal(xb0, xb1)
+    xb1, yb1 = next_strided_packed_batch(big, 1, effective_batch=4, seq_len=4)
+    # 256 usable tokens split into 4 streams of stride 64; step k reads window k of each stream.
+    starts = torch.arange(4).unsqueeze(1) * 64 + torch.arange(4)
+    assert torch.equal(xb0, starts)
+    assert torch.equal(yb0, starts + 1)
+    assert torch.equal(xb1, starts + 4)
+    assert torch.equal(yb1, starts + 5)
     with pytest.raises(ValueError, match="Strided dataset has"):
         _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
 
@@ -162,29 +168,64 @@ def test_cost_admission_reserves_twenty_percent_headroom() -> None:
         )
 
 
-def test_scaling_job_spec_payload_round_trip() -> None:
+def test_scaling_job_spec_payload_round_trips_every_field_through_json() -> None:
     spec = ScalingJobSpec(
-        "r",
-        "aro",
-        _tiny_aro_cfg(),
-        "mini",
-        milestone_steps=(2,),
-        cooldown_start_step=1,
-        cooldown_steps=1,
-    )
-    assert ScalingJobSpec.from_payload(spec.to_payload()) == spec
-    spec_exp = ScalingJobSpec(
-        "e",
-        "aro",
-        _tiny_aro_cfg(),
-        "mini",
+        run_name="r",
+        model_kind="aro",
+        model_cfg=_tiny_aro_cfg(),
+        corpus_subdir="mini",
+        target_steps=7,
+        segment_steps=3,
+        microbatch_size=5,
+        grad_accum_steps=2,
+        seq_len=16,
+        peak_lr=2e-3,
         min_lr=1e-4,
+        warmup_steps=4,
+        cooldown_start_step=5,
+        cooldown_steps=2,
+        cooldown_curve="one_minus_sqrt",
+        weight_decay=0.1,
+        emb_weight_decay=0.01,
+        optimizer_mode="muon_adamw",
+        beta2=0.95,
+        grad_clip=0.5,
+        precision="fp64",
+        seed=7,
         emb_seed=11,
         body_seed=22,
+        freeze_embeddings=True,
+        resume_from="r/resume_latest.pt",
+        milestone_steps=(2, 7),
+        extra_milestone_steps=(6,),
+        eval_every=3,
+        eval_batches=2,
+        use_cuda_graph=False,
+        use_compile=True,
+        gpu="H100!:2",
+        corpus_phase="extension",
+        reset_data_cursor=True,
+        fast_hopper=True,
+        fp8_mode="safe",
+        adamw_lr_scale=0.5,
+        eval_tokens=512,
+        expected_parent_step=4,
+        expected_parent_phase="main",
+        world_size=2,
     )
-    assert ScalingJobSpec.from_payload(spec_exp.to_payload()) == spec_exp
-    assert spec.resolved_min_lr == pytest.approx(0.1 * spec.peak_lr)
-    assert spec_exp.resolved_min_lr == pytest.approx(1e-4)
+    # Only fields with a single allowed value keep their default.
+    single_choice = {"batch_reader_mode"}
+    for f in fields(ScalingJobSpec):
+        default = cast("object", f.default)
+        if default is not MISSING and f.name not in single_choice:
+            assert getattr(spec, f.name) != default, f.name
+    wire = cast("dict[str, object]", json.loads(json.dumps(spec.to_payload())))
+    assert ScalingJobSpec.from_payload(wire) == spec
+
+
+def test_scaling_job_spec_resolves_min_lr_from_peak_lr_when_unset() -> None:
+    assert ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini").resolved_min_lr == pytest.approx(3e-4)
+    assert ScalingJobSpec("e", "aro", _tiny_aro_cfg(), "mini", min_lr=1e-4).resolved_min_lr == pytest.approx(1e-4)
 
 
 @pytest.mark.parametrize(
@@ -271,6 +312,9 @@ def test_copy_aro_body_weights_copies_body_but_not_embeddings() -> None:
         ScalingJobSpec("d", "aro", cfg, "mini", body_seed=2, emb_seed=2)
     )
     emb_before = dst.token_emb.detach().clone()
+    with torch.no_grad():
+        _ = src.log_gamma.add_(0.37)
+    assert not torch.equal(src.log_gamma, dst.log_gamma)
     copy_aro_body_weights(src, dst)
     for (name, p_src), (_, p_dst) in zip(
         src.named_parameters(), dst.named_parameters(), strict=True
@@ -370,8 +414,18 @@ def test_segment_payload_runs_and_resumes_restoring_process_state(
 ) -> None:
     data_root, subdir = packed_corpus
     out_root = tmp_path / "runs_aro"
+    # A libdevice the segment will pin, so restoring the unset variable is observable.
+    purelib = tmp_path / "purelib"
+    libdevice = purelib / "nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc"
+    libdevice.parent.mkdir(parents=True)
+    _ = libdevice.write_bytes(b"fake libdevice")
+    monkeypatch.setattr("aro.train.modal_train.sysconfig.get_paths", lambda: {"purelib": str(purelib)})
     monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
-    threads_before = torch.get_num_threads()
+    pinned, _ = configure_triton_libdevice()
+    assert os.environ["TRITON_LIBDEVICE_PATH"] == pinned
+    monkeypatch.delenv("TRITON_LIBDEVICE_PATH")
+    threads_outer = torch.get_num_threads()
+    torch.set_num_threads(3)
     aro_spec = _tiny_segment_spec(
         subdir,
         run_name="aro_mini",
@@ -381,14 +435,18 @@ def test_segment_payload_runs_and_resumes_restoring_process_state(
         eval_every=2,
         precision="fp32",
     )
-    res = run_scaling_segment_payload(
-        aro_spec.to_payload(),
-        data_root=str(data_root),
-        output_root=str(out_root),
-        device="cpu",
-    )
+    try:
+        res = run_scaling_segment_payload(
+            aro_spec.to_payload(),
+            data_root=str(data_root),
+            output_root=str(out_root),
+            device="cpu",
+        )
+        threads_after = torch.get_num_threads()
+    finally:
+        torch.set_num_threads(threads_outer)
     assert res["completed"] is True
-    assert torch.get_num_threads() == threads_before
+    assert threads_after == 3
     assert "TRITON_LIBDEVICE_PATH" not in os.environ
 
     res_resumed = run_scaling_segment_payload(
@@ -440,6 +498,7 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     artifacts = list((out_root / ".compile_artifacts_strict").glob("*.bin"))
     assert len(artifacts) == 1
     assert artifacts[0].stat().st_size > 0
+    artifact_bytes = artifacts[0].read_bytes()
 
     # A second compiled segment hits the persisted cache artifact cleanly.
     res2 = run_scaling_segment_payload(
@@ -451,6 +510,8 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     assert float(str(res2["final_dev_nll"])) == pytest.approx(
         eager.final_dev_nll, abs=1e-5
     )
+    assert list((out_root / ".compile_artifacts_strict").glob("*.bin")) == artifacts
+    assert artifacts[0].read_bytes() == artifact_bytes
 
 
 def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
@@ -489,7 +550,7 @@ def test_cuda_graph_accumulation_matches_eager_training(
     assert graphed.final_dev_nll == pytest.approx(eager.final_dev_nll, abs=1e-5)
 
 
-def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
+def test_resume_rejects_mismatched_tokenizer_or_corpus(
     tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
@@ -550,6 +611,12 @@ def test_divergent_training_fails_loudly(
         _ = run_scaling_segment(
             spec, data_root=data_root, output_root=tmp_path, device="cpu"
         )
+    telemetry = cast(
+        "dict[str, object]",
+        json.loads((tmp_path / "nan_run" / "telemetry.json").read_text(encoding="utf-8")),
+    )
+    assert telemetry["status"] == "failed"
+    assert telemetry["error_type"] == "RuntimeError"
 
 
 def test_current_git_revision_outside_and_inside_a_checkout(
@@ -697,13 +764,7 @@ def test_sharded_v5_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     assert r_ext.tokens_seen == 128
     assert r_ext.distinct_tokens_seen == 128
 
-    # Sharded corpora read strided blocks only; a contiguous request is an error, not ignored.
-    with pytest.raises(ValueError, match="batch_reader_mode"):
-        _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"batch_reader_mode": "contiguous"})
-
-    # Reject unknown corpus_phase, non-positive step counts, or mismatched block shape cleanly.
-    with pytest.raises(ValueError, match="corpus_phase"):
-        _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"corpus_phase": "bad"})
+    # Reject non-positive step counts or mismatched block shape cleanly.
     with pytest.raises(ValueError, match="must be positive"):
         _ = run_scaling_segment(
             replace(main_spec, run_name="v5_zero_seg", segment_steps=0),
@@ -744,7 +805,11 @@ def test_sharded_v5_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     )
     assert r_double.completed is True
     assert r_double.data_cursor == 2
-    assert r_double.history[-1].dev_bpb_kind == "exact_target_bytes"
+    # Step 1 of a 2-step warmup runs at half the peak LR; AdamW groups run at 0.67 of the Muon LR.
+    last = r_double.history[-1]
+    assert last.lr == pytest.approx(0.5 * main_spec.peak_lr)
+    assert last.optimizer_group_lrs is not None
+    assert sorted({round(v / last.lr, 9) for v in last.optimizer_group_lrs.values()}) == [0.67, 1.0]
     # Finished-run shortcut MUST validate model_config before returning cached result!
     with pytest.raises(ValueError, match="model_config"):
         _ = run_scaling_segment(
@@ -901,15 +966,14 @@ def test_finished_segment_rerun_returns_stored_result_without_rewriting(
     repaired = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
     assert repaired == first
     result_path.unlink()
-    if step_res.is_file():
-        step_res.unlink()
+    step_res.unlink()
     recovered = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
     assert recovered.completed is True
     assert recovered.end_step == 2
     assert recovered.final_dev_nll == first.final_dev_nll
 
 
-def test_fast_hopper_cpu_segment_runs_finitely_with_muon_adamw(
+def test_fast_hopper_cpu_segment_tracks_strict_muon_adamw_training(
     tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
@@ -925,8 +989,19 @@ def test_fast_hopper_cpu_segment_runs_finitely_with_muon_adamw(
         fast_hopper=True,
     )
     res = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    strict = run_scaling_segment(
+        replace(spec, run_name="strict_cpu", fast_hopper=False),
+        data_root=data_root,
+        output_root=tmp_path,
+        device="cpu",
+    )
     assert res.completed is True
-    assert all(math.isfinite(h.train_loss) for h in res.history)
+    fast_losses = [h.train_loss for h in res.history]
+    strict_losses = [h.train_loss for h in strict.history]
+    # Selective BF16 operands perturb, but must not change, the training trajectory.
+    assert fast_losses != strict_losses
+    assert fast_losses == pytest.approx(strict_losses, abs=5e-3)
+    assert res.final_dev_nll == pytest.approx(strict.final_dev_nll, abs=5e-3)
 
 
 def test_muon_adamw_puts_aro_scalar_projections_on_muon_and_needs_eligible_params() -> None:
@@ -951,15 +1026,28 @@ def test_muon_adamw_puts_aro_scalar_projections_on_muon_and_needs_eligible_param
         "layers.0.geom_ffn.scalar_branch.s_w3.weight",
     ]
 
-    # Exercise batched Muon step + state_dict validation/rollback.
+    # A batched Muon step updates the Muon weights, and its state reloads into a fresh optimizer.
     with fast_hopper_mode():
         batched = build_model_optimizer(aro, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
     assert isinstance(batched, HybridMuonAdamW)
+    assert batched.muon is not None
+    muon_params = [p for g in batched.muon.param_groups for p in cast("list[torch.Tensor]", g["params"])]
+    before = [p.detach().clone() for p in muon_params]
     ids = torch.randint(0, _VOCAB, (2, 4))
     backward_loss(aro.forward_loss(ids, ids))
     step_optimizer(batched)
-    saved_sd = batched.state_dict()
-    batched.load_state_dict(saved_sd)
+    assert all(not torch.equal(p, b) for p, b in zip(muon_params, before, strict=True))
+    reloaded = build_model_optimizer(aro, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+    assert isinstance(reloaded, HybridMuonAdamW)
+    reloaded.load_state_dict(batched.state_dict())
+    assert reloaded.muon is not None
+    for p in muon_params:
+        torch.testing.assert_close(
+            cast("dict[str, torch.Tensor]", reloaded.muon.state[p])["momentum_buffer"],
+            cast("dict[str, torch.Tensor]", batched.muon.state[p])["momentum_buffer"],
+            rtol=0.0,
+            atol=0.0,
+        )
 
     # A module without `layers.*.scalar_branch.*` 2D weights is rejected.
     with pytest.raises(ValueError, match="found no Muon-eligible parameters"):
@@ -972,7 +1060,7 @@ _NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires
 
 
 @_NEEDS_CUDA
-def test_cuda_aro_muon_adamw_segment_trains_finitely(
+def test_cuda_graph_muon_adamw_segment_matches_eager_cuda_segment(
     tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
@@ -990,8 +1078,19 @@ def test_cuda_aro_muon_adamw_segment_trains_finitely(
         fast_hopper=True,
     )
     res = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cuda")
+    eager = run_scaling_segment(
+        replace(spec, run_name="cuda_aro_muon_eager", use_cuda_graph=False),
+        data_root=data_root,
+        output_root=tmp_path,
+        device="cuda",
+    )
     assert res.completed
-    assert all(math.isfinite(h.train_loss) for h in res.history)
+    assert res.end_step == 4
+    # CUDA Graph replay runs the same kernels as eager stepping, so the trajectories agree.
+    assert [h.train_loss for h in res.history] == pytest.approx(
+        [h.train_loss for h in eager.history], abs=1e-4
+    )
+    assert res.final_dev_nll == pytest.approx(eager.final_dev_nll, abs=1e-4)
 
 
 _SHA = "ab" * 32
@@ -1052,8 +1151,7 @@ def test_strided_block_reader_rejects_truncated_or_altered_shards(tmp_path: Path
         _ = StridedBlockReader(tmp_path, BlockManifest((_block(),))).batch(0)
 
 
-def test_717m_cfg_wsd_stable_step_and_fused_capturable_sync() -> None:
-    """Verify 717M Arm C config, WSD stable step predicate, implicit frame_dim init, and capturable sync."""
+def test_717m_arm_c_config_dimensions() -> None:
     from aro.train.sota_717m import build_717m_aro_cfg  # noqa: PLC0415
 
     arm_c = build_717m_aro_cfg("c6")
@@ -1065,13 +1163,21 @@ def test_717m_cfg_wsd_stable_step_and_fused_capturable_sync() -> None:
     )
     assert arm_c.resolved_frame_dim == 128
 
-    # init_scaling_model handles omitted emergent_frame_dim via resolved_frame_dim.
+
+def test_init_scaling_model_defaults_frame_dim_to_spatial_dim() -> None:
     cfg_no_frame = _tiny_aro_cfg()
     _ = cfg_no_frame.pop("emergent_frame_dim", None)
-    spec = _tiny_segment_spec("unused", run_name="implicit_frame", model_cfg=cfg_no_frame)
-    model = init_scaling_model(spec)
-    assert isinstance(model, AROLanguageModel)
+    implicit = init_scaling_model(_tiny_segment_spec("unused", model_cfg=cfg_no_frame))
+    explicit = init_scaling_model(_tiny_segment_spec("unused", model_cfg=_tiny_aro_cfg()))
+    assert implicit.cfg.resolved_frame_dim == implicit.cfg.spatial_dim
+    implicit_state = cast("dict[str, torch.Tensor]", implicit.state_dict())
+    explicit_state = cast("dict[str, torch.Tensor]", explicit.state_dict())
+    assert implicit_state.keys() == explicit_state.keys()
+    for name, tensor in implicit_state.items():
+        assert torch.equal(tensor, explicit_state[name]), name
 
+
+def test_is_wsd_stable_step_excludes_warmup_and_cooldown() -> None:
     sched = WsdSchedule(
         peak_lr=1e-3, min_lr=1e-4, warmup_steps=2, cooldown_start_step=7, cooldown_steps=3
     )
@@ -1089,6 +1195,9 @@ def test_717m_cfg_wsd_stable_step_and_fused_capturable_sync() -> None:
     ]
     assert is_wsd_stable_step(5, WsdSchedule(peak_lr=1e-3, min_lr=1e-4, warmup_steps=2))
 
+
+def test_ensure_adamw_fused_flag_clears_fused_and_capturable() -> None:
+    model = init_scaling_model(_tiny_segment_spec("unused"))
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     opt.param_groups[0]["fused"] = True
     opt.param_groups[0]["capturable"] = True
@@ -1100,22 +1209,29 @@ def test_717m_cfg_wsd_stable_step_and_fused_capturable_sync() -> None:
 def test_dev_eval_shape_preserves_total_sequences_and_bounds_chunk() -> None:
     from aro.train.scaling_runner import dev_eval_shape  # noqa: PLC0415
 
+    # Eval chunks hold at most 8192 tokens and at most one microbatch, and divide the
+    # eval_batches * grad_accum * microbatch sequences evenly: the largest such divisor is used.
     cases = [
-        (128, 1, 512, 8, 16),
-        (32, 1, 2048, 8, 4),
-        (2, 2, 16, 3, 2),
-        (17, 1, 512, 8, 16),
-        (34, 1, 512, 8, 16),
-        (33, 1, 2048, 8, 4),
-        (66, 1, 2048, 8, 4),
+        # (microbatch, grad_accum, seq_len, eval_batches) -> (n_batches, eval_microbatch)
+        ((128, 1, 512, 8), (64, 16)),
+        ((32, 1, 2048, 8), (64, 4)),
+        ((2, 2, 16, 3), (6, 2)),
+        ((17, 1, 512, 8), (17, 8)),  # 136 sequences: 16 does not divide, 8 does.
+        ((34, 1, 512, 8), (17, 16)),
+        ((33, 1, 2048, 8), (66, 4)),
+        ((66, 1, 2048, 8), (132, 4)),
     ]
-    for mb, ga, seq, eb, cap in cases:
+    for (mb, ga, seq, eb), expected in cases:
         spec = _tiny_segment_spec(
             "unused", microbatch_size=mb, grad_accum_steps=ga, seq_len=seq, eval_batches=eb
         )
-        n_batches, eval_mb = dev_eval_shape(spec)
-        assert n_batches * eval_mb == eb * ga * mb
-        assert 1 <= eval_mb <= min(cap, mb)
+        assert dev_eval_shape(spec) == expected, (mb, ga, seq, eb)
+    # A frozen eval_tokens budget fixes the sequence count regardless of grad accumulation.
+    for ga in (4, 8):
+        frozen = _tiny_segment_spec(
+            "unused", microbatch_size=32, grad_accum_steps=ga, seq_len=512, eval_batches=8, eval_tokens=4096
+        )
+        assert dev_eval_shape(frozen) == (1, 8)
     bad = _tiny_segment_spec(
         "unused", microbatch_size=4, grad_accum_steps=1, seq_len=16, eval_batches=0
     )
@@ -1123,12 +1239,9 @@ def test_dev_eval_shape_preserves_total_sequences_and_bounds_chunk() -> None:
         _ = dev_eval_shape(bad)
 
 
-def test_metrics_jsonl_stream_and_pilot_cooldown_override(
+def test_eval_intervals_append_metrics_jsonl_rows(
     tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
-    """Eval intervals append structured metrics.jsonl rows, and pilot specs accept cooldown overrides."""
-    from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset  # noqa: PLC0415
-
     data_root, subdir = packed_corpus
     spec = _tiny_segment_spec(
         subdir,
@@ -1148,7 +1261,13 @@ def test_metrics_jsonl_stream_and_pilot_cooldown_override(
         if ln.strip()
     ]
     assert [int(cast("int", r["step"])) for r in rows] == [1, 2, 4]
-    assert all("dev_bpb" in r and "tokens_per_sec" in r and "grad_norm" in r for r in rows)
+    assert all("tokens_per_sec" in r for r in rows)
+    assert [r["dev_bpb"] for r in rows] == [round(h.dev_bpb, 6) for h in res.history]
+    assert [r["grad_norm"] for r in rows] == [round(h.grad_norm, 6) for h in res.history]
+
+
+def test_717m_pilot_spec_accepts_target_and_cooldown_overrides() -> None:
+    from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset  # noqa: PLC0415
 
     arch, sched = resolve_717m_preset("717m_pilot_c6")
     pilot_spec = make_717m_phase_spec(
@@ -1234,7 +1353,7 @@ def test_cooldown_v2_child_release_transition_lineage_and_strict_same_phase(tmp_
     with pytest.raises(ValueError, match="cooldown_curve"):
         _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"cooldown_curve": "cosine"})
 
-    # Lineage SHA-256 is unchanged for linear (no cooldown_curve key) and distinct for one_minus_sqrt.
+    # Lineage SHA-256 distinguishes the one_minus_sqrt cooldown curve from linear.
     lin_sha = compute_run_lineage_sha256(main_spec, parent_manifest)
     sqrt_sha = compute_run_lineage_sha256(
         replace(main_spec, cooldown_curve="one_minus_sqrt"), parent_manifest

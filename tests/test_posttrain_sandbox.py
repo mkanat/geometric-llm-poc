@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -13,7 +15,6 @@ if TYPE_CHECKING:
 from aro.data.posttrain_tasks import make_python_tool_task
 from aro.train import posttrain_child
 from aro.train.posttrain_sandbox import (
-    CHILD_RUNNER_SOURCE,
     HANDSHAKE_PREFIX,
     MAX_STREAM_BYTES,
     SandboxInfraError,
@@ -131,15 +132,24 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
     assert t_res.status == "timeout"
     assert not t_res.infra_error
 
-    # Security contract: Modal exec runs as unprivileged `nobody` and passes child source as `$1` (never `$0` or interpolated).
-    cmd = build_modal_exec_command(CHILD_RUNNER_SOURCE)
-    c_idx = cmd.index("-c")
-    assert "nobody" in cmd[:c_idx]
-    assert '"$1"' in cmd[c_idx + 1]
-    assert '"$0"' not in cmd[c_idx + 1]
-    assert CHILD_RUNNER_SOURCE not in cmd[c_idx + 1]
-    assert cmd[-1] == CHILD_RUNNER_SOURCE
-    assert cmd.index("--") < len(cmd) - 2
+
+def test_modal_command_drops_privileges_and_passes_the_source_verbatim(tmp_path: Path) -> None:
+    """The container shell runs as `nobody` and never interprets the child source."""
+    source = "import sys\nprint(sys.argv[1:], sys.flags.isolated, '$0 $(id) `id` \" ;')\n"
+    cmd = build_modal_exec_command(source)
+    split = cmd.index("--")
+    assert cmd[: split - 2] == ("su", "-s", "/bin/sh", "nobody")
+    # `su` hands `-c SCRIPT` and the operands after `--` to the shell.
+    (tmp_path / "python").symlink_to(sys.executable)
+    done = subprocess.run(  # noqa: S603
+        ["/bin/sh", *cmd[split - 2 : split], *cmd[split + 1 :]],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert done.stdout == "['--modal-sandbox'] 1 $0 $(id) `id` \" ;\n"
 
 
 def test_fake_backend_receipt_guards_and_private_expectations() -> None:
@@ -170,11 +180,13 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
     assert verdicts[2].infra_error is False
     assert verdicts[3].status == "output_overflow"
     assert verdicts[4].status == "oom_or_killed"
-    assert verdicts[5].status == "bad_receipt"
-    assert verdicts[6].status == "bad_receipt"
-    assert verdicts[7].status == "bad_receipt"
-    assert verdicts[8].status == "bad_receipt"
-    assert verdicts[9].status == "bad_receipt"
+    assert [(v.status, v.failure_reason) for v in verdicts[5:10]] == [
+        ("bad_receipt", "invalid_child_json"),
+        ("bad_receipt", "non_object_receipt"),
+        ("bad_receipt", "missing_outputs_list"),
+        ("bad_receipt", "receipt_nonce_mismatch"),
+        ("bad_receipt", "invoked_case_count_mismatch"),
+    ]
     assert verdicts[10].passed is False
     assert verdicts[10].reward == pytest.approx(0.0)
     assert verdicts[10].status == "nonzero_exit"
@@ -187,10 +199,19 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
     broken = _FakeBackend([(SandboxRawResult(127, b"", b"python not found"), False), (SandboxRawResult(127, b"", b""), False)])
     with pytest.raises(SandboxInfraError, match="qualification failed"):
         qualify_sandbox_backend(broken)
+    # So does a backend that reports correct outputs for the known-wrong probe.
+    accepts_all = _FakeBackend(
+        [
+            (SandboxRawResult(0, b'{"status":"ok","nonce":"__NONCE__","invoked_cases":2,"outputs":[6,9]}', b""), True),
+            (SandboxRawResult(0, b'{"status":"ok","nonce":"__NONCE__","invoked_cases":1,"outputs":[6]}', b""), True),
+        ]
+    )
+    with pytest.raises(SandboxInfraError, match="unexpected verdicts"):
+        qualify_sandbox_backend(accepts_all)
 
 
-def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: PLR0914, PLR0915
-    """`execute_python_script` captures stdout, truncates at 4 KiB, reports errors, and matches sampled task traces."""
+def test_execute_python_script_captures_output_and_classifies_failures() -> None:
+    """`execute_python_script` captures stdout, truncates at 4 KiB, and tells script errors from infra errors."""
     backend = SubprocessSandboxBackend()
 
     ok = execute_python_script("print(6 * 7)\n", backend=backend)
@@ -221,6 +242,7 @@ def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: P
     assert ov.ok is False
     assert ov.infra_error is False
     assert ov.error is not None
+    assert "exceeded 65536 bytes" in ov.error
 
     to = execute_python_script("import time\ntime.sleep(2.0)\n", backend=backend, timeout_s=0.25)
     assert to.ok is False
@@ -240,10 +262,14 @@ def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: P
     bad = execute_python_script("print(1)", backend=fake)
     assert bad.ok is False
     assert bad.infra_error is False
-    assert bad.error is not None
+    assert bad.error == "bad_receipt: invalid_child_json"
 
-    # Verify sampled `make_python_tool_task` golden and buggy debug scripts match real CPython output/errors.
+
+def test_python_tool_task_traces_match_real_execution() -> None:
+    """The recorded errors and answers in sampled `make_python_tool_task` traces are what CPython produces."""
+    backend = SubprocessSandboxBackend()
     seen_families: set[str] = set()
+    shown_bugs = 0
     for seed in range(1, 80):
         tsk = make_python_tool_task(seed, split="train", include_debug_turn=True)
         fam = str(tsk.private_key["family"])
@@ -271,7 +297,9 @@ def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: P
             shown_res = execute_python_script(shown_bug, backend=backend)
             assert shown_res.ok is True
             assert shown_res.stdout.strip() != expected_ans
+            shown_bugs += 1
     assert len(seen_families) >= 4
+    assert shown_bugs > 0
 
 
 def test_execute_python_script_main_guard_system_exit_and_surrogates() -> None:
@@ -430,6 +458,25 @@ def test_subprocess_sandbox_kernel_lockdown_blocks_host_attacks(
         res = execute_python_script(script, backend=backend, timeout_s=2.0)
         assert res.ok is False, f"Attack {label!r} unexpectedly succeeded: {res}"
         assert res.infra_error is False, f"Attack {label!r} triggered infra_error: {res}"
+        # A denial, and not some unrelated crash, must be what stopped it.
+        assert res.error is not None
+        assert "Sandbox blocked" in res.error or "Operation not permitted" in res.error, f"{label!r}: {res}"
+
+    # The Python audit hook does not see these two, so only the kernel layers can stop them.
+    # Seccomp denies the `utimensat` syscall. Landlock denies the read that OpenSSL makes from C.
+    for label, script, denial in (
+        ("seccomp", f"import os\nos.utime({str(canary_file)!r}, (0, 0))\n", "Operation not permitted"),
+        (
+            "landlock",
+            f"import ssl\nssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations({str(canary_file)!r})\n",
+            "Permission denied",
+        ),
+    ):
+        res = execute_python_script(script, backend=backend, timeout_s=2.0)
+        assert res.ok is False, label
+        assert res.error is not None
+        assert denial in res.error, f"{label}: {res}"
+    assert canary_file.stat().st_mtime > 0
 
     # Verify via `call_function` path too.
     rm_verdict = verify_one(

@@ -1,27 +1,23 @@
-"""Tests for FP64 precision infrastructure, exact-loss parity, checkpoint loading, and Modal helpers."""
+"""Tests for FP64 precision infrastructure, exact-loss parity, compile caches, and Modal helpers."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
-from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
-    from aro.train.scaling_runner import ScalingJobSpec
-
-import modal
 import pytest
 import torch
 from torch import nn
 
 from aro.geometry import alg_gap_log_probs, alg_gap_nll
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     backward_loss,
     configure_highest_precision,
@@ -32,7 +28,6 @@ from aro.nn_utils import (
     seed_all,
 )
 from aro.train.modal_train import (
-    build_modal_image,
     configure_triton_libdevice,
     load_portable_compile_cache,
     portable_compile_cache_key,
@@ -40,16 +35,24 @@ from aro.train.modal_train import (
 )
 from aro.train.train_lm import (
     CudaGraphStepRunner,
-    save_model_checkpoint,
 )
 
 
 def test_highest_precision_disables_tf32() -> None:
-    torch.backends.cuda.matmul.allow_tf32 = True
-    configure_highest_precision()
-    assert torch.backends.cuda.matmul.allow_tf32 is False
-    assert torch.backends.cudnn.allow_tf32 is False
-    assert torch.get_float32_matmul_precision() == "highest"
+    matmul = torch.backends.cuda.matmul
+    saved = (matmul.allow_tf32, torch.backends.cudnn.allow_tf32, torch.get_float32_matmul_precision())
+    try:
+        matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("medium")
+        configure_highest_precision()
+        assert matmul.allow_tf32 is False
+        assert torch.backends.cudnn.allow_tf32 is False
+        assert torch.get_float32_matmul_precision() == "highest"
+    finally:
+        matmul.allow_tf32 = saved[0]
+        torch.backends.cudnn.allow_tf32 = saved[1]
+        torch.set_float32_matmul_precision(saved[2])
 
 
 def test_device_and_dtype_helpers() -> None:
@@ -73,10 +76,6 @@ def test_seed_all_makes_global_sampling_reproducible() -> None:
     assert not torch.equal(torch.randn(4), first)
 
 
-def test_modal_image_definition_builds() -> None:
-    assert isinstance(build_modal_image(), modal.Image)
-
-
 def _tiny_aro_cfg(*, eod_token_id: int | None = 0) -> AROLMConfig:
     return AROLMConfig(
         vocab_size=32,
@@ -89,41 +88,6 @@ def _tiny_aro_cfg(*, eod_token_id: int | None = 0) -> AROLMConfig:
         scalar_dim=8,
         eod_token_id=eod_token_id,
     )
-
-
-def test_checkpoint_roundtrip_dtype_and_validation(tmp_path: Path) -> None:
-    seed_all(13)
-    cfg = _tiny_aro_cfg()
-    model = AROLanguageModel(cfg).to(dtype=torch.float64)
-    ckpt = tmp_path / "tiny_fp64.pt"
-    save_model_checkpoint(ckpt, model, model_kind="aro", precision="fp64")
-
-    loaded64 = load_checkpoint(ckpt).model
-    loaded32 = load_checkpoint(ckpt, dtype=torch.float32).model
-    assert isinstance(loaded64, AROLanguageModel)
-    assert loaded64.token_emb.dtype == torch.float64
-    assert loaded32.token_emb.dtype == torch.float32
-    ids = torch.tensor([[1, 5, 9, 3, 7]])
-    with torch.no_grad():
-        assert torch.allclose(
-            loaded32.forward(ids).double(), loaded64.forward(ids), atol=1e-4
-        )
-
-    # Validation errors on missing model_kind and mixed floating dtypes.
-    no_kind = tmp_path / "no_kind.pt"
-    torch.save({"model_cfg": asdict(cfg), "state_dict": model.state_dict()}, no_kind)
-    with pytest.raises(ValueError, match="no model_kind"):
-        _ = load_checkpoint(no_kind)
-
-    mixed_state = dict(cast("dict[str, torch.Tensor]", model.state_dict()))
-    mixed_state["log_gamma"] = mixed_state["log_gamma"].float()
-    mixed_path = tmp_path / "mixed.pt"
-    torch.save(
-        {"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": mixed_state},
-        mixed_path,
-    )
-    with pytest.raises(ValueError, match="mixes floating dtypes"):
-        _ = load_checkpoint(mixed_path)
 
 
 def test_compiled_aro_step_matches_eager_and_exports_compile_cache(
@@ -143,6 +107,10 @@ def test_compiled_aro_step_matches_eager_and_exports_compile_cache(
     compiled_loss = compiled.forward_loss(ids, targets)
     backward_loss(compiled_loss)
     assert float(compiled_loss.item()) == pytest.approx(float(eager_loss.item()), abs=1e-5)
+    for (name, p_e), p_c in zip(eager.named_parameters(), compiled.parameters(), strict=True):
+        assert p_e.grad is not None, name
+        assert p_c.grad is not None, name
+        torch.testing.assert_close(p_c.grad, p_e.grad, rtol=1e-4, atol=1e-5, msg=name)
 
     # Compiling above populated the Inductor cache, so a portable artifact can be exported and restored.
     art_dir = tmp_path / "artifacts"
@@ -274,11 +242,14 @@ def test_posttrain_torchrun_worker_dispatch(
         )
 
     seen_cmd: list[str] = []
+    seen_spec: dict[str, object] = {}
 
     def _fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> None:
         assert check is True
         assert "OMP_NUM_THREADS" in env
         seen_cmd.extend(cmd)
+        spec_p = Path(cmd[cmd.index("--spec") + 1])
+        seen_spec.update(cast("dict[str, object]", json.loads(spec_p.read_text(encoding="utf-8"))))
         out_p = Path(cmd[cmd.index("--result-out") + 1])
         _ = out_p.write_text('{"ok": true}', encoding="utf-8")
 
@@ -291,14 +262,16 @@ def test_posttrain_torchrun_worker_dispatch(
         output_root=str(tmp_path),
         device_type="cpu",
     )
-    assert res["ok"] is True
-    assert "aro.train.posttrain_worker" in seen_cmd
+    assert res == {"ok": True}
+    assert seen_cmd[seen_cmd.index("-m") + 1] == "aro.train.posttrain_worker"
+    assert "--nproc-per-node=2" in seen_cmd
+    assert "--virtual-local-rank" not in seen_cmd
+    assert seen_cmd[seen_cmd.index("--device-type") + 1] == "cpu"
+    assert seen_spec == {"stage": "sft"}
 
 
-def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Cooldown V2 launcher wires min_lr, 1-sqrt curve, auto tail milestones, extension_parent, and skip-main cost."""
+def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(capsys: pytest.CaptureFixture[str]) -> None:
+    """Cooldown V2 dry-run plan wires min_lr, 1-sqrt curve, auto tail milestones, extension_parent, and skip-main cost."""
     from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset  # noqa: PLC0415
 
     arch, sched = resolve_717m_preset("717m_21b", arch_override="c8")
@@ -326,19 +299,7 @@ def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(
     assert ext_spec.model_cfg["readout_log2_power"] == 7
     assert ext_spec.model_cfg["attn_log2_power"] == 4
 
-    class _EntryInfo(Protocol):
-        raw_f: Callable[..., None]
-
-    class _ModalEntry(Protocol):
-        info: _EntryInfo
-
-    mod_path = Path(__file__).resolve().parents[1] / "tools" / "modal_train_sota.py"
-    spec = importlib.util.spec_from_file_location("modal_train_sota_under_test", mod_path)
-    assert spec is not None
-    assert spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    entry_fn = cast("_ModalEntry", vars(mod)["main"]).info.raw_f
+    _, entry_fn = _load_launcher("modal_train_sota_under_test")
 
     entry_fn(
         preset="717m_21b",
@@ -361,41 +322,147 @@ def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(
     plan_line = next(ln for ln in out.splitlines() if ln.startswith("[modal_train_sota] plan="))
     plan = cast("dict[str, object]", json.loads(plan_line.removeprefix("[modal_train_sota] plan=")))
     assert plan["total_tokens"] == 2_097_152_000
-    assert float(str(plan["est_h100_usd"])) < 100.0
     assert plan["ext_min_lr"] == pytest.approx(1e-5)
     assert plan["cooldown_curve"] == "one_minus_sqrt"
     assert plan["extra_milestone_steps"] == [159_500, 159_750]
     assert plan["extension_parent"] == "orig_main/resume_step_144000.pt"
 
-    # Non-dry-run with skip_main=True launches ONLY extension phase with extension_parent override.
-    launched: list[tuple[str, str | None, bool]] = []
-
-    def _fake_phase_loop(
-        phase_spec: ScalingJobSpec,
-        *,
-        initial_resume: str | None,
-        initial_reset_cursor: bool,
-        auto_resume: bool = True,
-    ) -> dict[str, object]:
-        _ = auto_resume
-        launched.append((phase_spec.corpus_phase, initial_resume, initial_reset_cursor))
-        return {"completed": True}
-
-    monkeypatch.setattr(mod, "_run_phase_loop", _fake_phase_loop)
-    monkeypatch.chdir(tmp_path)
+    # The full plan also trains the 288,000-update main phase: 10x the tokens, so 10x the cost.
     entry_fn(
         preset="717m_21b",
         arch="c8",
         run_name="aro717_v5_c8_cd2_21b",
         corpus_subdir="scaling_v5/sota_v5_21b/cd2_01",
-        extension_parent="orig_main/resume_step_144000.pt",
-        skip_main=True,
+        optimizer="muon_adamw",
+        fp8_mode="safe",
         peak_lr=0.01,
         min_lr=1e-5,
         cooldown_curve="one_minus_sqrt",
         global_batch_tokens=131_072,
         segment_steps=3_200,
         gpu="H100:8",
-        dry_run=False,
+        dry_run=True,
     )
-    assert launched == [("extension", "orig_main/resume_step_144000.pt", True)]
+    full_line = next(
+        ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[modal_train_sota] plan=")
+    )
+    full_plan = cast("dict[str, object]", json.loads(full_line.removeprefix("[modal_train_sota] plan=")))
+    assert full_plan["total_tokens"] == 10 * 2_097_152_000
+    assert float(str(full_plan["est_h100_usd"])) == pytest.approx(10 * float(str(plan["est_h100_usd"])), rel=1e-3)
+
+
+class _FakeRemoteSegment:
+    """Stand-in for the Modal Function handle: records calls and replays scripted segment results."""
+
+    def __init__(self, results: list[dict[str, object]]) -> None:
+        self.options: list[tuple[str, float, int]] = []
+        self.calls: list[tuple[dict[str, object], bool, str | None]] = []
+        self._results: list[dict[str, object]] = results
+
+    def with_options(self, *, gpu: str, cpu: float, memory: int) -> _FakeRemoteSegment:
+        self.options.append((gpu, cpu, memory))
+        return self
+
+    def remote(
+        self, spec_payload: dict[str, object], *, auto_resume: bool = False, launch_id: str | None = None
+    ) -> dict[str, object]:
+        self.calls.append((spec_payload, auto_resume, launch_id))
+        return self._results[len(self.calls) - 1]
+
+
+def _segment_result(end_step: int, *, completed: bool) -> dict[str, object]:
+    return {
+        "end_step": end_step,
+        "target_steps": 160_000,
+        "tokens_per_sec": 1.0,
+        "final_dev_bpb": 1.0,
+        "final_dev_nll": 1.0,
+        "peak_vram_mib": 1.0,
+        "gpu_actual": "H100",
+        "completed": completed,
+    }
+
+
+def _load_launcher(name: str) -> tuple[ModuleType, Callable[..., None]]:
+    class _EntryInfo(Protocol):
+        raw_f: Callable[..., None]
+
+    class _ModalEntry(Protocol):
+        info: _EntryInfo
+
+    mod_path = Path(__file__).resolve().parents[1] / "tools" / "modal_train_sota.py"
+    spec = importlib.util.spec_from_file_location(name, mod_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, cast("_ModalEntry", vars(mod)["main"]).info.raw_f
+
+
+_SKIP_MAIN_EXTENSION_ARGS: dict[str, object] = {
+    "preset": "717m_21b",
+    "arch": "c8",
+    "run_name": "aro717_v5_c8_cd2_21b",
+    "corpus_subdir": "scaling_v5/sota_v5_21b/cd2_01",
+    "extension_parent": "orig_main/resume_step_144000.pt",
+    "skip_main": True,
+    "peak_lr": 0.01,
+    "min_lr": 1e-5,
+    "cooldown_curve": "one_minus_sqrt",
+    "global_batch_tokens": 131_072,
+    "segment_steps": 3_200,
+    "gpu": "H100:8",
+}
+
+
+def test_modal_train_sota_skip_main_resubmits_extension_segments_until_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With skip_main, only the extension runs: from extension_parent, then from each segment's checkpoint."""
+    mod, entry_fn = _load_launcher("modal_train_sota_phase_loop")
+    fake = _FakeRemoteSegment(
+        [_segment_result(147_200, completed=False), _segment_result(160_000, completed=True)]
+    )
+    monkeypatch.setattr(mod, "run_sota_segment", fake)
+    monkeypatch.chdir(tmp_path)
+    entry_fn(**_SKIP_MAIN_EXTENSION_ARGS, dry_run=False)
+
+    # 8 GPUs get 4 CPU cores and 16 GiB each.
+    assert fake.options == [("H100:8", 32.0, 128 * 1024)]
+    assert len(fake.calls) == 2
+    (first, first_auto, first_launch), (second, second_auto, second_launch) = fake.calls
+    assert first["run_name"] == second["run_name"] == "aro717_v5_c8_cd2_21b_ext"
+    assert first["corpus_phase"] == "extension"
+    assert (first["resume_from"], first["reset_data_cursor"]) == ("orig_main/resume_step_144000.pt", True)
+    assert (second["resume_from"], second["reset_data_cursor"]) == (
+        "aro717_v5_c8_cd2_21b_ext/resume_step_147200.pt",
+        False,
+    )
+    assert first_auto is True
+    assert second_auto is True
+    assert first_launch is not None
+    assert first_launch == second_launch
+    progress = [
+        cast("dict[str, object]", json.loads(ln))
+        for ln in (tmp_path / "tmp" / "aro717_v5_c8_cd2_21b_ext_progress.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(p["step"], p["completed"]) for p in progress] == [(147_200, False), (160_000, True)]
+    final = cast(
+        "dict[str, object]",
+        json.loads((tmp_path / "tmp" / "aro717_v5_c8_cd2_21b_final_result.json").read_text(encoding="utf-8")),
+    )
+    assert final == _segment_result(160_000, completed=True)
+
+
+def test_modal_train_sota_aborts_a_phase_that_makes_no_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod, entry_fn = _load_launcher("modal_train_sota_no_progress")
+    fake = _FakeRemoteSegment(
+        [_segment_result(147_200, completed=False), _segment_result(147_200, completed=False)]
+    )
+    monkeypatch.setattr(mod, "run_sota_segment", fake)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError, match="no forward progress"):
+        entry_fn(**_SKIP_MAIN_EXTENSION_ARGS, dry_run=False)
+    assert len(fake.calls) == 2

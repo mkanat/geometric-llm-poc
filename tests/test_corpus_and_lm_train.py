@@ -176,27 +176,35 @@ def test_sim_invariance_preserves_training_mode(*, eod_token_id: int | None) -> 
         assert model.training is training
 
 
-def test_aro_generate_and_lm_log_probs_cover_eval_and_train() -> None:
+def test_aro_generate_matches_between_eval_sessions_and_train_mode_loop() -> None:
     model = _tiny_aro(eod_token_id=0).float()
     prompt = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
 
     # Eval mode: short generation uses StaticInferenceSession.generate, long uses generate_rolling.
     _ = model.eval()
     short_eval = model.generate(prompt, max_new_tokens=3, temperature=0.0)
-    assert short_eval.shape == (1, 7)
     rolling_eval = model.generate(
         prompt, max_new_tokens=14, temperature=0.8, top_k=8, generator=torch.Generator().manual_seed(5)
     )
+    stoch_eval = model.generate(
+        prompt, max_new_tokens=2, temperature=0.9, top_k=0, generator=torch.Generator().manual_seed(6)
+    )
+    assert short_eval.shape == (1, 7)
     assert rolling_eval.shape == (1, 18)
+    assert torch.equal(rolling_eval[:, :4], prompt)
 
-    # Train mode exercises the eager generate loop and matches greedy eval generation.
+    # Train mode runs the eager generate loop, which samples the same tokens.
     _ = model.train()
     short_train = model.generate(prompt, max_new_tokens=3, temperature=0.0)
     assert torch.equal(short_train, short_eval)
+    rolling_train = model.generate(
+        prompt, max_new_tokens=14, temperature=0.8, top_k=8, generator=torch.Generator().manual_seed(5)
+    )
+    assert torch.equal(rolling_train, rolling_eval)
     stoch_train = model.generate(
         prompt, max_new_tokens=2, temperature=0.9, top_k=0, generator=torch.Generator().manual_seed(6)
     )
-    assert stoch_train.shape == (1, 6)
+    assert torch.equal(stoch_train, stoch_eval)
 
     _ = model.eval()
     aro_lp = lm_log_probs(model, prompt)
@@ -250,6 +258,8 @@ def test_exact_masked_text_bpb_large_vocab_aro_matches_full_log_prob_loss() -> N
         log_probs = model.forward(x)
         expected = torch.nn.functional.nll_loss(log_probs.reshape(-1, 5000), y.reshape(-1))
     assert metrics.mean_nll == pytest.approx(float(expected), rel=1e-5)
+    assert (metrics.scored_targets, metrics.scored_utf8_bytes) == (seq_len, 2 * seq_len)
+    assert metrics.bpb == pytest.approx(float(expected) / (2.0 * math.log(2.0)), rel=1e-5)
 
 
 @pytest.mark.parametrize("training", [True, False])

@@ -74,9 +74,16 @@ def test_explicit_dtype_is_honored(tmp_path: Path) -> None:
 
 
 def test_open_stream_loads(tmp_path: Path) -> None:
-    path = _save(tmp_path / "m.pt", "aro", _model())
+    model = _model()
+    with torch.no_grad():
+        for p in model.parameters():
+            _ = p.add_(0.01 * torch.randn_like(p))
+    path = _save(tmp_path / "m.pt", "aro", model)
     with path.open("rb") as stream:
-        assert isinstance(load_checkpoint(stream).model, AROLanguageModel)
+        loaded = load_checkpoint(stream).model
+    ids = torch.tensor([[1, 2, 3, 4]])
+    with torch.no_grad():
+        assert torch.equal(loaded.forward(ids), model.forward(ids))
 
 
 def test_unknown_config_key_is_rejected(tmp_path: Path) -> None:

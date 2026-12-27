@@ -509,38 +509,6 @@ def ref_combine_spatial_out_bwd(
     return g_v_agg_flat, alpha * raw_gw, (w_out * raw_gw).sum()
 
 
-PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
-    "_segment_combine",
-    "_segment_scan_kernel",
-    "_readout_mm_kernel",
-    "_readout_mm_pack_kernel",
-    "_readout_mm_bf16_kernel",
-    "_rational_horner",
-    "_rational_swiglu_packed_fwd_kernel",
-    "_geom_channel_inputs",
-    "_geom_equiv_block_fwd_kernel",
-    "_hopper_query_stop",
-    "_hopper_gram_kernel",
-    "_hopper_apply_kernel",
-    "_hopper_rows_tiled_kernel",
-    "_hopper_dot_acc",
-    "_flash_norms_kernel",
-)
-PURE_GEOM_TRITON_KERNEL_NAMES: tuple[str, ...] = (
-    "_channel_proj_fwd_kernel",
-    "_channel_proj_bwd_kernel",
-    "_anchor_project_uv_fwd_kernel",
-    "_anchor_project_uv_bwd_kernel",
-    "_anchor_carry_apply_kernel",
-    "_combine_spatial_out_fwd_kernel",
-    "_combine_spatial_out_bwd_kernel",
-)
-PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES: tuple[str, ...] = (
-    "_tiled_query_stop",
-    "_tiled_pair_terms",
-    "_tiled_pair_weights",
-    "_tiled_flash_fwd_kernel",
-)
 # Transcendental math, matched on the last name of any call chain (`tl.exp`, `tl.math.exp2`,
 # `libdevice.expf`, `tl.extra.cuda.libdevice.fast_logf`, a bare imported `exp`, ...).
 _PROHIBITED_TRITON_OP = re.compile(
@@ -578,8 +546,11 @@ def audit_triton_ast_for_transcendentals(tree: ast.AST) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def audit_triton_kernel_sources(module: ModuleType, kernel_names: Sequence[str]) -> dict[str, tuple[str, ...]]:
-    """Return the prohibited transcendental calls in each named kernel defined in the source of `module`."""
+def audit_triton_kernel_sources(module: ModuleType) -> dict[str, tuple[str, ...]]:
+    """Return the prohibited transcendental calls of every function defined in the source of `module`."""
     tree = ast.parse(Path(str(module.__file__)).read_text(encoding="utf-8"))
-    funcs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    return {name: audit_triton_ast_for_transcendentals(funcs[name]) for name in kernel_names}
+    return {
+        node.name: audit_triton_ast_for_transcendentals(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }

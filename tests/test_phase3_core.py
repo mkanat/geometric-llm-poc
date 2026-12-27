@@ -21,7 +21,7 @@ from aro.data.scaling_corpus import (
     token_utf8_byte_lengths,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import backward_loss, configure_highest_precision, seed_all
+from aro.nn_utils import backward_loss, seed_all
 from aro.train.train_lm import (
     BlockManifest,
     CudaGraphStepRunner,
@@ -33,6 +33,7 @@ from aro.train.train_lm import (
 from tests.invariant_checks import measure_causal_leakage
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -93,8 +94,20 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
         _ = require_eod_token_id(no_eod)
 
 
-def test_eager_mode_disables_compiled_regions_and_restores_state() -> None:
-    """Nested and failing eager blocks restore the model's eager flag."""
+def test_eager_mode_bypasses_compiled_regions_and_restores_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Training runs the compiled regions except inside (nested or failing) eager blocks."""
+    calls: list[object] = []
+
+    def fake_compile[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+        def run(*args: P.args, **kwargs: P.kwargs) -> R:
+            calls.append(fn)
+            return fn(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
     m = AROLanguageModel(
         AROLMConfig(
             vocab_size=24,
@@ -107,30 +120,34 @@ def test_eager_mode_disables_compiled_regions_and_restores_state() -> None:
             scalar_dim=8,
         )
     )
-    _ = m.train()
+    m.compile_backbone_layers()
+    ids = torch.tensor([[1, 2, 3]])
 
-    def compiled() -> bool:
-        return m._use_compiled_regions()  # pyright: ignore[reportPrivateUsage]
+    def compiled_regions() -> int:
+        calls.clear()
+        _ = m.forward_loss(ids, ids)
+        return len(calls)
 
     def fail_inside() -> None:
         with m.eager_mode():
             with m.eager_mode():
-                assert not compiled()
-            assert not compiled()
+                assert compiled_regions() == 0
+            assert compiled_regions() == 0
             raise RuntimeError("boom")
 
-    assert compiled()
+    # One backbone layer, the readout and the vocabulary loss.
+    assert compiled_regions() == 3
     with pytest.raises(RuntimeError, match="boom"):
         fail_inside()
-    assert compiled()
+    assert compiled_regions() == 3
     _ = m.eval()
-    assert not compiled()
+    assert compiled_regions() == 0
 
 
-def _scale_pure_probs(
+def _scale_transformed_probs(
     monkeypatch: pytest.MonkeyPatch, model: AROLanguageModel, scale: float
 ) -> None:
-    """Inject a faulty candidate whose (possibly transformed) pure probabilities are scaled by `scale`."""
+    """Make `model` depend on its frame: transformed embeddings scale the probabilities by `scale`."""
     orig = model.forward_pure_probs
 
     def _scaled(
@@ -139,14 +156,8 @@ def _scale_pure_probs(
         emb_override: torch.Tensor | None = None,
         temperature: float = 1.0,
     ) -> torch.Tensor:
-        return (
-            orig(
-                token_ids,
-                emb_override=emb_override,
-                temperature=temperature,
-            )
-            * scale
-        )
+        probs = orig(token_ids, emb_override=emb_override, temperature=temperature)
+        return probs if emb_override is None else probs * scale
 
     monkeypatch.setattr(model, "forward_pure_probs", _scaled)
 
@@ -165,13 +176,11 @@ _SIM_CHECK_CFG = AROLMConfig(
 
 def test_sim_and_causality_checks_preserve_training_mode() -> None:
     """Sim(N) and causality checks report an invariant model and restore its training flag."""
-    configure_highest_precision()
     seed_all(9)
     m1 = AROLanguageModel(_SIM_CHECK_CFG)
     _ = m1.train(mode=True)
     ev = torch.randint(0, 64, (1, 6))
     sim_ok = measure_sim_invariance_breakdown(m1, ev)
-    assert math.isfinite(sim_ok.max_error)
     assert sim_ok.max_error <= 1e-4
     assert m1.training is True
     assert measure_causal_leakage(m1, ev) <= 1e-6
@@ -186,10 +195,44 @@ def test_sim_invariance_reports_nonfinite_transforms_as_infinite_error(
 ) -> None:
     seed_all(9)
     model = AROLanguageModel(_SIM_CHECK_CFG)
-    _scale_pure_probs(monkeypatch, model, math.nan)
+    _scale_transformed_probs(monkeypatch, model, math.nan)
     sim_nan = measure_sim_invariance_breakdown(model, torch.randint(0, 64, (1, 6)))
     assert math.isnan(sim_nan.reflection_error)
     assert math.isinf(sim_nan.max_error)
+
+
+def test_sim_invariance_reports_the_deviation_of_transformed_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_all(9)
+    model = AROLanguageModel(_SIM_CHECK_CFG).double()
+    ids = torch.randint(0, 64, (1, 6))
+    expected = 0.5 * float(model.forward_pure_probs(ids).max().item())
+    _scale_transformed_probs(monkeypatch, model, 1.5)
+    sim = measure_sim_invariance_breakdown(model, ids)
+    for error in (
+        sim.rotation_error,
+        sim.reflection_error,
+        sim.translation_error,
+        sim.scale_error,
+        sim.joint_error,
+        sim.max_error,
+    ):
+        assert error == pytest.approx(expected, rel=1e-9)
+
+
+def test_causal_leakage_check_detects_dependence_on_future_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_all(9)
+    model = AROLanguageModel(_SIM_CHECK_CFG)
+    orig = model.forward_pure_probs
+
+    def _reversed(token_ids: torch.Tensor) -> torch.Tensor:
+        return orig(token_ids.flip(1)).flip(1)
+
+    monkeypatch.setattr(model, "forward_pure_probs", _reversed)
+    assert measure_causal_leakage(model, torch.randint(0, 64, (1, 6))) > 1e-4
 
 
 def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]]:
@@ -232,7 +275,7 @@ def test_strided_manifest_blocks_and_validation(tmp_path: Path) -> None:
         assert torch.equal(x, xb)
         assert torch.equal(y, yb)
     for invalid in (-1, 10):
-        with pytest.raises(IndexError):
+        with pytest.raises(IndexError, match="outside corpus"):
             _ = reader.batch(invalid)
     with pytest.raises(ValueError, match="chain"):
         _ = BlockManifest((blocks[0], replace(blocks[1], previous_manifest_sha256=None)))

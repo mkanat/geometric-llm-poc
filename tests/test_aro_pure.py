@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 
 from aro.geometry import (
@@ -38,18 +40,18 @@ from tests.invariant_checks import audit_pure_forward_ops
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+
+def test_algebraic_squashers_match_right_triangle_values() -> None:
+    z = torch.tensor([-8.0, -4.0 / 3.0, 0.0, 0.75, 4.0 / 3.0], dtype=torch.float64)
+    tanh = torch.tensor([-8.0 / math.sqrt(65.0), -0.8, 0.0, 0.6, 0.8], dtype=torch.float64)
+    torch.testing.assert_close(alg_tanh(z), tanh, rtol=1e-14, atol=0)
+    torch.testing.assert_close(alg_sigmoid(z), (1.0 + tanh) / 2.0, rtol=1e-14, atol=0)
 
 
-def test_algebraic_primitives_exact_identities() -> None:
-    z = torch.linspace(-8.0, 8.0, 33, dtype=torch.float64)
-    th = alg_tanh(z)
-    sg = alg_sigmoid(z)
-    assert bool(((th > -1.0) & (th < 1.0)).all().item())
-    assert bool(((sg > 0.0) & (sg < 1.0)).all().item())
-    assert float((alg_tanh(-z) + th).abs().max().item()) < 1e-14
-    assert math.isclose(float(alg_sigmoid(torch.tensor(0.0)).item()), 0.5)
-
+def test_alg_positive_inverts_exactly() -> None:
+    raw = torch.tensor([-0.75, 0.0, 0.75], dtype=torch.float64)
+    expected = torch.tensor([0.25, 0.5, 1.0], dtype=torch.float64)
+    torch.testing.assert_close(alg_positive(raw), expected, rtol=1e-14, atol=0)
     for target in (0.1, 0.5, 1.0, 4.0, 16.0):
         recovered = float(
             alg_positive(
@@ -58,20 +60,33 @@ def test_algebraic_primitives_exact_identities() -> None:
         )
         assert abs(recovered - target) < 1e-12
 
+
+def test_alg_gap_weights_values_shift_invariance_and_masking() -> None:
+    # Gaps 0, 1 and 2 at gamma = power = 2 weigh 1, 1/4 and 1/9.
+    simple = alg_gap_weights(
+        torch.tensor([5.0, 6.0, 7.0], dtype=torch.float64),
+        torch.tensor(2.0, dtype=torch.float64),
+        log2_power=1,
+    )
+    expected = torch.tensor([36.0, 9.0, 4.0], dtype=torch.float64) / 49.0
+    torch.testing.assert_close(simple, expected, rtol=1e-14, atol=0)
+
     d2 = torch.tensor([[0.4, 1.2, 0.4, 2.7], [3.1, 1.0, 0.5, 2.0]], dtype=torch.float64)
     gamma = torch.tensor(6.0, dtype=torch.float64)
     w_base = alg_gap_weights(d2, gamma, log2_power=5)
     w_shifted = alg_gap_weights(d2 + 123.45, gamma, log2_power=5)
     assert float((w_base - w_shifted).abs().max().item()) < 1e-14
-    assert float((w_base.sum(dim=-1) - 1.0).abs().max().item()) < 1e-14
 
     lp = alg_gap_log_probs(d2, gamma, log2_power=5)
     assert float((lp - torch.log(w_base)).abs().max().item()) < 1e-12
 
-    mask = torch.tensor([[True, True, False, False], [True, False, True, True]])
+    # The second row masks out its nearest point.
+    mask = torch.tensor([[True, True, False, False], [True, True, False, True]])
     w_masked = alg_gap_weights(d2, gamma, log2_power=4, mask=mask)
-    assert float(w_masked[~mask].abs().max().item()) < 1e-15
-    assert float((w_masked.sum(dim=-1) - 1.0).abs().max().item()) < 1e-14
+    assert not w_masked[~mask].any()
+    for row in range(2):
+        kept = alg_gap_weights(d2[row][mask[row]], gamma, log2_power=4)
+        torch.testing.assert_close(w_masked[row][mask[row]], kept, rtol=1e-14, atol=0)
 
 
 def test_aro_pure_sim_invariance_and_causality() -> None:
@@ -154,17 +169,19 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
         dtype=torch.long,
     )
 
-    for _ in range(2):
+    losses: list[float] = []
+    for _ in range(3):
         opt.zero_grad(set_to_none=True)
         loss = model.forward_loss(xb, yb)
-        assert bool(torch.isfinite(loss).item())
+        losses.append(float(loss.detach()))
         backward_loss(loss)
         _ = clip_and_step_optimizer(opt, list(model.parameters()), 1.0)
+    assert losses[0] > losses[1] > losses[2]
 
     assert measure_lm_sim_invariance(model, xb[:1]) < 1e-10
 
     ckpt = tmp_path / "aro_pure.pt"
-    save_model_checkpoint(ckpt, model, model_kind="aro", step=2)
+    save_model_checkpoint(ckpt, model, model_kind="aro", step=3)
     loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == pure_cfg
@@ -179,12 +196,11 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
             loaded.forward(xb).reshape(-1, pure_cfg.vocab_size),
             yb.reshape(-1),
         )
-    assert bool(torch.isfinite(actual).all().item())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(direct_loss, nll_loss, rtol=1e-12, atol=1e-12)
 
 
-def test_aro_arm_c_zero_transcendentals_and_exact_sim_invariance() -> None:
+def test_aro_pure_probs_use_no_transcendentals() -> None:
     seed_all(31)
     cfg = AROLMConfig(
         vocab_size=32,
@@ -203,26 +219,9 @@ def test_aro_arm_c_zero_transcendentals_and_exact_sim_invariance() -> None:
     _ = model.eval()
     ids = torch.tensor([[1, 5, 9, 2, 14, 7]], dtype=torch.long)
 
-    # 1. Exact Sim(N) invariance & strict causality in fp64
+    # Audit forward_pure_probs at the dispatcher level in FP64 and FP32.
     with torch.no_grad():
         probs_base = model.forward_pure_probs(ids)
-        rot = random_orthogonal(6, include_reflection=True, dtype=torch.float64)
-        shift = torch.randn((1, 1, 6), dtype=torch.float64) * 50.0
-        emb_t = (model.token_emb * 29.0) @ rot.T + shift
-        probs_trans = model.forward_pure_probs(ids, emb_override=emb_t)
-    assert float((probs_base - probs_trans).abs().max().item()) < 1e-10
-    assert float((probs_base.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
-
-    ids_mod = ids.clone()
-    ids_mod[(0, 4)] = 23
-    with torch.no_grad():
-        probs_mod = model.forward_pure_probs(ids_mod)
-    assert (
-        float((probs_base[:, :4, :] - probs_mod[:, :4, :]).abs().max().item()) < 1e-12
-    )
-
-    # 2. Zero transcendental ops at the dispatcher level on forward_pure_probs (FP64 & FP32).
-    with torch.no_grad():
         probs_pure, audit64 = audit_pure_forward_ops(
             lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
         )
@@ -237,76 +236,63 @@ def test_aro_arm_c_zero_transcendentals_and_exact_sim_invariance() -> None:
     assert float((probs_f32.sum(dim=-1) - 1.0).abs().max().item()) < 1e-5
 
 
-def test_tiled_reference_attention_and_chunked_nll_exact_parity(  # noqa: PLR0914
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify P0-9 tiled reference attention & chunked NLL match exact quadratic forward/backward."""
-    seed_all(123)
-    cfg = AROLMConfig(
-        vocab_size=64,
-        max_seq_len=32,
-        num_channels=4,
-        spatial_dim=4,
-        emergent_frame_dim=4,
-        scalar_dim=8,
-        n_layers=2,
-        n_heads=4,
-        scalar_ffn_hidden_dims=(16, 16),
-        scalar_metric_head_dims=(4, 4),
-        readout_log2_power=4,
-        eod_token_id=0,
-    )
+_TILED_CFG = AROLMConfig(
+    vocab_size=64,
+    max_seq_len=32,
+    num_channels=4,
+    spatial_dim=4,
+    emergent_frame_dim=4,
+    scalar_dim=8,
+    n_layers=2,
+    n_heads=4,
+    scalar_ffn_hidden_dims=(16, 16),
+    scalar_metric_head_dims=(4, 4),
+    readout_log2_power=4,
+    eod_token_id=0,
+)
+
+
+def _tiled_ids() -> torch.Tensor:
     ids = torch.randint(1, 64, (2, 33), dtype=torch.long)
     ids[(0, 11)] = 0
     ids[(1, 19)] = 0
+    return ids
 
-    # 1. Compare materialized quadratic attention vs tiled reference attention (forward + ALL grads)!
-    m_quad = AROLanguageModel(cfg)
-    m_tiled = AROLanguageModel(cfg)
-    _ = m_tiled.load_state_dict(m_quad.state_dict())
 
-    ids_x = ids[:, :-1]
-    targets = ids[:, 1:]
-    loss_q = m_quad.forward_loss(ids_x, targets)
-    backward_loss(loss_q)
-    grads_q = {
-        name: p.grad.detach().clone()
-        for name, p in m_quad.named_parameters()
-        if p.grad is not None
-    }
+@pytest.mark.parametrize("eod_token_id", [0, None])
+def test_tiled_reference_attention_matches_quadratic_attention(
+    monkeypatch: pytest.MonkeyPatch, eod_token_id: int | None
+) -> None:
+    """Match the loss, every gradient and the no-grad outputs of the materialized attention."""
+    seed_all(123)
+    ids = _tiled_ids()
+    ids_x, targets = ids[:, :-1], ids[:, 1:]
+    model = AROLanguageModel(replace(_TILED_CFG, eod_token_id=eod_token_id)).double()
+    params = dict(model.named_parameters())
 
+    def run() -> tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor]:
+        loss = model.forward_loss(ids_x, targets)
+        grads = torch.autograd.grad(loss, tuple(params.values()))
+        with torch.no_grad():
+            return loss.detach(), grads, lm_log_probs(model, ids_x)
+
+    loss_q, grads_q, lp_q = run()
     monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 16)
     monkeypatch.setattr(MetricGapAttention, "_TILED_REF_Q_CHUNK", 7)
-    loss_t = m_tiled.forward_loss(ids_x, targets)
-    backward_loss(loss_t)
-    assert abs(float(loss_q.item()) - float(loss_t.item())) < 1e-5
-    for name, p in m_tiled.named_parameters():
-        assert p.grad is not None
-        diff = float((p.grad - grads_q[name]).abs().max().item())
-        assert diff < 1e-5, f"Tiled ref grad mismatch on {name}: {diff}"
+    loss_t, grads_t, lp_t = run()
+    torch.testing.assert_close(loss_t, loss_q, rtol=1e-12, atol=0)
+    torch.testing.assert_close(lp_t, lp_q, rtol=1e-11, atol=1e-12)
+    for name, got, want in zip(params, grads_t, grads_q, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-13, msg=name)
 
-    # 2. Exercise no_grad tiled path (use_ckpt=False) AND starts=None (no EOD) path!
-    _ = m_tiled.eval()
-    cfg_noeod = AROLMConfig(
-        vocab_size=64, max_seq_len=32, num_channels=4, spatial_dim=4,
-        emergent_frame_dim=4, scalar_dim=8, n_layers=1, n_heads=4,
-        scalar_ffn_hidden_dims=(16,), scalar_metric_head_dims=(4,),
-        readout_log2_power=4, eod_token_id=None,
-    )
-    m_ne_q = AROLanguageModel(cfg_noeod).eval()
-    m_ne_t = AROLanguageModel(cfg_noeod).eval()
-    _ = m_ne_t.load_state_dict(m_ne_q.state_dict())
+
+@pytest.mark.parametrize("max_chunk_tokens", [1, 11, 1024])
+def test_chunked_token_nll_matches_full_log_probs(max_chunk_tokens: int) -> None:
+    seed_all(123)
+    ids = _tiled_ids()
+    ids_x, targets = ids[:, :-1], ids[:, 1:]
+    model = AROLanguageModel(_TILED_CFG).double().eval()
     with torch.no_grad():
-        monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 999)
-        lp_ne_q = lm_log_probs(m_ne_q, ids_x)
-        monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 16)
-        lp_ne_t = lm_log_probs(m_ne_t, ids_x)
-        assert float((lp_ne_q - lp_ne_t).abs().max().item()) < 1e-5
-
-        # 3. Chunked `forward_token_nll(max_chunk_tokens=11)` matches full `lm_log_probs`!
-        full_lp = lm_log_probs(m_tiled, ids_x)
-        expected_nll = -full_lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        chunked_nll = m_tiled.forward_token_nll(ids_x, targets, max_chunk_tokens=11)
-        unchunked_nll = m_tiled.forward_token_nll(ids_x, targets, max_chunk_tokens=1024)
-        assert float((chunked_nll - expected_nll).abs().max().item()) < 1e-5
-        assert float((unchunked_nll - expected_nll).abs().max().item()) < 1e-5
+        expected = -lm_log_probs(model, ids_x).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        nll = model.forward_token_nll(ids_x, targets, max_chunk_tokens=max_chunk_tokens)
+    torch.testing.assert_close(nll, expected, rtol=1e-12, atol=1e-12)

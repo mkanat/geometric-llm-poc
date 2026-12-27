@@ -19,7 +19,6 @@ from aro.geometry import (
 )
 from aro.kernels import (
     aro_runtime_mode,
-    can_use_flash_alg_attn_shapes,
     flash_alg_attn_mode,
     fused_flash_alg_attention,
     geom_block_fusion_mode,
@@ -36,7 +35,6 @@ from aro.nn_utils import (
     backward_loss,
     build_model_optimizer,
     clip_and_step_optimizer,
-    is_muon_eligible_param,
     seed_all,
     step_optimizer,
 )
@@ -393,67 +391,32 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     torch.testing.assert_close(so_sim.float(), so_ref.detach(), rtol=3e-2, atol=3e-2)
 
 
-def test_meta_fake_ops() -> None:  # noqa: PLR0914
-    x_m = torch.empty((16, 8, 64), device="meta", requires_grad=True)
-    vc_m = torch.empty((16, 8, 64), device="meta", requires_grad=True)
-    w1_m = torch.empty((16, 8), device="meta", requires_grad=True)
-    w2_m = torch.empty((16, 8), device="meta", requires_grad=True)
-    w3_m = torch.empty((8, 16), device="meta", requires_grad=True)
-    g1w_m = torch.empty((16,), device="meta", requires_grad=True)
-    g1b_m = torch.empty((16,), device="meta", requires_grad=True)
-    g2w_m = torch.empty((16,), device="meta", requires_grad=True)
-    ra_m = torch.empty((), device="meta", requires_grad=True)
-    dg1_m = torch.empty((16, 16), device="meta", requires_grad=True)
-    dg2_m = torch.empty((16, 16), device="meta", requires_grad=True)
-    xo_m, cos_m, nu_m = kernels._OP_GEOM_BLOCK_FWD(  # pyright: ignore[reportPrivateUsage]
-        x_m, vc_m, w1_m, w2_m, w3_m, g1w_m, g1b_m, g2w_m, ra_m, dg1_m, dg2_m, False  # noqa: FBT003
+@pytest.mark.parametrize("mixed", [False, True])
+def test_geom_block_fake_op_reports_output_and_gradient_shapes(*, mixed: bool) -> None:
+    def meta(*shape: int) -> Tensor:
+        return torch.empty(shape, device="meta", requires_grad=True)
+
+    inputs = (
+        meta(16, 8, 64),
+        meta(16, 8, 64),
+        meta(16, 8),
+        meta(16, 8),
+        meta(8, 16),
+        meta(16),
+        meta(16),
+        meta(16),
+        meta(),
+        meta(16, 16),
+        meta(16, 16),
     )
-    assert xo_m.shape == (16, 8, 64)
-    assert cos_m.shape == (16, 16)
-    assert nu_m.shape == (16, 16)
-
-    fu_m = torch.empty((2, 2, 128, 256), device="meta", requires_grad=True)
-    fr_m = torch.empty((2, 256), device="meta", requires_grad=True)
-    fds_m = torch.empty((2, 2, 128), device="meta", requires_grad=True)
-    fsq_m = torch.empty((2, 4, 128, 96), device="meta", requires_grad=True)
-    fsk_m = torch.empty((2, 4, 128, 96), device="meta", requires_grad=True)
-    fsv_m = torch.empty((2, 4, 128, 192), device="meta", requires_grad=True)
-    fvv_m = torch.empty((2, 4, 128, 128), device="meta", requires_grad=True)
-    fb_m = torch.empty((4,), device="meta", requires_grad=True)
-    fgt_m = torch.empty((4,), device="meta", requires_grad=True)
-    ftau_m = torch.empty((4,), device="meta", requires_grad=True)
-    flam_m = torch.empty((4,), device="meta", requires_grad=True)
-    sa_m, va_m, fmd_m, fmd2_m, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-        fu_m,
-        fr_m,
-        fds_m,
-        fsq_m,
-        fsk_m,
-        fsv_m,
-        fvv_m,
-        fb_m,
-        fgt_m,
-        ftau_m,
-        flam_m,
-        4,
-    )
-    assert sa_m.shape == (2, 4, 128, 192)
-    assert va_m.shape == (2, 4, 128, 128)
-    assert fmd_m.shape == (2, 4, 128)
-    assert fmd2_m.shape == (2, 4, 128)
-
-    ab_m = torch.empty((4, 16), device="meta", requires_grad=True)
-    rg_m = kernels._OP_RATIONAL_FWD(ab_m, False)  # noqa: FBT003  # pyright: ignore[reportPrivateUsage]
-    assert rg_m.shape == (4, 8)
-    (gab_m,) = torch.autograd.grad(rg_m.sum(), ab_m)
-    assert gab_m.shape == ab_m.shape
-
-    scan_m = torch.empty((2, 4, 16), device="meta", requires_grad=True)
-    starts_m = torch.empty((2, 16), device="meta", dtype=torch.long)
-    scan_out_m = kernels._SCAN(scan_m, starts_m, False)  # noqa: FBT003  # pyright: ignore[reportPrivateUsage]
-    assert scan_out_m.shape == scan_m.shape
-    (gscan_m,) = torch.autograd.grad(scan_out_m.sum(), scan_m)
-    assert gscan_m.shape == scan_m.shape
+    x_out, cos, nu = kernels._OP_GEOM_BLOCK_FWD(*inputs, mixed)  # pyright: ignore[reportPrivateUsage]
+    assert x_out.shape == (16, 8, 64)
+    assert cos.shape == (16, 16)
+    assert nu.shape == (16, 16)
+    grads = torch.autograd.grad(x_out.sum() + cos.sum() + nu.sum(), inputs)
+    for grad, inp in zip(grads, inputs, strict=True):
+        assert grad.shape == inp.shape
+        assert grad.dtype == torch.float32
 
 
 def test_end_to_end_aro_lm_stage2b_matches_reference() -> None:
@@ -506,90 +469,93 @@ def test_end_to_end_aro_lm_stage2b_matches_reference() -> None:
         )
 
 
-def test_kernel_mode_contexts_restore_previous_setting() -> None:
-    assert kernels.get_aro_runtime_mode() == "reference"
-    with aro_runtime_mode("stage2b"):
-        assert kernels.get_aro_runtime_mode() == "stage2b"
-    assert kernels.get_aro_runtime_mode() == "reference"
-
-    assert kernels.get_flash_alg_attn() is False
-    with flash_alg_attn_mode(enabled=True):
-        assert kernels.get_flash_alg_attn() is True
-    assert kernels.get_flash_alg_attn() is False
-
-    assert kernels.get_geom_block_fusion() is False
-    with geom_block_fusion_mode(enabled=True):
-        assert kernels.get_geom_block_fusion() is True
-    assert kernels.get_geom_block_fusion() is False
-
-
-def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:
-    seed_all(808)
-    cfg = AROLMConfig(
-        vocab_size=32,
-        max_seq_len=16,
-        num_channels=8,
-        spatial_dim=8,
-        n_layers=1,
-        n_heads=4,
-        scalar_dim=32,
-        scalar_mult=2,
-        eod_token_id=None,
+def _muon_model_and_optimizer(*, lr: float) -> tuple[AROLanguageModel, HybridMuonAdamW]:
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=16,
+            num_channels=8,
+            spatial_dim=8,
+            n_layers=1,
+            n_heads=4,
+            scalar_dim=32,
+            scalar_mult=2,
+            eod_token_id=None,
+        )
     )
-    model = AROLanguageModel(cfg)
     opt = build_model_optimizer(
         model,
         ModelOptimizerConfig(
             optimizer_mode="muon_adamw",
-            lr=3e-3,
+            lr=lr,
             weight_decay=0.0125,
             emb_weight_decay=0.0,
             use_fused=False,
         ),
     )
     assert isinstance(opt, HybridMuonAdamW)
-    assert opt.muon is not None
-    assert opt.adamw is not None
-    muon_ids = {
-        id(p) for g in opt.muon.param_groups for p in cast("list[Tensor]", g["params"])
-    }
-    adam_ids = {
-        id(p) for g in opt.adamw.param_groups for p in cast("list[Tensor]", g["params"])
-    }
-    assert muon_ids.isdisjoint(adam_ids)
-    for name, p in model.named_parameters():
-        if is_muon_eligible_param(name, p):
-            assert id(p) in muon_ids, name
-        else:
-            assert id(p) in adam_ids, name
+    return model, opt
 
-    # Verify LR propagation via shared param_groups, step, clip, and checkpoint round-trip.
+
+def _grouped_names(
+    model: AROLanguageModel, opt: torch.optim.Optimizer | None
+) -> dict[str, float]:
+    """Map each parameter name in `opt` to its group's weight decay."""
+    assert opt is not None
+    names = {id(p): name for name, p in model.named_parameters()}
+    return {
+        names[id(p)]: cast("float", group["weight_decay"])
+        for group in opt.param_groups
+        for p in cast("list[Tensor]", group["params"])
+    }
+
+
+def test_hybrid_muon_adamw_partitions_scalar_matrices_to_muon() -> None:
+    model, opt = _muon_model_and_optimizer(lr=3e-3)
+    muon = _grouped_names(model, opt.muon)
+    adamw = _grouped_names(model, opt.adamw)
+    attn, ffn = "layers.0.attn.scalar_branch.", "layers.0.geom_ffn.scalar_branch."
+    assert muon == dict.fromkeys(
+        (
+            *(f"{attn}{name}.weight" for name in ("w_s_q", "w_s_k", "w_s_v", "w_s_out")),
+            *(f"{ffn}{name}.weight" for name in ("s_to_gates", "inv_proj", "s_w12", "s_w3")),
+        ),
+        0.0125,
+    )
+    assert adamw.pop("token_emb") == pytest.approx(0.0, abs=0.0)
+    assert set(adamw.values()) == {0.0125}
+    assert {*muon, *adamw, "token_emb"} == {name for name, _ in model.named_parameters()}
+    assert muon.keys().isdisjoint(adamw)
+
+
+def test_hybrid_muon_adamw_step_and_roundtrip() -> None:
+    seed_all(808)
+    model, opt = _muon_model_and_optimizer(lr=3e-3)
+    # External schedulers write the shared param_groups.
     for group in opt.param_groups:
         group["lr"] = 2e-3
+    assert opt.muon is not None
+    assert opt.adamw is not None
     assert opt.muon.param_groups[0]["lr"] == pytest.approx(2e-3)
     assert opt.adamw.param_groups[0]["lr"] == pytest.approx(2e-3)
 
     xb = torch.randint(0, 32, (2, 12))
     yb = torch.randint(0, 32, (2, 12))
     params = list(model.parameters())
-    loss0 = model.forward_loss(xb, yb)
-    backward_loss(loss0)
-    gn = clip_and_step_optimizer(opt, params, 1.0)
-    assert torch.isfinite(gn)
+    before = [p.detach().clone() for p in params]
+    backward_loss(model.forward_loss(xb, yb))
+    grad_sq = torch.zeros(())
+    for p in params:
+        assert p.grad is not None
+        grad_sq += p.grad.square().sum()
+    norm = clip_and_step_optimizer(opt, params, 1.0)
+    torch.testing.assert_close(norm, grad_sq.sqrt())
+    for (name, p), old in zip(model.named_parameters(), before, strict=True):
+        assert not torch.equal(p, old), name
 
-    # Round-trip state_dict and verify next step is bitwise identical.
-    model2 = AROLanguageModel(cfg)
+    # Restored state makes the next step bitwise identical and overrides the construction LR.
+    model2, opt2 = _muon_model_and_optimizer(lr=9e-3)
     _ = model2.load_state_dict(model.state_dict())
-    opt2 = build_model_optimizer(
-        model2,
-        ModelOptimizerConfig(
-            optimizer_mode="muon_adamw",
-            lr=2e-3,
-            weight_decay=0.0125,
-            emb_weight_decay=0.0,
-            use_fused=False,
-        ),
-    )
     opt2.load_state_dict(copy.deepcopy(opt.state_dict()))
     opt.zero_grad(set_to_none=True)
     opt2.zero_grad(set_to_none=True)
@@ -601,7 +567,6 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:
         model.named_parameters(), model2.named_parameters(), strict=True
     ):
         torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0, msg=n)
-    assert isinstance(opt2, HybridMuonAdamW)
     assert opt2.muon is not None
     assert opt2.adamw is not None
     assert opt2.muon.param_groups[0]["lr"] == pytest.approx(2e-3)
@@ -685,25 +650,10 @@ def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: P
         torch.testing.assert_close(g_f, g_r, rtol=2e-4, atol=2e-4)
 
 
-def test_flash_alg_attn_strict_causality_tiny_scale_and_shape_checks() -> None:
-    """Verify staged Hopper flash strict causality, tiny-scale finite grads, and shape validation."""
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+def test_flash_alg_attn_strict_causality_and_tiny_scale() -> None:
+    """Verify staged Hopper flash strict causality and tiny-scale finite grads."""
     dev = _triton_device()
-    # Shape validation in can_use_flash_alg_attn_shapes must reject odd head counts cleanly.
-    with kernels.fast_hopper_mode():
-        assert (
-            can_use_flash_alg_attn_shapes(
-                torch.zeros((1, 64, 8, 32), device=dev),
-                n_heads=3,
-                d_u=256,
-                d_v=128,
-                d_s=96,
-                d_sv=192,
-            )
-            is False
-        )
-
-    if not _CUDA_TRITON:
-        return
 
     def _run_flash(  # noqa: PLR0914
         future_val: float, d_scale_val: float
@@ -765,7 +715,7 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_shape_checks() -> None:
     assert torch.isfinite(gsk_tiny).all()
 
 
-def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:
+def test_flash_attention_fake_op_shapes_and_strides_for_permuted_inputs() -> None:
     """Codex Blocker 5E regression: fake tensor outputs must be contiguous even for permuted inputs."""
     sv_perm = (
         torch.empty((2, 128, 4, 192), device="meta")
@@ -814,25 +764,32 @@ def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:
         4,
         None,
     )
+    assert [tuple(out.shape) for out in outs] == [
+        (2, 4, 128, 192),
+        (2, 4, 128, 128),
+        (2, 4, 128),
+        (2, 4, 128),
+    ]
     for out in outs:
         assert out.is_contiguous()
-    grads = torch.autograd.grad(
-        outs[0].sum() + outs[1].sum() + outs[2].sum() + outs[3].sum(),
-        (
-            u_perm,
-            r_m,
-            ds_m,
-            sq_perm,
-            sk_perm,
-            sv_perm,
-            vv_perm,
-            b_m,
-            gt_m,
-            tau_m,
-            lam_m,
-        ),
+    inputs = (
+        u_perm,
+        r_m,
+        ds_m,
+        sq_perm,
+        sk_perm,
+        sv_perm,
+        vv_perm,
+        b_m,
+        gt_m,
+        tau_m,
+        lam_m,
     )
-    for g in grads:
+    grads = torch.autograd.grad(
+        outs[0].sum() + outs[1].sum() + outs[2].sum() + outs[3].sum(), inputs
+    )
+    for g, inp in zip(grads, inputs, strict=True):
+        assert g.shape == inp.shape
         assert g.is_contiguous()
 
 
@@ -841,7 +798,7 @@ def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
     seed_all(length)
     u = (torch.randn(1, 2, length, 2, 8) + 1000).requires_grad_()
     no_ref = u.new_zeros(())
-    ref = anchored_prefix_rms_scale(u, ref_scale=no_ref)
+    ref = pairwise_rms_scale_oracle(channel_pairwise_dist_sq(u), ref_scale=no_ref)
     grad = torch.randn_like(ref)
     (expected,) = torch.autograd.grad(ref, u, grad)
     precision = torch.get_float32_matmul_precision()
@@ -864,9 +821,9 @@ def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
     shapes = [(16, 8), (8, 12), (16, 8), (8, 12), (8, 8)]
     params = [torch.nn.Parameter(torch.randn(shape)) for shape in shapes]
     native = copy.deepcopy(params)
-    opt = HybridMuonAdamW([{"params": params}], [], batched_muon=True)
-    ref = HybridMuonAdamW([{"params": native}], [])
-    assert opt.batched_muon
+    start = copy.deepcopy(params)
+    opt = HybridMuonAdamW([{"params": params, "lr": 0.1}], [], batched_muon=True)
+    ref = HybridMuonAdamW([{"params": native, "lr": 0.1}], [])
     for step in range(3):
         if step == 2:
             opt.load_state_dict(copy.deepcopy(opt.state_dict()))
@@ -874,9 +831,12 @@ def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
             p.grad = q.grad = None if step == i else torch.randn_like(p)
         step_optimizer(ref)
         step_optimizer(opt)
-        for p, q in zip(params, native, strict=True):
-            torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-4)
+        for p, q, p0 in zip(params, native, start, strict=True):
             assert p.dtype == torch.float32
+            # Bound the error by the distance moved, not by the size of the weights.
+            assert (p - q).square().sum() <= (1e-2) ** 2 * (q - p0).square().sum()
+    for q, p0 in zip(native, start, strict=True):
+        assert not torch.equal(q, p0)
 
 
 def test_hopper_scalar_storage_and_norm() -> None:
@@ -939,12 +899,14 @@ def test_fast_hopper_training_and_strict_reload() -> None:
     model = AROLanguageModel(cfg).to(dev)
     x = torch.randint(cfg.vocab_size, (2, seq_len), device=dev)
     y = torch.randint_like(x, cfg.vocab_size)
+    params = tuple(model.parameters())
     ref = model.forward_loss(x, y)
+    ref_grads = torch.autograd.grad(ref, params)
     reset_triton_launch_counts()
     with kernels.fast_hopper_mode():
         loss = model.forward_loss(x, y)
         assert loss.dtype == torch.float32
-        backward_loss(loss)
+        grads = torch.autograd.grad(loss, params)
         if _CUDA_TRITON:
             counts = get_triton_launch_counts()
             assert counts["flash_alg_attn_fwd"] == 2
@@ -954,11 +916,12 @@ def test_fast_hopper_training_and_strict_reload() -> None:
             assert counts["rational_swiglu_fwd"] == 2
             assert counts["rational_swiglu_bwd"] == 2
         torch.testing.assert_close(loss, ref, atol=0.02, rtol=0.005)
-        for p in model.parameters():
-            assert p.dtype == torch.float32
-            if p.grad is not None:
-                assert p.grad.dtype == torch.float32
-                assert torch.isfinite(p.grad).all()
+    error, norm = torch.zeros((), device=dev), torch.zeros((), device=dev)
+    for p, grad, ref_grad in zip(params, grads, ref_grads, strict=True):
+        assert p.dtype == grad.dtype == torch.float32
+        error += (grad - ref_grad).square().sum()
+        norm += ref_grad.square().sum()
+    assert error <= 0.03**2 * norm
     torch.testing.assert_close(model.forward_loss(x, y), ref, atol=0, rtol=0)
 
 
@@ -1667,7 +1630,7 @@ def test_noncontiguous_starts_staged_and_tiled_isolation() -> None:  # noqa: PLR
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
 @pytest.mark.parametrize(("d_s", "d_sv"), [(96, 192), (128, 256)])
-def test_tiled_long_context_4096_launch_and_masked_overflow(d_s: int, d_sv: int) -> None:  # noqa: PLR0914
+def test_tiled_long_context_4096_launch(d_s: int, d_sv: int) -> None:
     """Verify L=4096 tiled attention launches within SM90 shmem for both 150M and 350M widths."""
     dev = torch.device("cuda")
     bsz, n_heads, n_mh, seq_len = 1, 4, 2, 4096
@@ -1683,31 +1646,36 @@ def test_tiled_long_context_4096_launch_and_masked_overflow(d_s: int, d_sv: int)
     out = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4)
     for t in out:
         assert torch.isfinite(t).all()
-    if d_s == 96:
-        seq_s = 64
-        pos = torch.arange(seq_s, device=dev)
-        starts = torch.where(pos < 32, 0, 32).unsqueeze(0)
-        u_o = torch.zeros(1, 1, seq_s, 256, device=dev, dtype=torch.bfloat16)
-        u_o[:, :, :32] = 1e10
-        r_o = torch.zeros(1, 256, device=dev)
-        ds_o = torch.full((1, 1, seq_s), 1.0, device=dev)
-        ds_o[:, :, 32:] = 1e-10
-        sq_o = torch.zeros(1, 2, seq_s, 96, device=dev, dtype=torch.bfloat16)
-        sk_o = torch.zeros_like(sq_o)
-        sv_o = torch.ones(1, 2, seq_s, 192, device=dev, dtype=torch.bfloat16)
-        vv_o = torch.zeros(1, 2, seq_s, 128, device=dev, dtype=torch.bfloat16)
-        h2 = torch.ones(2, device=dev)
-        fin = (u_o, r_o, ds_o, sq_o, sk_o, sv_o, vv_o, h2 * 2.0, h2 * 0.1, h2 * 4.0, h2 * 0.5)
-        fout = _triton_attn.launch_tiled_flash_alg_attn_fwd(fin, log2_power=4, starts=starts)
-        gs = torch.zeros_like(fout[0])
-        gs[:, :, 32:] = 1.0
-        bout = _triton_attn.launch_tiled_flash_alg_attn_bwd(
-            (*fin, *fout),
-            (gs, torch.zeros_like(fout[1]), torch.zeros_like(fout[2]), torch.zeros_like(fout[3])),
-            log2_power=4,
-            starts=starts,
-        )
-        assert torch.isfinite(bout[2][:, :, 32:]).all()
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_tiled_attention_backward_survives_overflow_in_a_masked_document() -> None:  # noqa: PLR0914
+    """Pairs that overflow in an earlier document must not make a later document's gradients NaN."""
+    dev = torch.device("cuda")
+    seq_s = 64
+    pos = torch.arange(seq_s, device=dev)
+    starts = torch.where(pos < 32, 0, 32).unsqueeze(0)
+    u_o = torch.zeros(1, 1, seq_s, 256, device=dev, dtype=torch.bfloat16)
+    u_o[:, :, :32] = 1e10
+    r_o = torch.zeros(1, 256, device=dev)
+    ds_o = torch.full((1, 1, seq_s), 1.0, device=dev)
+    ds_o[:, :, 32:] = 1e-10
+    sq_o = torch.zeros(1, 2, seq_s, 96, device=dev, dtype=torch.bfloat16)
+    sk_o = torch.zeros_like(sq_o)
+    sv_o = torch.ones(1, 2, seq_s, 192, device=dev, dtype=torch.bfloat16)
+    vv_o = torch.zeros(1, 2, seq_s, 128, device=dev, dtype=torch.bfloat16)
+    h2 = torch.ones(2, device=dev)
+    fin = (u_o, r_o, ds_o, sq_o, sk_o, sv_o, vv_o, h2 * 2.0, h2 * 0.1, h2 * 4.0, h2 * 0.5)
+    fout = _triton_attn.launch_tiled_flash_alg_attn_fwd(fin, log2_power=4, starts=starts)
+    gs = torch.zeros_like(fout[0])
+    gs[:, :, 32:] = 1.0
+    bout = _triton_attn.launch_tiled_flash_alg_attn_bwd(
+        (*fin, *fout),
+        (gs, torch.zeros_like(fout[1]), torch.zeros_like(fout[2]), torch.zeros_like(fout[3])),
+        log2_power=4,
+        starts=starts,
+    )
+    assert torch.isfinite(bout[2][:, :, 32:]).all()
 
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")

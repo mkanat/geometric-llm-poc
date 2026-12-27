@@ -14,9 +14,10 @@ from aro.geometry import (
     cached_eye_bool,
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
+    time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
-from tests.invariant_checks import channel_pairwise_dist_sq
+from aro.kernels import document_distances
 
 # zero_sum_contrast_matrix(3, 5) at the default float32 dtype, pinned bit-for-bit.
 _PINNED_CONTRASTS = (
@@ -44,6 +45,12 @@ _PINNED_CONTRASTS = (
 )
 
 
+def _self_dist_sq(points: torch.Tensor) -> torch.Tensor:
+    """Return the squared distances within each `(B, L, C, N)` row, treated as one document."""
+    starts = torch.zeros(points.shape[:2], dtype=torch.long)
+    return document_distances(points.unsqueeze(1), None, starts).squeeze(1)
+
+
 def _brute_dist_sq(query: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
     q = query.double().flatten(-2)
     k = keys.double().flatten(-2)
@@ -60,16 +67,54 @@ def test_vocab_scale_is_rms_pairwise_distance_everywhere() -> None:
     assert float(frame.vocab_scale) == pytest.approx(brute, rel=1e-12)
     geom = measure_embedding_geometry(emb)
     assert geom["vocab_scale"] == pytest.approx(brute, rel=1e-12)
-    assert geom["cov_eff_rank"] > 1.0
 
-    # Step-delta diagnostics against a perturbed previous embedding and identical embedding.
-    step_same = measure_embedding_geometry(emb, prev_emb=emb)
-    assert math.isclose(step_same["rel_step_rho"], 0.0, abs_tol=0.0)
-    assert math.isclose(step_same["radial_update_frac"], 0.0, abs_tol=0.0)
-    step_moved = measure_embedding_geometry(emb * 1.1 + 0.5, prev_emb=emb)
-    assert step_moved["rel_step_rho"] > 0.0
-    assert step_moved["radial_update_frac"] == pytest.approx(1.0, abs=1e-12)
-    assert step_moved["tangential_update_frac"] == pytest.approx(0.0, abs=1e-12)
+
+def test_covariance_effective_rank_counts_occupied_axes() -> None:
+    axes = torch.eye(4, dtype=torch.float64)
+    for rank in (1, 2, 4):
+        emb = torch.cat([axes[:rank], -axes[:rank]]).unsqueeze(1)
+        geom = measure_embedding_geometry(emb + 3.0)
+        assert geom["cov_eff_rank"] == pytest.approx(rank, rel=1e-12)
+
+
+def test_embedding_step_separates_translation_radial_and_tangential_motion() -> None:
+    gen = torch.Generator().manual_seed(1)
+    emb = torch.randn(12, 3, 4, dtype=torch.float64, generator=gen)
+    rel = emb - emb.mean(0)
+    rms_radius = math.sqrt(float(rel.square().sum(-1).mean()))
+    mean_radius = float(rel.square().sum(-1).sqrt().mean())
+    still = {
+        "rel_step_rho": 0.0,
+        "centroid_shift_frac": 0.0,
+        "radial_update_frac": 0.0,
+        "signed_radial_delta_frac": 0.0,
+        "tangential_update_frac": 0.0,
+    }
+
+    def step(new: torch.Tensor, prev: torch.Tensor) -> dict[str, float]:
+        geom = measure_embedding_geometry(new, prev_emb=prev)
+        return {key: geom[key] for key in still}
+
+    assert step(emb, emb) == still
+    # Shifting all four coordinates by 0.5 moves the centroid by exactly one unit.
+    assert step(emb + 0.5, emb) == pytest.approx(
+        {**still, "centroid_shift_frac": 1.0 / rms_radius}, abs=1e-12
+    )
+    for growth in (0.1, -0.1):
+        assert step(emb + growth * rel, emb) == pytest.approx(
+            {
+                **still,
+                "rel_step_rho": 0.1,
+                "radial_update_frac": 1.0,
+                "signed_radial_delta_frac": growth * mean_radius / rms_radius,
+            },
+            abs=1e-12,
+        )
+    ring = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]).double()
+    turned = ring + 0.1 * torch.stack([-ring[:, 1], ring[:, 0]], dim=1)
+    assert step(turned.unsqueeze(1), ring.unsqueeze(1)) == pytest.approx(
+        {**still, "rel_step_rho": 0.1, "tangential_update_frac": 1.0}, abs=1e-12
+    )
 
 
 def test_coincident_vocabulary_has_zero_scale_and_zero_ratios() -> None:
@@ -80,14 +125,14 @@ def test_coincident_vocabulary_has_zero_scale_and_zero_ratios() -> None:
     frame32 = build_emergent_spatial_frame(emb.float(), contrasts)
     assert int(torch.count_nonzero(frame32.vocab_scale)) == 0
     geom = measure_embedding_geometry(emb)
-    assert (geom["vocab_scale"], geom["centroid_norm_ratio"]) == (0.0, 0.0)
+    assert geom == {"vocab_scale": 0.0, "centroid_norm_ratio": 0.0, "cov_eff_rank": 0.0}
 
 
-def test_pairwise_helpers_agree_and_cancel_translation() -> None:
+def test_document_distances_match_brute_force_and_cancel_translation() -> None:
     gen = torch.Generator().manual_seed(3)
     base = torch.randn(2, 5, 3, 4, dtype=torch.float64, generator=gen)
     shift = 1e6
-    self_d2 = channel_pairwise_dist_sq(base + shift)
+    self_d2 = _self_dist_sq(base + shift)
     torch.testing.assert_close(
         self_d2, _brute_dist_sq(base, base), rtol=1e-8, atol=1e-8
     )
@@ -96,15 +141,15 @@ def test_pairwise_helpers_agree_and_cancel_translation() -> None:
 
 def test_coincident_points_give_exact_zero_distance() -> None:
     pts = torch.full((1, 4, 2, 3), 123.25)
-    d2 = channel_pairwise_dist_sq(pts)
+    d2 = _self_dist_sq(pts)
     assert d2.dtype == torch.float32
     assert int(torch.count_nonzero(d2)) == 0
 
 
-@pytest.mark.parametrize("n_q", [0, 1, 3])
-def test_pairwise_helpers_accept_empty_and_single_point_sets(n_q: int) -> None:
-    query = torch.randn(2, n_q, 2, 3)
-    assert channel_pairwise_dist_sq(query).shape == (2, n_q, n_q)
+@pytest.mark.parametrize("n_points", [0, 1])
+def test_document_distances_accept_empty_and_single_point_sets(n_points: int) -> None:
+    d2 = _self_dist_sq(torch.randn(2, n_points, 2, 3))
+    assert torch.equal(d2, torch.zeros(2, n_points, n_points))
 
 
 @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
@@ -133,6 +178,31 @@ def test_static_geometry_cache_evicts_only_its_oldest_buffers(
         for length in range(16, 31)
     )
     assert cached_eye_bool(1, dev) is not entries[0]
+
+
+def test_prewarmed_buffers_serve_graph_capture_and_are_never_evicted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev = torch.device("cpu")
+    monkeypatch.setattr(geometry, "_STATIC_GEOM_CACHE", {})
+    monkeypatch.setattr(geometry, "_GRAPH_PINNED_KEYS", set[tuple[object, ...]]())
+    monkeypatch.setattr(geometry, "_MAX_STATIC_CACHE_ENTRIES", 4)
+
+    def buffers() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return cached_eye_bool(7, dev), cached_causal_mask(7, dev), time_ruler_matrix(7, device=dev)
+
+    def capturing(_device: torch.device) -> bool:
+        return True
+
+    prewarm_static_geometry_cache(7, dev, torch.float32)
+    with monkeypatch.context() as capture:
+        capture.setattr(geometry, "_graph_capturing", capturing)
+        captured = buffers()
+        with pytest.raises(RuntimeError, match="cache miss"):
+            _ = cached_eye_bool(8, dev)
+    for length in range(9, 30):
+        _ = cached_eye_bool(length, dev)
+    assert all(now is then for now, then in zip(buffers(), captured, strict=True))
 
 
 @pytest.mark.skipif(

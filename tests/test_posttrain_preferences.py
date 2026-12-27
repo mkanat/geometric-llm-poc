@@ -47,10 +47,15 @@ def test_copy_truncation_and_repetition_are_independent_of_length() -> None:
             assert not _passes(row, row.rejected)
             assert _passes(row, row.chosen)
         assert modes == {(long, cut): 2 for long in (False, True) for cut in (False, True)}
-    assert TARGETED_SOURCE_COUNTS["local_verified_lines_cut"] == 160
-    assert TARGETED_SOURCE_COUNTS["local_verified_lines"] == 160
-    assert sum(TARGETED_SOURCE_COUNTS.values()) == 2048
-    assert len(HARD_MIX) == 30
+
+
+def test_training_mixture_fills_64_updates_and_balances_copy_errors() -> None:
+    """Each 32-pair update has 30 hard negatives and two retention pairs, with as many cut as repeated copies."""
+    retention = sum(TARGETED_SOURCE_COUNTS[f"local_verified_{kind}"] for kind in ("code", "math", "tools", "grounded"))
+    assert retention == 64 * 2
+    assert sum(TARGETED_SOURCE_COUNTS.values()) == 64 * (len(HARD_MIX) + 2) == 2048
+    copies = {TARGETED_SOURCE_COUNTS[f"local_verified_{kind}"] for kind in ("lines", "lines_cut", "inline", "inline_cut")}
+    assert len(copies) == 1
 
 
 def test_continued_prose_instead_of_a_second_response() -> None:
@@ -115,8 +120,12 @@ def test_code_grades_behavior_and_detects_corrupt_contrasts() -> None:
         wrong = row.chosen.replace("sum(1 for", "sum(x for") if "sum(1 for" in row.chosen else row.chosen.replace("sum(x for", "sum(1 for")
         assert not _passes(row, wrong)
         assert not _passes(row, row.chosen + "\n" + wrong)
-    with pytest.raises(ValueError, match="did not verify"):
-        verify_contract_contrasts([replace(c, rejected=c.chosen) for c in code])
+    # One corrupt row of each contract and mutation must fail on its own.
+    corrupt = {(c.kind, c.body_mutation): replace(c, rejected=c.chosen) for c in code}
+    assert len(corrupt) == 6
+    for row in corrupt.values():
+        with pytest.raises(ValueError, match="did not verify"):
+            verify_contract_contrasts([row])
 
     class _Offline:
         @staticmethod
@@ -125,5 +134,5 @@ def test_code_grades_behavior_and_detects_corrupt_contrasts() -> None:
             return SandboxRawResult(1, b"", b"", infra_error="offline")
 
     task = preference_generation_task(code[0], "test", 256)
-    with pytest.raises(SandboxInfraError):
+    with pytest.raises(SandboxInfraError, match="offline"):
         _ = score_preference_answer(task, code[0].chosen, _Offline())

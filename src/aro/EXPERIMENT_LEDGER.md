@@ -242,6 +242,11 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - [Policy v10](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md#final-offline-verification-with-policy-v10) produced matching shards and schedules in two independent builds. Of 829,076 records, 828,864 with 100,676,324 scored positions are scheduled for 4,093 updates. All 57 screened rows were replaced by 66 tested imports. The 829,010 retained examples were unchanged. No prior failed conversation, final target or Python program recurred. Independent properties covered 503,119 rows and failed none. The final build still needs a fresh blind review on the published data.
 - All 47 audit files reproduced byte for byte. The current policy replay passed, including 201,949 private tests on 49,254 generated Python answers. Local readback admitted calibration and rejected an uncalibrated $137.33 SFT reservation against the $40 phase limit. Preserve the v5 preference parent. No data was published and no paid run or model update took place.
 
+## Published SFT v7 and offline v8 checks (2026-12-26)
+
+- **Hold `pt_cd2_v7`.** A dry run admitted calibration. The blind review found 41 failures and one uncertain case among 250 random demonstrations. The estimated share of scored tokens on affected rows was 18.92–19.35%. Another six targeted examples failed. All 47 were present in the offline candidate, which had received mechanical checks without a fresh sample.
+- [Policy v11 and the v8 recipe](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) exclude the 47 known failures while retaining all 220 v7 passes in replay. Content and test eligibility screens together exclude 9,711 v7 rows (1.73% of packed scored tokens). A fresh review of the rebuilt corpus is outstanding. No model change or training benefit has been measured.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

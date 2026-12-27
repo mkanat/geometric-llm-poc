@@ -96,6 +96,13 @@ def _default_data_cfg() -> PostTrainDataConfig:
     return load_data_config(_DEFAULT_DATA_CONFIG_PATH)
 
 
+def _verify_fixture_python(programs: list[str], suites: list[list[str]]) -> tuple[list[bool | None], float]:
+    """Exercise the verifier locally with the hand-written programs and tests in this module."""
+    from tools.modal_build_posttrain import run_python_tests  # noqa: PLC0415
+
+    return run_python_tests.local(programs, suites)
+
+
 def _tiny_v5_tokenizer() -> Tokenizer:
     return train_tiny_tokenizer([
         "system\nuser\nassistant\ntool\nCompute 12 * 7 - 5. Write the final answer inside \\boxed{79}.",
@@ -1402,6 +1409,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         public_eval_cache_dir=pub_cache_v2,
         is_fixture=False,
         hf_loader=_sft_v2_hf,
+        python_verifier=_verify_fixture_python,
         sft_scored_tokens=48_000,
         pref_pairs=16,
         eval_exclusion_cases=4,
@@ -1581,6 +1589,7 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
         max_sft_bucket=1024,
         target_pref_pairs=0,
         loader=_counting_oci_loader,
+        python_verifier=_verify_fixture_python,
         shuffle_buffer_size=1,
     )
     oci_tot = sum(sum(1 for m in (r.assistant_action_mask or ()) if m) for r in oci_rows)
@@ -2320,6 +2329,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         public_eval_cache_dir=pub_cache_sft_only,
         is_fixture=False,
         hf_loader=_sft_only_hf,
+        python_verifier=_verify_fixture_python,
         sft_scored_tokens=48_000,
         pref_pairs=0,
         eval_exclusion_cases=4,
@@ -2767,6 +2777,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
             public_eval_cache_dir=pub_cache_deficit,
             is_fixture=False,
             hf_loader=_deficit_tools_loader,
+            python_verifier=_verify_fixture_python,
             sft_scored_tokens=8_000,
             pref_pairs=0,
             eval_exclusion_cases=4,
@@ -2885,6 +2896,7 @@ def test_round2_converted_python_final_content_holdout_routing() -> None:
         max_sft_bucket=1024,
         target_pref_pairs=0,
         loader=_converted_holdout_loader,
+        python_verifier=_verify_fixture_python,
         shuffle_buffer_size=1,
     )
     oci_rejected = cast("dict[str, int]", oci_stats["opencodeinstruct"]["rejected"])
@@ -3967,6 +3979,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
             ("scale", "x * 2", "\nDEFAULT = 0", ("assert scale(1) == 2", "assert scale(3) == 6", "assert DEFAULT == 0")),
             ("broken", "x * 2", "\nx = 4", ("assert broken(1) == 2", "assert broken(3) == 6", "assert x == 4")),
             ("wrong", "x", "", ("assert wrong(1) == 2", "assert wrong(2) == 3")),
+            ("slow", "x", "\nimport time\ntime.sleep(5)", ("assert slow(1) == 1", "assert slow(2) == 2")),
             ("weak", "x", "", ("assert True", "assert weak(1)")),
             ("unrated", "x", "", ("assert unrated(1) == 1", "assert unrated(0) == 0")),
             ("missing", "x", "", ()),
@@ -3994,6 +4007,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=loader,
+        python_verifier=_verify_fixture_python,
         shuffle_buffer_size=1,
     )
     assert len(rows) == 4
@@ -4007,6 +4021,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
     assert counts["scored_tokens"] == counts["tested_scored_tokens"] == sum(r.scored_tokens or 0 for r in rows)
     assert counts["rejected"] == {
         "python_failed_tests": 2,
+        "python_test_timeout": 1,
         "missing_or_weak_python_tests": 2,
         "missing_or_low_python_ratings": 1,
     }
@@ -4038,6 +4053,7 @@ def test_strict_ingest_checks_prompt_samples_and_caps_duplicate_solutions() -> N
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=loader,
+        python_verifier=_verify_fixture_python,
         shuffle_buffer_size=1,
     )
     counts = stats["opencodeinstruct"]
@@ -4632,6 +4648,7 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=_oci_test_loader,
+        python_verifier=_verify_fixture_python,
         opencodeinstruct_concise_share=1.0,
         shuffle_buffer_size=1,
     )
@@ -4649,6 +4666,7 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=_oci_test_loader,
+        python_verifier=_verify_fixture_python,
         opencodeinstruct_concise_share=0.5,
         shuffle_buffer_size=1,
     )
@@ -4968,6 +4986,7 @@ def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=_untestable_loader,
+        python_verifier=_verify_fixture_python,
         opencodeinstruct_concise_share=1.0,
         shuffle_buffer_size=1,
     )
@@ -4990,6 +5009,7 @@ def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=_untestable_loader,
+        python_verifier=_verify_fixture_python,
         opencodeinstruct_concise_share=0.5,
         shuffle_buffer_size=1,
     )
@@ -5649,3 +5669,26 @@ def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa
         pair.rejected_turn.content == pair.chosen_turn.content.partition("\n")[2]
         for pair in pairs if pair.source.endswith("_suffix")
     )
+
+
+def test_custom_loader_does_not_authorize_local_python_execution() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    def custom_loader(_spec: SourceSpec) -> list[dict[str, object]]:
+        pytest.fail("The loader ran before the execution boundary was established")
+
+    with pytest.raises(RuntimeError, match="Refusing to execute untrusted"):
+        _ = mbp.ingest_pinned_hf_sources(
+            _tiny_v5_tokenizer(),
+            target_scored_tokens_per_source={"opencodeinstruct": 256},
+            require_tested_imported_code=True,
+            target_pref_pairs=0,
+            loader=custom_loader,
+        )
+
+
+def test_null_returns_alone_do_not_verify_effects() -> None:
+    conv = _function_reply("def lookup(key):\n    return {'a': 1}.get(key)\n")
+    missed = "assert lookup('bad') is None"
+    assert python_test_plan(conv, (missed, "assert lookup('missing') is None")) is None
+    assert python_test_plan(conv, (missed, "assert lookup('a') == 1")) is not None

@@ -80,8 +80,8 @@ MODAL_GPU_WITH_CPU_MEM_USD_PER_HOUR: dict[str, float] = {
     "L40S": 2.307312,
 }
 
-DEFAULT_CAMPAIGN_CONFIG_PATH = Path("configs/posttrain/campaign_v7.json")
-DEFAULT_DATA_CONFIG_PATH = Path("configs/posttrain/data_v7.json")
+DEFAULT_CAMPAIGN_CONFIG_PATH = Path("configs/posttrain/campaign_v8.json")
+DEFAULT_DATA_CONFIG_PATH = Path("configs/posttrain/data_v8.json")
 
 
 def normalize_budget_phase(phase: str) -> BudgetPhase:

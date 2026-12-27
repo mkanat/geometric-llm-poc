@@ -164,12 +164,16 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert explicit.rl_steps == 64
 
 
-def test_v7_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
+def test_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
     previous = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign.json"))
     loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)
     assert previous.spec.build_id == "pt_cd2_v5"
     cfg = loaded.data_config
-    assert loaded.spec.build_id == "pt_cd2_v7"
+    prior = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_v7.json"))
+    assert loaded.spec.build_id != prior.spec.build_id
+    assert loaded.run_name != prior.run_name
+    assert cfg.canonical_sha256() != prior.data_config.canonical_sha256()
+    assert cfg.hf_source_shares["chat"]["smoltalk2_magpie"] < prior.data_config.hf_source_shares["chat"]["smoltalk2_magpie"]
     assert loaded.spec.parent_path == previous.spec.parent_path
     assert loaded.spec.parent_sha256 == previous.spec.parent_sha256
     assert cfg.sft_scored_tokens == previous.data_config.sft_scored_tokens

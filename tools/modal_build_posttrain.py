@@ -170,6 +170,7 @@ if TYPE_CHECKING:
         def iter_batches(self, *, batch_size: int) -> Iterable[_ParquetBatchProto]: ...
 
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
+type PythonVerifier = Callable[[list[str], list[list[str]]], tuple[list[bool | None], float]]
 
 # https://modal.com/pricing (4 physical cores, 16 GiB for build/cache and 3 GiB for tests).
 CPU_USD_PER_HOUR = 4 * 0.04716 + 16 * 0.007992
@@ -2346,14 +2347,27 @@ class _StandardSourceCounts:
     restrict_modal_access=True,
     allow_pickle=False,
 )
-def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list[bool], float]:
+def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list[bool | None], float]:
     """Keep imported Python and tests off the builder's credentials and mounted volumes."""
     start = time.perf_counter()
     batch = list(zip(programs, suites, strict=True))
     # Vary hash iteration and pseudorandom choices without making admission depend on process startup.
     first = verify_python_code_tests_batch(batch, seed=42)
     second = verify_python_code_tests_batch(batch, seed=43)
-    return [a and b for a, b in zip(first, second, strict=True)], time.perf_counter() - start
+    verdicts = [None if a is None or b is None else a and b for a, b in zip(first, second, strict=True)]
+    return verdicts, time.perf_counter() - start
+
+
+def _resolve_oci_batch_verdicts(
+    pending: Sequence[_PendingOciRewrite],
+    counts: _StandardSourceCounts,
+    *,
+    python_verifier: PythonVerifier | None,
+) -> list[bool | None]:
+    run = python_verifier if python_verifier is not None else run_python_tests.remote
+    verdicts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
+    counts.verifier_elapsed_s += elapsed_s
+    return verdicts
 
 
 def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
@@ -2372,13 +2386,12 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     compact: bool,
     rows: list[PostTrainRow],
     counts: _StandardSourceCounts,
+    python_verifier: PythonVerifier | None,
 ) -> None:
     """Test the emitted Python, including unchanged and explanatory rows in strict builds."""
     if not pending:
         return
-    run = run_python_tests.local if modal.is_local() else run_python_tests.remote
-    verdicts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
-    counts.verifier_elapsed_s += elapsed_s
+    verdicts = _resolve_oci_batch_verdicts(pending, counts, python_verifier=python_verifier)
     for item, passed in zip(pending, verdicts, strict=True):
         if (split_magicoder and counts.kept_py >= py_limit) or (not split_magicoder and counts.kept_scored >= eff_limit):
             break
@@ -2420,6 +2433,9 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
                 counts.kept_py += item.concise_scored
             continue
 
+        if passed is None:
+            counter.reject("python_test_timeout")
+            continue
         counter.reject("python_failed_tests" if not item.allow_fallback else "concise_rewrite_failed_tests")
         if not item.allow_fallback:
             continue
@@ -2641,6 +2657,7 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     counter: QuarantineCounter,
     compact: bool,
     rows: list[PostTrainRow],
+    python_verifier: PythonVerifier | None,
 ) -> _StandardSourceCounts:
     """Stream, filter, optionally rewrite/test, and collect rows for one standard SFT HF source."""
     counts = _StandardSourceCounts()
@@ -2766,6 +2783,7 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                             compact=compact,
                             rows=rows,
                             counts=counts,
+                            python_verifier=python_verifier,
                         )
                         pending_oci_tokens = 0
                     continue
@@ -2862,6 +2880,7 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             compact=compact,
             rows=rows,
             counts=counts,
+            python_verifier=python_verifier,
         )
     return counts
 
@@ -2884,6 +2903,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
     loader: DatasetLoader = _load_hf_stream,
+    python_verifier: PythonVerifier | None = None,
     seed: int = 42,
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     shortfalls_out: dict[str, int] | None = None,
@@ -2939,6 +2959,14 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 eff_limit = base_limit + domain_shortfall.pop(spec.domain, 0)
         if eff_limit <= 0:
             continue
+        tests_code = require_tested_imported_code or (
+            name in {"opencodeinstruct", "magicoder_oss"} and use_scored_budget and opencodeinstruct_concise_share > 0.0
+        )
+        if spec.domain == "code" and tests_code and python_verifier is None and modal.is_local():
+            raise RuntimeError(
+                "Refusing to execute untrusted external HF dataset Python tests locally. "
+                + "Run the build on Modal with the isolated verifier."
+            )
 
         counter = QuarantineCounter()
         kept = 0
@@ -2989,6 +3017,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 counter=counter,
                 compact=compact,
                 rows=rows,
+                python_verifier=python_verifier,
             )
             kept = src_counts.kept
             kept_scored = src_counts.kept_scored
@@ -3487,6 +3516,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     is_fixture: bool = False,
     include_long_buckets: bool | None = None,
     hf_loader: DatasetLoader | None = None,
+    python_verifier: PythonVerifier | None = None,
     hf_rows_per_source: Mapping[str, int] | None = None,
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
@@ -3790,6 +3820,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
                 loader=loader_fn,
+                python_verifier=python_verifier,
                 seed=seed,
                 shuffle_buffer_size=shuffle_buffer_size,
                 shortfalls_out=shortfalls,
@@ -3839,6 +3870,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
                 loader=loader_fn,
+                python_verifier=python_verifier,
                 seed=seed,
                 shuffle_buffer_size=shuffle_buffer_size,
                 compact=True,
@@ -4195,7 +4227,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
 @app.local_entrypoint()
 def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     config: str = _DEFAULT_CONFIG,
-    build_id: str = "pt_cd2_v7",
+    build_id: str = "pt_cd2_v8",
     seed: int = 42,
     fixture: bool = False,  # noqa: FBT001, FBT002
     cache_hf: bool = False,  # noqa: FBT001, FBT002

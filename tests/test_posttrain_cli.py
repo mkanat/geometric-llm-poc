@@ -672,7 +672,7 @@ def test_holdout_routes_intermediate_calls_and_text_as_complete_examples() -> No
     assert seen == {"clean", "first", "later", "text"}
 
 
-def test_v7_calibration_prices_the_resolved_schedule_only_for_the_matching_recipe(tmp_path: Path) -> None:
+def test_calibration_prices_the_resolved_schedule_only_for_the_matching_recipe(tmp_path: Path) -> None:
     cfg = load_cli_config(build_arg_parser().parse_args(["--dry-run"]))
     calibration = load_cli_config(build_arg_parser().parse_args(["--stage", "calibrate", "--dry-run"]))
     spec = cfg.spec

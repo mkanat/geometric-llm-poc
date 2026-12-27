@@ -1,0 +1,75 @@
+{
+  "sft_scored_tokens": 100663296,
+  "pref_pairs": 0,
+  "max_seq_len": 2048,
+  "include_long_buckets": false,
+  "batch_positions": 65536,
+  "world_size": 4,
+  "local_seed_offset": 0,
+  "tokenizer_relpath": "scaling_v5/sota_v5_21b/b01/tokenizer.json",
+  "firewall_relpath": "scaling_v5/sota_v5_21b/b01/firewall_bin",
+  "capability_panel_sha256": {
+    "dev_capability.jsonl": "96b19c148ec24c97d62fcec5dd2c0f848813cb491323e8fb68970d7763628542",
+    "final_capability.jsonl": "7d344e642bb4a346faf1a312ff371a44e9db70c3b7fdece883d41f817b082099"
+  },
+  "share_tolerance": 0.01,
+  "max_local_scored_share": 0.38,
+  "max_local_record_share": 0.65,
+  "max_local_code_examples": 60000,
+  "opencodeinstruct_concise_share": 0.9,
+  "min_concise_python_share": 0.75,
+  "min_closed_tool_loop_share": 0.75,
+  "min_local_pref_share": 0.2,
+  "domain_shares": {
+    "chat": 0.32,
+    "code": 0.3,
+    "reasoning": 0.01,
+    "math": 0.27,
+    "tools": 0.05,
+    "grounded": 0.05
+  },
+  "hf_source_shares": {
+    "chat": {
+      "smoltalk2_everyday": 0.0015,
+      "smoltalk2_rewrite": 0.055,
+      "smoltalk2_summarize": 0.012,
+      "smoltalk2_systemchats_nothink": 0.023,
+      "smoltalk_constraints": 0.03,
+      "smoltalk2_persona_if": 0.043,
+      "smoltalk2_magpie": 0.0755
+    },
+    "code": {
+      "magicoder_oss": 0.0,
+      "codefeedback": 0.0,
+      "opencodeinstruct": 0.26
+    },
+    "reasoning": {
+      "smoltalk2_multiturn_think": 0.0,
+      "smoltalk2_system_think": 0.01,
+      "openthoughts3": 0.0
+    },
+    "math": {
+      "openmathinstruct2": 0.09
+    },
+    "tools": {
+      "smoltalk2_smolagents": 0.0,
+      "smoltalk2_hermes": 0.009,
+      "synth_apigen": 0.001
+    },
+    "grounded": {
+      "smoltalk2_table_gpt": 0.0,
+      "hotpotqa": 0.012
+    }
+  },
+  "magicoder_python_share": 0.0,
+  "magicoder_non_python_share": 0.0,
+  "local_shares": {
+    "chat": 0.08,
+    "code": 0.04,
+    "math": 0.18,
+    "tools": 0.04,
+    "grounded": 0.038
+  },
+  "local_python_tool_share": 0.01,
+  "require_tested_imported_code": true
+}

@@ -52,7 +52,7 @@ _ECHO_REQUEST = re.compile(
 )
 _CAPS = re.compile(rf"\beach paragraph (?:must|should) (?:have|contain|include) exactly ({_NUMBER}) words? in all capital letters\b", re.IGNORECASE)
 _RELATION = r"(?:exactly|at least|at most|less than|fewer than|no (?:more|longer) than|more than|up to)"
-_OUTPUT = r"(?:response|answer|email|essay|letter|proposal|report|story|poem|output)"
+_OUTPUT = r"(?:response|answer|email|essay|letter|proposal|report|(?:the|your) summary|story|poem|output)"
 _LIMIT = re.compile(
     rf"\b(?:({_OUTPUT}|(?:each|every|last|final|first) paragraph) "
     + r"(?:that |which )?(?:is |has |contains |(?:should|must|needs to|has to) (?:contain|be|have|include) )"
@@ -72,6 +72,14 @@ _RAW_JSON = re.compile(
     re.IGNORECASE,
 )
 _PARAGRAPH_BREAK = re.compile(r"\n(?:[ \t]*\n|[ \t]*\*{3,}[ \t]*\n)+")
+_PARAGRAPH_START = re.compile(
+    r'\bfirst word of the (first|second|third|fourth|last) paragraph (?:must|should) be ["“]([\w-]+)[.,:!?]?["”]',
+    re.IGNORECASE,
+)
+_SLOT = re.compile(r"(?<!such as )\[(?:keyword|ender|destination|[a-z]+_[a-z_]+)\](?![\[(])")
+_DEFINED_SLOT = re.compile(
+    r"(\[\w+\])(?:\s+(?:(?:which|that) )?(?:is|are|can be|should be|means|equals)\b|[ \t]*[:=][ \t]*(?=[^\s\[]))"
+)
 _ENDER = re.compile(
     r"""(?:finish|end) your (?:response|answer) with (?:this|the) exact phrase\s*(?:\[([^\]\n]+)\]|["“]([^"”\n]+)["”])""",
     re.IGNORECASE,
@@ -194,6 +202,24 @@ _REVIEWED: dict[str, str] = {
     "a0a5402ae4a0effb6a9b7ff9dfc6433d31f30a8db1f65524ebe6d015c171bf8b": "reviewed_wrong_fact",
     "d83b3ec0050e4e55917fa9b9779e143949c94a688ed6c963f9f76cf7be6279a4": "reviewed_wrong_fact",
     "e46512e6f2ae2161c14d749b323265a12921efa3e5b5e827388a9017b47f85de": "reviewed_wrong_fact",
+    # Whole v7 conversations whose defects need the specific context.
+    "39dbbcde4f7c1f05ad7ae4efee7bed74ca92bcc631a399715b9173260406b341": "reviewed_constraint_violation",
+    "91de3276052e77f3a288cd74e932bd13a9654c13765e9bf58379dbac555123e1": "reviewed_grammar_error",
+    "7eb086a80a6becb7367bc604b35414e2ee72862a28d79ef2fc09280d60a7ddd6": "reviewed_omission",
+    "8027e36251c75f63cf37ad7358941a4debdc1d6e0d66117f4ced382f91a1cc80": "reviewed_omission",
+    "b06d452a0895afc06bd452c31c8d54b8bfa5ffd82ee6e6b9a378fd67d04d5267": "reviewed_persona_violation",
+    "37b4e826a0da7243503f7671722ae91e4469ea02a9fe3a7a269074ca9b6ab6cd": "reviewed_ungrounded_claim",
+    "497e3f756b4416141f181687b71d03aa2594a7a9a3fa32aa2346e7b282ec5a04": "reviewed_ungrounded_claim",
+    "d0ec9b4f6b916d2b308c8a76dff10d185d3291f57d7049319c5b205019521f01": "reviewed_ungrounded_claim",
+    "725f06862862fbc789901c3f2749d33c2b185ce84b1eb637ccfffd935d02ce9d": "reviewed_unsafe_advice",
+    "26727633d263902c31c002f61879f450ec3b73b95b1c98f945991c6df7979e94": "reviewed_wrong_fact",
+    "2818ec29001d1ae4da8df295978faace13e3f0dcaef84b0b07aee49712919526": "reviewed_wrong_fact",
+    "783329f637571b491aeeeb1fe6db9f317bb9dd8d3d0e7ed7ef309f32787218a8": "reviewed_wrong_fact",
+    "784aed4c3273894b5f3cad4edb4c8a0221ace79907cc72fc221dc445d49ab446": "reviewed_wrong_fact",
+    "826fe6244d9d4cbe6f1f5f5bef0705a6b482c6316dffa117db89035d088f62ff": "reviewed_wrong_fact",
+    "910c79822baa3fbf396c9597aaeabc32537f57ca2118a03d9871fed4d9ed6653": "reviewed_wrong_fact",
+    "9a954ed45a5dd5cdafec64c42b93fccae5575e1fef5d95d2f625abe1bdfbd455": "reviewed_wrong_fact",
+    "1af2a7dde69e01ccdbe980f5ec506bf25c044daff773c389200196bcd2c97c66": "reviewed_wrong_math",
 }
 
 
@@ -370,6 +396,16 @@ def _sentence_issue(system: str, answer: str) -> str | None:
 
 
 def _system_issue(system: str, answer: str) -> str | None:  # noqa: PLR0911
+    if (
+        "emoji" in system
+        and re.search(r"\b(?:use|uses|using|include|add|with)\b[^.!?\n]{0,55}\bemojis?\b", system)
+        and not re.search(
+            r"\b(?:no|not|never|avoid|refrain\w*|without|don['’]t|may|can|sometimes|often|occasionally|sparingly|optional\w*|if|when|where|unless)\b",
+            system,
+        )
+        and not re.search(r"[\U0001f1e6-\U0001faff\u2600-\u27bf\ufe0f\u20e3]", answer)
+    ):
+        return "missing_emoji"
     if system == _TEN_WORDS and len(answer.split()) != 10:
         return "system_word_limit"
     if system == _NO_PUNCTUATION and any(unicodedata.category(c).startswith("P") for c in answer):
@@ -462,6 +498,13 @@ def _invalid_json_answer(stripped: str, *, raw: bool) -> bool:
 
 def _missing_if_constraint(prompt: str, answer: str) -> str | None:
     lower = prompt.casefold()
+    if opener := _PARAGRAPH_START.search(prompt):
+        index = {"first": 0, "second": 1, "third": 2, "fourth": 3, "last": -1}[opener[1].casefold()]
+        paragraphs = _PARAGRAPH_BREAK.split(answer.strip())
+        # Titles, salutations and lists make numbering ambiguous. The word must
+        # still start a paragraph somewhere at or after the requested position.
+        if not any(re.match(rf"\s*\**{re.escape(opener[2])}\b", part) for part in paragraphs[index:]):
+            return "paragraph_opener"
     for title in re.finditer(r"\b(?:section|chapter) titled (<<[^<>\n]+>>)", prompt, re.IGNORECASE):
         if title[1] not in answer:
             return "missing_bracketed_title"
@@ -486,11 +529,33 @@ def _missing_if_constraint(prompt: str, answer: str) -> str | None:
     return None
 
 
+def _constraint_issue(prompt: str, answer: str) -> str | None:
+    """Check unresolved fields in the source templates, preserving defined and requested literals."""
+    lower = prompt.casefold()
+    if not re.search(r"\b(?:template|literal(?:ly)?|verbatim|fill.in.the.blank)\b", lower):
+        if set(_SLOT.findall(lower)).difference(_DEFINED_SLOT.findall(lower)):
+            return "unfilled_instruction_slot"
+        if re.search(r"\[[a-zA-Z]+\][a-zA-Z]", answer):
+            return "bracket_inside_word"
+    if re.search(r"[a-zA-Z][\u4e00-\u9fff]", answer) and not re.search(
+        r"[\u4e00-\u9fff]|\b(?:chinese|japanese|mandarin|hanzi|kanji|translat\w*)\b", lower,
+    ):
+        return "mixed_script_word"
+    if ("?" in prompt or "placeholders" not in lower) and _unsupported_service("", lower, answer.casefold().replace("\u2019", "'")):
+        return "unverified_service"
+    return None
+
+
 def _instruction_issue(prompt: str, answer: str) -> str | None:  # noqa: PLR0911
     """Check the observed IF templates. Keep literal case in quoted requirements."""
     stripped = answer.strip()
     if len(stripped) >= 40 and stripped[:80] in prompt and not _ECHO_REQUEST.search(prompt):
         return "prompt_contains_answer"
+    if _ECHO_REQUEST.search(prompt) and re.search(
+        r"\bi (?:cannot|can't) (?:repeat|quote|reproduce) (?:the |your )(?:exact )?(?:request|prompt) verbatim\b",
+        stripped, re.IGNORECASE,
+    ):
+        return "refused_verbatim_request"
     if "title, wrapped in double angular brackets" in prompt.casefold() and not re.search(r"<<[^<>\n]+>>", answer):
         return "missing_bracketed_title"
     if (
@@ -570,11 +635,14 @@ def _contradictory_character_sample(prompt: str) -> bool:
     return False
 
 
-def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
-    """Check requirements outside the function's upstream return-value tests."""
-    if _contradictory_email_sample(prompt) or _contradictory_character_sample(prompt):
-        return "python_contradictory_sample"
-    if _PRINT_REQUEST.search(prompt) and not any(
+def _python_io_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
+    # Function-only tasks sometimes describe the caller's input and output examples.
+    program = (
+        (re.search(r"\bprogram\b", prompt) or not re.search(r"\b(?:function|return)\b", prompt))
+        and re.search(r"\b(?:first line (?:contains|consists|of input)|stdin|standard input)\b", prompt)
+        and re.search(r"\b(?:single line containing|stdout|standard output)\b", prompt)
+    )
+    if (program or _PRINT_REQUEST.search(prompt)) and not any(
         isinstance(node, ast.Call) and (
             (isinstance(node.func, ast.Name) and node.func.id == "print")
             or (isinstance(node.func, ast.Attribute) and node.func.attr == "write" and "stdout" in code)
@@ -582,6 +650,52 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
         for node in ast.walk(tree)
     ):
         return "python_missing_print"
+    if program and not re.search(r"\b(?:open|fdopen|read)\s*\(\s*0\b", code) and not any(
+        (isinstance(node, ast.Name) and node.id in {"input", "stdin"})
+        or (isinstance(node, ast.Attribute) and node.attr == "stdin")
+        for node in ast.walk(tree)
+    ):
+        return "python_missing_input"
+    return None
+
+
+def _python_value_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
+    if (
+        "alphanumeric" in prompt and "underscore" not in prompt
+        and re.search(r"\b(?:sequences?|runs?) of (?:one or more |contiguous |consecutive )?alphanumeric\b", prompt)
+        and not re.search(
+            r"\b(?:input|file|string|text) contains only (?:lowercase |uppercase )?(?:letters|alphanumeric characters)"
+            + r"(?:,? (?:and )?(?:digits|spaces|newlines))*[.\n]", prompt,
+        )
+        and not any(term in code for term in ("string.punctuation", ".isalnum(", "'_'", '"_"'))
+        and any(
+            isinstance(node, ast.Constant) and node.value in (r"\b\w+\b", r"\w+", r"[^\w\s]")
+            for node in ast.walk(tree)
+        )
+    ):
+        # Python regex word characters include underscores, joining the two words in "a_b".
+        return "python_word_character_scope"
+    if (
+        "json objects" in prompt and re.search(r"\b(?:equivalent|equivalence|equal|identical)\b", prompt)
+        and not re.search(r"\b(?:type|bool|dumps)\s*[(,)]", code)
+        and any(
+            isinstance(node, ast.Return) and isinstance(node.value, ast.Compare)
+            and isinstance(node.value.left, ast.Name) and isinstance(node.value.ops[0], ast.Eq)
+            and isinstance(node.value.comparators[0], ast.Name)
+            for node in ast.walk(tree)
+        )
+    ):
+        # Direct Python equality equates JSON booleans with the numbers 0 and 1.
+        return "python_json_equality"
+    return None
+
+
+def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
+    """Check requirements outside the function's upstream return-value tests."""
+    if _contradictory_email_sample(prompt) or _contradictory_character_sample(prompt):
+        return "python_contradictory_sample"
+    if issue := _python_io_issue(prompt, code, tree) or _python_value_issue(prompt, code, tree):
+        return issue
     if _NO_CONVERSIONS.search(prompt) and any(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CONVERSIONS
         for node in ast.walk(tree)
@@ -683,11 +797,38 @@ def _invented_records(prompt: str, arguments: JsonValue, schema: JsonValue) -> b
 
 def _merged_user_answer(prompt: str) -> bool:
     """Recognize answers spliced into a question in Magpie synthetic conversations."""
-    if "?" not in prompt:
+    if "\n" not in prompt:
         return False
-    return bool(
+    if (
         re.search(r"\?\s*\n+\s*First, take a deep breath\b.*\n\s*To begin with,", prompt, re.IGNORECASE | re.DOTALL)
         or re.search(r"\?\s*\n\x60{3}python\b.*?\x60{3}\s*This (?:Python )?code (?:defines|generates|is)\b", prompt, re.IGNORECASE | re.DOTALL)
+    ):
+        return True
+    # Editing requests and supplied examples often have the same paragraph
+    # boundary. Look for a shift from a request to advice addressed to the user.
+    parts = _PARAGRAPH_BREAK.split(prompt.strip().casefold().replace("\u2019", "'"), maxsplit=1)
+    if len(parts) != 2:
+        return False
+    request, reply = (p.strip() for p in parts)
+    if request.endswith(":") or reply.startswith(('"', "“", ">", "`", "[", "(", "here is ", "here's ")) or re.search(
+        r"\b(?:edit|proofread|critique|feedback|rewrite|revise|rephrase|review|evaluate|"
+        + r"below|following|draft|example|excerpt|passage|verbatim)\b", request,
+    ):
+        return False
+    if re.search(r"\b(?:you|your|yourself|assistant|editor)\b", request) and re.search(
+        r"\b(?:i can (?:assist|help) you|i(?: am|'m) (?:here to (?:assist|help)|an? (?:\w+ ){0,3}assistant)"
+        + r"|how (?:may|can) i (?:assist|help) you)\b", reply,
+    ):
+        return True
+    # A requester adding background or constraints is still speaking for themself.
+    return bool(
+        (request.endswith("?") or re.match(r"(?:please )?(?:tell me|explain|give me|describe)\b", request))
+        and not re.search(r"\b(?:please|i (?:am|have|need|want|would|will|was|think|could)|i'm|i've|we (?:should|have|need)|can you|could you|should i|would you suggest)\b", reply)
+        and (
+            re.match(r"(?:here are |there are |some )(?:several |some |possible )?(?:ways|steps|options|tips|ideas|strategies)\b", reply)
+            or re.match(r"(?:to (?:start|begin),|start by) [a-z]+ (?:your|a|an)\b", reply)
+            or (len(re.findall(r"\byour?\b", reply)) >= 2 and count_sentences(reply) >= 3)
+        )
     )
 
 
@@ -771,6 +912,11 @@ def _unsupported_service(system: str, prompt: str, answer: str) -> bool:
         return False
     return bool(
         _EXTERNAL_ACTION.search(answer)
+        or re.search(r"\b(?:would you like me to|i can|i will) look up [^.!?\n]{0,40}\b(?:phone number|address|opening hours)\b", answer)
+        or (
+            "latest" in prompt and "model" in prompt and not re.search(r"\b20\d{2}\b", prompt)
+            and re.search(r"\blatest (?:\w+ )?model is (?:the )?\w+", answer)
+        )
         or re.search(r"\bi can (?:communicate|translate|respond|speak) in (?:over |more than )?\d+ languages\b", answer)
         or (_TIME_SENSITIVE.search(prompt) and re.search(r"\b20\d{2}\b", answer) and not re.search(r"\b20\d{2}\b", prompt))
     )
@@ -831,6 +977,59 @@ def _magpie_issue(conv: ChatConversation) -> str | None:
     return None
 
 
+def _hermes_issue(conv: ChatConversation) -> str | None:
+    """Check each request through its calls and visible answer, including parallel calls."""
+    if _result_below_minimum(conv):
+        return "tool_result_below_minimum"
+    prompt = ""
+    titles: set[str] = set()
+    previous_answer = ""
+    for turn in conv.turns:
+        if turn.role == "user":
+            prompt = turn.content.casefold()
+            titles.clear()
+        if turn.tool_calls:
+            if (
+                len(turn.tool_calls) > 1
+                and any(re.match(r"get|retrieve|fetch|find|search|list", c.name, re.IGNORECASE) for c in turn.tool_calls)
+                and any(re.match(r"update|add|create|delete|send|book", c.name, re.IGNORECASE) for c in turn.tool_calls)
+                and re.search(r"\b(?:once (?:retrieved|identified|found)|(?:using|with|based on) the (?:retrieved|returned|gathered|resulting))\b", prompt)
+            ):
+                return "tool_parallel_dependency"
+            for call in turn.tool_calls:
+                year = str(call.arguments.get("year"))
+                if re.fullmatch(r"\d{3}0", year) and re.search(rf"\b{year}s\b", prompt) and not re.search(rf"\b{year}\b", prompt):
+                    return "tool_decade_as_year"
+                if isinstance(title := call.arguments.get("title"), str) and title:
+                    titles.add(title.casefold())
+        if turn.role != "assistant" or not turn.content:
+            continue
+        answer = turn.content.casefold()
+        if issue := _hermes_answer_issue(prompt, titles, answer):
+            return issue
+        if (
+            "listen to" in prompt and "enjoy listening to" in answer
+            and "would you like to listen to" in previous_answer
+            and not _REFUSAL.search(answer)
+            and not any("play" in decl.name.casefold() for decl in conv.turns[0].tools)
+        ):
+            return "tool_unsupported_playback"
+        previous_answer = answer
+    return None
+
+
+def _hermes_answer_issue(prompt: str, titles: set[str], answer: str) -> str | None:
+    if any(re.search(rf"\bstarring {re.escape(title)}\b", answer) for title in titles):
+        return "tool_actor_as_title"
+    if "{" not in answer and re.search(
+        r"\b(?:return|provide|give me|respond|reply)\b[^.!?\n]{0,110}\b(?:as|in|with) (?:a |an )?json objects?\b", prompt,
+    ):
+        return "tool_missing_json"
+    if "successfully" in answer and re.search(r"\b(?:is a placeholder|in an? (?:actual|real) implementation)\b", answer):
+        return "tool_placeholder_success"
+    return None
+
+
 def _result_below_minimum(conv: ChatConversation) -> bool:
     """Reject a simulated search result that contradicts an explicit minimum rating."""
     limits: dict[str, float] = {}
@@ -858,8 +1057,35 @@ def _result_below_minimum(conv: ChatConversation) -> bool:
     return False
 
 
+def _math_assumption_issue(prompt: str, answer: str) -> str | None:
+    """Quarantine forced numerical solutions of underdetermined count and duration problems."""
+    if not re.search(r"\\boxed\{\d", answer) or re.search(
+        r"\b(?:round\w*|approximat\w*|estimat\w*|nearest|about)\b", prompt, re.IGNORECASE,
+    ):
+        return None
+    duration = re.search(
+        r"\b(?:(?:semester|term|month|season) (?:is|has|lasts|contains)|there are) "
+        + r"(?:about|approximately|roughly) (\d+ (?:days|weeks|months))\b", answer, re.IGNORECASE,
+    )
+    if duration and re.search(r"\b(?:semester|term|month|season)s?\b", prompt, re.IGNORECASE) and duration[1].casefold() not in prompt.casefold():
+        return "math_assumed_duration"
+    if (
+        re.search(r"\b(?:half|third|quarter|fraction)\b|\d(?:%|/\d)", prompt, re.IGNORECASE)
+        and len(re.findall(r"\.\d{0,15}[1-9][^.\n]{0,96}\bround(?:ing|ed)? (?:up|down)\b", answer, re.IGNORECASE)) >= 2
+    ):
+        return "math_fractional_count"
+    return None
+
+
 def _math_issue(prompt: str, answer: str) -> str | None:
     """Keep unsolved problems with enough context for a text-only student."""
+    if re.search(
+        r"\n[ \t]*new problem:|\(note:\s*(?:the new problem|this new question is generated|"
+        + r"i(?:'ve (?:used|kept|changed)| made (?:sure to maintain|some adjustments))\b|"
+        + r"[^)]{0,120}\b(?:different approach|original (?:problem|one)|generate another problem)\b)",
+        prompt.lstrip(), re.IGNORECASE,
+    ):
+        return "math_appended_problem"
     if re.search(r"(?im)^[ \t*]*(?:(?:the )?(?:final )?answer|solution):[\s*]*[^\s*]", prompt):
         return "math_supplied_solution"
     # Restating the question at the start of a derivation is common. Require
@@ -871,7 +1097,9 @@ def _math_issue(prompt: str, answer: str) -> str | None:
         prompt, re.IGNORECASE,
     ):
         return "math_missing_figure"
-    return "inexact_division" if has_inexact_division(prompt, answer) else None
+    if has_inexact_division(prompt, answer):
+        return "inexact_division"
+    return _math_assumption_issue(prompt, answer)
 
 
 def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | None:  # noqa: PLR0911
@@ -881,6 +1109,8 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
         return _rewrite_issue(prompt, answer)
     if source in {"smoltalk2_systemchats_nothink", "smoltalk2_system_think"}:
         return _system_issue(system, answer)
+    if source == "smoltalk_constraints" and (issue := _constraint_issue(prompt, answer)):
+        return issue
     if source in {"smoltalk_constraints", "smoltalk2_persona_if"}:
         return _instruction_issue(prompt, answer)
     if source == "smoltalk2_magpie":
@@ -915,10 +1145,10 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
     schemas = {decl.name: decl.parameters for decl in first.tools}
     if source == "smoltalk2_magpie" and (issue := _magpie_issue(conv)):
         return issue
-    if source in {"smoltalk2_system_think", "smoltalk2_systemchats_nothink"} and (issue := _dialogue_issue(conv, system)):
+    if source in {"smoltalk2_system_think", "smoltalk2_systemchats_nothink", "smoltalk2_everyday"} and (issue := _dialogue_issue(conv, system)):
         return issue
-    if source == "smoltalk2_hermes" and _result_below_minimum(conv):
-        return "tool_result_below_minimum"
+    if source == "smoltalk2_hermes" and (issue := _hermes_issue(conv)):
+        return issue
     if source == "smoltalk2_system_think" and len(conv.turns) >= 3:
         # Check only the first response. Later turns really do have a history.
         prior = first.content + "\n" + conv.turns[1].content
@@ -926,7 +1156,8 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
             first.role == "system" and conv.turns[1].role == "user" and conv.turns[2].role == "assistant"
             and not re.search(r"previous|earlier|last time|chat history|assistant:|you (?:said|mentioned)", prior, re.IGNORECASE)
             and re.search(
-                r"\bprevious (?:messages?|conversation|interaction|exchange)\b.{0,80}\b(?:was about|they were|the user (?:asked|was)|where i|i (?:said|mentioned))\b",
+                r"\bprevious (?:messages?|conversation|interaction|exchange)\b.{0,80}\b(?:was about|they were|the user (?:asked|was)|where i|i (?:said|mentioned))\b"
+                + r"|\buser (?:previously|earlier) (?:asked|requested|said)\b",
                 conv.turns[2].think or "", re.IGNORECASE | re.DOTALL,
             )
         ):

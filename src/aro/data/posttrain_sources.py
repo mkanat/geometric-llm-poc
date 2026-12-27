@@ -448,7 +448,7 @@ _BINARY_FRAC_EQ_RE = re.compile(
     + r"(?=$|[\s;.!?$)\]}]|,(?!\d))"
 )
 _DECIMAL_DIVISION = re.compile(
-    r"(?<![\d.,/+-])\b(\d{1,10}) *(?:/|÷|\\div) *(\d{1,10}) *= *(\d{1,12})\.(\d{1,12})(?!\d|\.\d|\.\.|…|[%*/+])"
+    r"(?<![\d.,/+-])\b(\d{1,10}) *(?:/|÷|\\div) *(\d{1,10}) *= *(\d{1,12})\.(\d{1,32})(?!\d|\.\d|\.\.|…|[%*/+])"
 )
 _X_MUL_PREFIX_RE = re.compile(r"(?:\d|[)\]}])\s+[xX]$")
 _X_MUL_SUFFIX_RE = re.compile(r"^[xX](?:\s|$)")
@@ -564,13 +564,11 @@ def has_inexact_division(prompt: str, answer: str) -> bool:
         line = answer.rfind("\n", 0, m.start()) + 1
         if not _is_standalone_eq_span(answer[line:], m.start() - line, m.end() - line)[0]:
             continue
-        # A later paragraph can round a different result, leaving this equality exact.
+        # A later estimate does not qualify a standalone assertion of exact equality.
         nearby = answer[max(line, m.start() - 40):m.end() + 40].partition("\n")[0]
-        if re.search(r"\b(?:rounded|approximately|approx)\b", nearby, re.IGNORECASE) or re.search(
-            rf"\bapproximately {m[3]}\.{m[4]}\b", answer[m.end():m.end() + 100], re.IGNORECASE,
-        ):
+        if re.search(r"\b(?:rounded|approximately|approx)\b", nearby, re.IGNORECASE):
             continue
-        if int(m[1]) * 10 ** len(m[4]) != int(m[2]) * int(m[3] + m[4]):
+        if not int(m[2]) or int(m[1]) * 10 ** len(m[4]) != int(m[2]) * int(m[3] + m[4]):
             return True
     return False
 
@@ -1544,6 +1542,7 @@ def _test_rebinds_function(suite: ast.Module, functions: set[str]) -> bool:
 
 def _tested_functions(code: str, tests: Sequence[str]) -> list[ast.FunctionDef]:
     calls: dict[str, set[str]] = {}
+    observed_results: set[str] = set()
     tree = ast.parse(code)
     if has_competing_duplicate_defs(tree):
         return []
@@ -1558,7 +1557,17 @@ def _tested_functions(code: str, tests: Sequence[str]) -> list[ast.FunctionDef]:
             call = _tested_function_call(stmt.test)
             if call and isinstance(call.func, ast.Name) and call.func.id in functions:
                 calls.setdefault(call.func.id, set()).add(ast.dump(call))
-    return [s for s in tree.body if isinstance(s, ast.FunctionDef) and len(calls.get(s.name, ())) >= 2]
+                # A no-op satisfies every "is None" check on a side-effecting function.
+                expr = stmt.test
+                if not (
+                    isinstance(expr, ast.Compare) and isinstance(expr.ops[0], (ast.Is, ast.Eq))
+                    and isinstance(expr.comparators[0], ast.Constant) and expr.comparators[0].value is None
+                ):
+                    observed_results.add(call.func.id)
+    return [
+        s for s in tree.body
+        if isinstance(s, ast.FunctionDef) and s.name in observed_results and len(calls[s.name]) >= 2
+    ]
 
 
 _SAMPLE_PAIR = re.compile(
@@ -1673,7 +1682,7 @@ _UNSEEDED_INPUT = re.compile(
 
 
 def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
-    """Require two distinct upstream assertions on one defined function before adding prompt examples."""
+    """Require two distinct function cases and at least one check beyond a null result."""
     if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
         return None
     blocks = list(_CODE_FENCE_RE.finditer(conv.turns[-1].content))
@@ -1702,6 +1711,7 @@ import contextlib, json, os, pwd, random, resource, select, signal, sys, time
 seed = int(os.environ.pop("PYTHONHASHSEED"))
 
 PASS_EXIT = 42
+WALL_TIMEOUT = 124
 PER_ITEM_TIMEOUT_S = 1.0
 MAX_WORKERS = 4
 AS_LIMIT_BYTES = 512 * 1024 * 1024
@@ -1756,7 +1766,7 @@ def _run_child(code, tests, close_fds):
         with contextlib.suppress(ValueError, OSError):
             resource.setrlimit(resource.RLIMIT_NOFILE, (cap_nf, cap_nf))
     def _on_alarm(_sig, _frame):
-        os._exit(124)
+        os._exit(WALL_TIMEOUT)
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, PER_ITEM_TIMEOUT_S)
     # Reject large Python workloads by work done, before host load can
@@ -1766,7 +1776,7 @@ def _run_child(code, tests, close_fds):
         nonlocal remaining
         remaining -= 1
         if remaining == 0:
-            os._exit(124)
+            os._exit(1)
     monitor = sys.monitoring
     monitor.use_tool_id(monitor.PROFILER_ID, "test budget")
     monitor.register_callback(monitor.PROFILER_ID, monitor.events.LINE, count_line)
@@ -1797,14 +1807,17 @@ def _on_coordinator_term(_sig, _frame):
 
 signal.signal(signal.SIGTERM, _on_coordinator_term)
 
-def _reap_pid(pid, status):
+def _reap_pid(pid, status, timed_out=False):
     idx, _dl, pfd = active.pop(pid)
     if pfd is not None:
         with contextlib.suppress(OSError):
             os.close(pfd)
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pid, signal.SIGKILL)
-    results[idx] = os.WIFEXITED(status) and os.WEXITSTATUS(status) == PASS_EXIT
+    if timed_out or (os.WIFEXITED(status) and os.WEXITSTATUS(status) == WALL_TIMEOUT):
+        results[idx] = None
+    else:
+        results[idx] = os.WIFEXITED(status) and os.WEXITSTATUS(status) == PASS_EXIT
 
 while next_idx < n_items or active:
     while next_idx < n_items and len(active) < MAX_WORKERS:
@@ -1854,7 +1867,7 @@ while next_idx < n_items or active:
             except ChildProcessError:
                 st = 1
             if pid in active:
-                _reap_pid(pid, st)
+                _reap_pid(pid, st, timed_out=True)
             reaped_any = True
 
     if active and not reaped_any:
@@ -1877,8 +1890,8 @@ def verify_python_code_tests_batch(
     *,
     timeout_s: float = 30.0,
     seed: int = 42,
-) -> list[bool]:
-    """Return per-program verdicts. A failure of the batch runner leaves the verdicts unknown."""
+) -> list[bool | None]:
+    """Return per-program verdicts, using None for wall timeouts."""
     if not items:
         return []
     payload = json.dumps(
@@ -1921,9 +1934,9 @@ def verify_python_code_tests_batch(
     if proc.returncode:
         raise RuntimeError(f"Python verification batch failed with status {proc.returncode}")
     verdicts = cast("list[object]", json.loads(stdout))
-    if len(verdicts) != len(items) or not all(isinstance(v, bool) for v in verdicts):
+    if len(verdicts) != len(items) or not all(v is None or isinstance(v, bool) for v in verdicts):
         raise ValueError("Expected one verdict per Python program")
-    return cast("list[bool]", verdicts)
+    return cast("list[bool | None]", verdicts)
 
 
 def adapt_code(  # noqa: PLR0911

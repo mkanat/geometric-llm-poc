@@ -270,6 +270,72 @@ def test_scoped_instruction_checks(prompt: str, bad: str, good: str, issue: str)
     assert sft_rejection(source, _chat(prompt, good)) is None
 
 
+def test_constraint_slots_are_bound_and_output_remains_readable() -> None:
+    source = "smoltalk_constraints"
+    ending = "Finish your response with this exact phrase [ender]."
+    for prompt, answer, reason in (
+        (ending, "Travel safely. [ender]", "unfilled_instruction_slot"),
+        (ending + ' [ender] can be "Take care!"', "Enjoy your trip. Take care!", None),
+        ("In your response, the word [keyword] should appear twice.", "[keyword] and [keyword]", "unfilled_instruction_slot"),
+        ('Use [keyword] twice. [keyword] is "clear".', "Clear skies and clear water.", None),
+        ("Use [keyword] twice.\n[keyword]: clear", "Clear skies and clear water.", None),
+        ("Use [keyword] twice.\n[keyword]:\n", "[keyword] and [keyword]", "unfilled_instruction_slot"),
+        ("What is the capital of [country_name]?\n[country_name]=Japan", "Tokyo.", None),
+        ('Exclude [forbidden_words] which are "spam" and "ads".', "Read the newsletter.", None),
+        ("Where should I go in [destination]?", "Visit [city_name].", "unfilled_instruction_slot"),
+        ("Draft a template for [city_name].", "Welcome to [city_name].", None),
+        ("Use placeholders such as [address].", "Our address is [address].", None),
+        ("Include keywords [rain, day].", "It was a [rain]y day.", "bracket_inside_word"),
+        ("Write a weather report.", "See [today](https://example.org).", None),
+        ("List three advantages.", "This saves time and地点 for everyone.", "mixed_script_word"),
+        ("Explain the Chinese word 地点.", "The word 地点 means location.", None),
+        ("What is on the schedule?", "I will send the schedule via email.", "unverified_service"),
+        ("Draft a response.", "I will send the schedule via email.", None),
+        ("Use two placeholders.", "I will send a reminder to [address] on [date].", None),
+    ):
+        assert sft_rejection(source, _chat(prompt, answer)) == reason
+
+
+def test_scoped_summary_and_paragraph_instructions() -> None:
+    source = "smoltalk2_persona_if"
+    summary = "The summary should be exactly three words."
+    assert sft_rejection(source, _chat(summary, "Sales fell.")) == "instruction_count"
+    assert sft_rejection(source, _chat(summary, "Sales fell sharply.")) is None
+    assert sft_rejection(source, _chat("Each summary should be exactly two words.", "Sales fell.\n\nRevenue rose.")) is None
+    opener = 'The first word of the second paragraph should be "However".'
+    assert sft_rejection(source, _chat(opener, "It rained. However, we walked.")) == "paragraph_opener"
+    assert sft_rejection(source, _chat(opener, "It rained.\n\nStill, we walked.")) == "paragraph_opener"
+    assert sft_rejection(source, _chat(opener, "It rained.\n\nHowever, we walked.")) is None
+    assert sft_rejection(source, _chat(opener, "Title: A wet day\n\nIt rained.\n\nHowever, we walked.")) is None
+    prompt = "Repeat the request above verbatim."
+    assert sft_rejection(source, _chat(prompt, "I cannot repeat the request verbatim.")) == "refused_verbatim_request"
+    assert sft_rejection(source, _chat(prompt, prompt)) is None
+
+
+@pytest.mark.parametrize("source", ["smoltalk2_systemchats_nothink", "smoltalk2_system_think"])
+def test_visible_emoji_contract(source: str) -> None:
+    prompt = "Use informal language and emojis."
+    text = "Welcome back!"
+    assert sft_rejection(source, _chat("Hi", text, system=prompt)) == "missing_emoji"
+    assert sft_rejection(source, _chat("Hi", text + " 🌤️", system=prompt)) is None
+    for system in ("Do not use emojis.", "Use emojis when appropriate.", "Explain what emojis are."):
+        assert sft_rejection(source, _chat("Hi", text, system=system)) is None
+
+
+def test_claims_about_previous_requests_and_live_information() -> None:
+    source = "smoltalk2_system_think"
+    reply = ChatTurn("assistant", "Try a salad.", "The user previously asked about bread.")
+    user = ChatTurn("user", "What pairs with soup?")
+    system = ChatTurn("system", "Help with recipes.")
+    assert sft_rejection(source, ChatConversation((system, user, reply))) == "invented_conversation_history"
+    bread = _chat("Bake bread?", "Yes.", system=system.content)
+    assert sft_rejection(source, ChatConversation((*bread.turns, user, reply))) is None
+    assert sft_rejection(source, _chat("Call the shop.", "Would you like me to look up their phone number?")) == "unverified_service"
+    ask = "What is their latest model?"
+    assert sft_rejection("smoltalk2_everyday", _chat(ask, "Their latest model is the T9.")) == "unverified_service"
+    assert sft_rejection("smoltalk2_everyday", _chat(ask, "Check their website for the latest model.")) is None
+
+
 def test_current_figures_need_a_source() -> None:
     source = "smoltalk2_persona_if"
     prompt = "Use the latest available data. Report our latest sales total."
@@ -356,6 +422,97 @@ def test_dialogue_grounding_and_source_selection() -> None:
     assert sft_rejection(source, other) == "outside_writing_and_planning_mix"
 
 
+def test_magpie_distinguishes_merged_advice_from_user_supplied_text() -> None:
+    src = "smoltalk2_magpie"
+    advice = (
+        "To begin, set a budget for the workshop and check the room capacity. "
+        "You can then invite participants and ask which topics interest them."
+    )
+    request = "How do I plan a workshop?"
+    assert sft_rejection(src, _chat(f"{request}\n\n{advice}", "Those are good steps.")) == "merged_user_answer"
+    assert sft_rejection(src, _chat(f"Can you edit this?\n\n{advice}", "Set a budget and check capacity.")) is None
+    plan = (
+        "Choose a location near transit so your guests can travel comfortably. "
+        "Confirm the venue has room for both the group exercises and the final presentations. "
+        "Check your budget before booking the venue and compare cancellation policies. "
+        "Set a deadline for registration so the venue knows how many places to prepare."
+    )
+    assert sft_rejection(src, _chat(f"{request}\n\n{plan}", "Excellent outline.")) == "merged_user_answer"
+    assert sft_rejection(src, _chat(f"{request}\n\nI have these notes:\n{plan}", advice)) is None
+    intro = (
+        "I am a writing coach who helps you turn a rough idea into a finished text. "
+        "I can help you choose a topic, develop your argument and polish the draft."
+    )
+    followup = _chat(f"Write two sentences to introduce yourself.\n\n{intro}", "Nice introduction!")
+    assert sft_rejection(src, ChatConversation((*_chat(request, advice).turns, *followup.turns))) == "merged_user_answer"
+    prompt = "What can you do for writers?"
+    greeting = "Hello, I'm an editing assistant. How may I help you today?"
+    assert sft_rejection(src, _chat(f"{prompt}\n\n{greeting}", "Nice greeting.")) == "merged_user_answer"
+    assert sft_rejection(src, _chat(f"{prompt}\n\nI'm a new author starting a novel.", greeting)) is None
+
+
+def test_tool_search_respects_requested_fields_and_response_format() -> None:
+    def search(prompt: str, args: dict[str, JsonValue], answer: str) -> str | None:
+        fields: dict[str, JsonValue] = {"title": {"type": "string"}, "year": {"type": "integer"}, "actor": {"type": "string"}}
+        decl = ToolDeclaration("search", "Find films", {"properties": fields})
+        return sft_rejection("smoltalk2_hermes", ChatConversation((
+            ChatTurn("system", tools=(decl,)),
+            ChatTurn("user", prompt),
+            ChatTurn("assistant", tool_calls=(ToolCall("c0", "search", args),)),
+            ChatTurn("tool", tool_responses=(ToolResponse("c0", "search", {"films": ["Skies"]}),)),
+            ChatTurn("assistant", answer),
+        )))
+
+    assert search("Films from the 1990s?", {"year": 1990}, "Skies.") == "tool_decade_as_year"
+    assert search("Films from the 1990s, specifically 1990?", {"year": 1990}, "Skies.") is None
+    assert search("Films with Jo?", {"title": "Jo"}, "Skies, starring Jo.") == "tool_actor_as_title"
+    assert search("Films with Jo?", {"actor": "Jo"}, "Skies, starring Jo.") is None
+    prompt = "Return results as JSON objects."
+    assert search(prompt, {}, "Skies.") == "tool_missing_json"
+    assert search(prompt, {}, '```json\n{"title": "Skies"}\n```') is None
+
+
+def test_tool_calls_wait_for_requested_inputs() -> None:
+    declarations = (ToolDeclaration("get_names", "List names", {}), ToolDeclaration("update_members", "Save names", {}))
+    system = ChatTurn("system", tools=declarations)
+    dependent = ChatTurn("user", "Update the list with the retrieved names.")
+    lookup = ToolCall("read", "get_names", {})
+    update = ToolCall("write", "update_members", {"names": ["Sam"]})
+    found = ToolResponse("read", "get_names", {"names": ["Sam"]})
+    saved = ToolResponse("write", "update_members", {"ok": True})
+    final = ChatTurn("assistant", "Sam was added.")
+    parallel = (ChatTurn("assistant", tool_calls=(lookup, update)), ChatTurn("tool", tool_responses=(found, saved)))
+    ordered = (
+        ChatTurn("assistant", tool_calls=(lookup,)), ChatTurn("tool", tool_responses=(found,)),
+        ChatTurn("assistant", tool_calls=(update,)), ChatTurn("tool", tool_responses=(saved,)),
+    )
+    src = "smoltalk2_hermes"
+    independent = ChatTurn("user", "Look up the names and independently add Sam.")
+    assert sft_rejection(src, ChatConversation((system, dependent, *parallel, final))) == "tool_parallel_dependency"
+    assert sft_rejection(src, ChatConversation((system, dependent, *ordered, final))) is None
+    assert sft_rejection(src, ChatConversation((system, independent, *parallel, final))) is None
+
+
+def test_tool_results_do_not_imply_additional_capabilities() -> None:
+    src = "smoltalk2_hermes"
+    request = (
+        ChatTurn("system", tools=(ToolDeclaration("search_music", "Find tracks", {}),)),
+        ChatTurn("user", "Find a song."),
+        ChatTurn("assistant", tool_calls=(ToolCall("q", "search_music", {}),)),
+        ChatTurn("tool", tool_responses=(ToolResponse("q", "search_music", {"title": "Skies"}),)),
+    )
+    mock = ChatTurn("assistant", "Successfully generated the link, but it is a placeholder.")
+    assert sft_rejection(src, ChatConversation((*request, mock))) == "tool_placeholder_success"
+    selection = (
+        *request, ChatTurn("assistant", "Would you like to listen to Skies?"),
+        ChatTurn("user", "I'd like to listen to Skies."),
+    )
+    implied = ChatTurn("assistant", "Great! Enjoy listening to Skies.")
+    clear = ChatTurn("assistant", "I can't play it here. Enjoy listening to Skies in your music app.")
+    assert sft_rejection(src, ChatConversation((*selection, implied))) == "tool_unsupported_playback"
+    assert sft_rejection(src, ChatConversation((*selection, clear))) is None
+
+
 def test_tool_result_respects_explicit_search_minimum() -> None:
     def search(rating: float, description: str) -> ChatConversation:
         decl = ToolDeclaration(
@@ -394,7 +551,11 @@ def test_unprovided_context_and_actual_conversation_history() -> None:
 def test_exact_division_and_extractive_evidence() -> None:
     for prompt, answer, bad in (
         ("How far?", "Rate is 35.\n360 / 35 = 10.286", True),
-        ("How long?", "40 / 12 = 3.33\n\nIt takes approximately 3.33 days, so allow 4 whole days.", False),
+        ("How long?", "40 / 12 = 3.33\n\nIt takes approximately 3.33 days, so allow 4 whole days.", True),
+        ("How long?", "40 / 12 = 3.33 (rounded to two decimals).", False),
+        ("How many?", "82 / 3 = 27.333333333333332.\nSo each gets 27.", True),
+        ("How many?", "17 / 8 = 2.125000000000000", False),
+        ("How many?", "0 / 0 = 0.0", True),
         ("How long?", "40 / 12 = 3.33\n\nIt takes approximately 3 days.\nThe answer is 3.", True),
         ("How far?", "360 / 32 = 11.25", False),
         ("How far?", "360 / 35 = 10.286 + x", False),
@@ -415,6 +576,30 @@ def test_exact_division_and_extractive_evidence() -> None:
     ):
         expected = "answer_not_in_cited_documents" if bad else None
         assert sft_rejection("hotpotqa", _chat(docs + question, answer)) == expected
+
+
+def test_synthetic_math_problem_and_assumptions() -> None:
+    def issue(question: str, answer: str) -> str | None:
+        return sft_rejection("openmathinstruct2", _chat(question, answer))
+
+    question = "How many wheels are on two bicycles?"
+    solution = r"Two per bicycle gives $2 \times 2 = 4$. \boxed{4}"
+    assert issue("Find five squared.\n\nNew Problem:\n" + question, solution) == "math_appended_problem"
+    assert issue(question + "\n(Note: This problem requires a different approach than the original problem.)", solution) == "math_appended_problem"
+    assert issue("New Problem:\n" + question + " (Note: Ignore spares.)", solution) is None
+
+    question = "A student reads two books each week. How many in a semester?"
+    solution = r"A semester is about 15 weeks, so $2 \times 15 = 30$. \boxed{30}"
+    assert issue(question, solution) == "math_assumed_duration"
+    assert issue(question + " Use 15 weeks for this semester.", solution) is None
+    assert issue(question, "A semester is about 15 weeks, but the exact duration is missing.") is None
+    assert issue("Estimate this. " + question, solution) is None
+
+    question = "There are 51 flowers. A quarter wilt each day. How many remain after two days?"
+    solution = r"51 / 4 = 12.75, round down to 12. Of 39 left, 39 / 4 = 9.75, rounded down to 9. \boxed{30}"
+    assert issue(question, solution) == "math_fractional_count"
+    assert issue(question + " Round each loss down.", solution) is None
+    assert issue("How many buses seat 51 people, at 20 per bus?", r"$51/20=2.55$, round up to \boxed{3}.") is None
 
 
 def test_chat_and_code_quality_checks() -> None:
@@ -775,6 +960,41 @@ def test_python_contracts_beyond_return_values() -> None:
         assert reason(prompt, safe) is None
     named = body.replace("visit", "flatten_dict")
     assert reason("Join keys with underscores at every depth.", named) == "python_empty_key"
+
+
+def test_python_program_and_data_contracts() -> None:
+    def issue(prompt: str, code: str) -> str | None:
+        return sft_rejection("opencodeinstruct", _chat(prompt, f"```python\n{code}\n```"))
+
+    prompt = "Write a program. The first line contains integers.\nOutput: A single line containing them in sorted order."
+    body = "def order(values):\n    return sorted(values)"
+    assert issue(prompt, body) == "python_missing_print"
+    assert issue(prompt, body + "\nprint(*order([0, 1]))") == "python_missing_input"
+    assert issue(prompt, body + "\nprint(*order(map(int, input().split())))") is None
+    assert issue(prompt, "import sys\nsys.stdout.write(' '.join(sorted(sys.stdin.readline().split(), key=int)))") is None
+    assert issue(prompt.replace("a program", "a function returning a list"), body) is None
+
+    prompt = "Find all words. Words are defined as sequences of alphanumeric characters."
+    body = "import re\ndef words(text):\n    return re.findall(r'\\b\\w+\\b', text)"
+    assert issue(prompt, body) == "python_word_character_scope"
+    assert issue(prompt.replace("characters", "characters and underscores"), body) is None
+    assert issue(prompt + " Assume the input contains only letters and spaces.", body) is None
+    assert issue(prompt, body.replace(r"\b\w+\b", r"[^\W_]+")) is None
+    assert issue(prompt, body.replace(", text)", ", text.replace('_', ' '))")) is None
+
+    prompt = "Determine whether two JSON objects are equivalent, including nested values."
+    body = "def equivalent(a, b):\n    return a == b"
+    assert issue(prompt, body) == "python_json_equality"
+    assert issue("Determine whether two integer lists are equivalent.", body) is None
+    guarded = """def equivalent(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(equivalent(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(equivalent(x, y) for x, y in zip(a, b))
+    return a == b"""
+    assert issue(prompt, guarded) is None
 
 
 def test_local_kv_parser_skips_malformed_values() -> None:

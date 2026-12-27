@@ -1015,3 +1015,360 @@ def test_local_kv_parser_skips_malformed_values() -> None:
         for case in cases:
             assert _run_generated_answer(task, *cast("list[str]", case["args"])) == case["expected"]
     assert checked
+
+
+def test_local_format_chat_timing_alignment_and_counterexamples() -> None:
+    """Format-only chat aligns check/metric timing with event timing across all 8 categories and windows."""
+    from aro.data.posttrain_tasks import verify_compositional_chat  # noqa: PLC0415
+
+    # Exact v8 failing seed (`format_only_chat_train_1107931`, `1:167639`) no longer contradicts `ahead of`.
+    fixed = make_format_only_chat(1_107_931, split="train")
+    assert fixed.reference_conversation is not None
+    p0, a0 = fixed.reference_conversation.turns
+    assert verify_compositional_chat(fixed, a0.content)[0]
+    assert not ("ahead of" in p0.content and "passed during" in a0.content)
+
+    seen_ahead_of = 0
+    seen_for_window = 0
+    for seed in range(600):
+        task = make_format_only_chat(seed, split="train")
+        assert task.reference_conversation is not None
+        prompt, answer = task.reference_conversation.turns
+        ok, err = verify_compositional_chat(task, answer.content)
+        assert ok, f"seed={seed}: {err}"
+        assert sft_rejection("local_format_chat", task.reference_conversation) is None
+        assert "ahead of each " not in answer.content
+        if "ahead of the " in prompt.content:
+            seen_ahead_of += 1
+            assert "passed during the " not in answer.content
+            assert "held steady throughout the " not in answer.content
+            assert "Improved startup time for the " not in answer.content or " during the " not in answer.content
+        if " for the " in prompt.content and "ahead of" not in prompt.content:
+            seen_for_window += 1
+    assert seen_ahead_of >= 50
+    assert seen_for_window >= 50
+
+
+def test_local_if_complete_conversations_align_handoffs_geography_stage_and_highlights() -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Complete `local_if` conversations align handoffs, coastal destinations, work stages, and highlighted phrases."""
+    from aro.data.ifeval_verifier import check_ifeval_instruction  # noqa: PLC0415
+
+    coastal_cities = ("Bellingham", "Olympia", "Providence", "Savannah", "Tacoma")
+    coastal_dests = (
+        "the Oregon coast",
+        "the Olympic coast",
+        "the Maine coast",
+        "the Monterey coast",
+        "the Cape Cod shoreline",
+        "the Outer Banks",
+    )
+    incoming_audiences = (
+        "incoming staff",
+        "new volunteers",
+        "seasonal interns",
+        "operations trainees",
+        "first-time participants",
+    )
+    daily_topics = {"botanical_garden", "bike_share", "solar_microgrid", "indoor_herbs", "ferry_etiquette"}
+
+    cats: tuple[VerifiedIFCategory, ...] = (
+        "combo",
+        "paragraphs",
+        "keywords_case",
+        "placeholders_lists",
+        "lengths",
+        "format_endings",
+    )
+    fixed_seeds: tuple[tuple[int, VerifiedIFCategory], ...] = (
+        (1_302_825, "paragraphs"),
+        (1_407_216, "keywords_case"),
+        (1_306_592, "paragraphs"),
+        (1_605_580, "lengths"),
+    )
+    for seed, cat_fixed in fixed_seeds:
+        tsk = make_verified_if(seed, category=cat_fixed, split="train")
+        assert tsk.reference_conversation is not None
+        assert sft_rejection("local_if", tsk.reference_conversation) is None
+
+    seen_inland_tidepool = 0
+    seen_coastal_tidepool = 0
+    seen_incoming_handoff = 0
+    seen_outgoing_handoff = 0
+    seen_canoe_stage = 0
+    seen_daily_routine_valid = 0
+    seen_highlights = 0
+
+    for idx in range(1_800):
+        cat = cats[idx % len(cats)]
+        task = make_verified_if(10_000 + idx, category=cat, split="train")
+        assert task.reference_conversation is not None
+        prompt = task.reference_conversation.turns[0].content
+        answer = task.reference_conversation.turns[-1].content
+        tid = str(task.private_key["topic_id"])
+        checks = cast("list[list[object]]", task.private_key["ifeval_checks"])
+        for iid, kw in checks:
+            assert check_ifeval_instruction(answer, str(iid), cast("dict[str, object]", kw))
+
+        if tid == "tidepool_notes":
+            in_coastal_city = any(c in prompt for c in coastal_cities)
+            has_dest = any(d in prompt for d in coastal_dests)
+            if in_coastal_city:
+                seen_coastal_tidepool += 1
+                assert not has_dest
+            else:
+                seen_inland_tidepool += 1
+                assert has_dest
+                assert "observing coastal tidepools safely at low tide at " not in prompt
+
+        if tid == "ferry_etiquette":
+            assert any(c in prompt for c in coastal_cities)
+
+        if "seasonal handoffs" in prompt.lower() and "all capital" not in prompt.lower():
+            low_p = prompt.lower()
+            low_a = answer.lower()
+            if any(aud in low_p for aud in incoming_audiences):
+                seen_incoming_handoff += 1
+                assert "tell the incoming team" not in low_a
+                assert "give the incoming team" not in low_a
+            else:
+                seen_outgoing_handoff += 1
+                assert ("tell the incoming team" in low_a) or ("next season's lead" in low_a)
+
+        if tid not in daily_topics:
+            assert "daily routines" not in prompt.lower()
+            assert "check each morning" not in answer.lower()
+            if tid == "canoe_restoration" and "preventive checks" in prompt.lower():
+                seen_canoe_stage += 1
+                assert "during canvas fitting" in answer.lower()
+        elif "daily routines" in prompt.lower():
+            seen_daily_routine_valid += 1
+
+        if any(str(iid) == "detectable_format:number_highlighted_sections" for iid, _ in checks):
+            spans = [m.group(1) for m in re.finditer(r"(?<!\*)\*([^*\n]+)\*(?!\*)", answer)]
+            assert spans
+            seen_highlights += 1
+            for sp in spans:
+                # Curated domain phrases are multi-word noun phrases, never single generic verbs or split compounds.
+                assert " " in sp, f"Single-word highlight {sp!r} in {tid}"
+                assert sp not in {"boosts", "stems"}
+
+    assert seen_inland_tidepool >= 20
+    assert seen_coastal_tidepool >= 5
+    assert seen_incoming_handoff >= 20
+    assert seen_outgoing_handoff >= 30
+    assert seen_canoe_stage >= 3
+    assert seen_daily_routine_valid >= 20
+    assert seen_highlights >= 40
+
+
+def test_v9_chat_and_tool_quality_rules_and_counterexamples() -> None:
+    """General v9 chat, metadata, and tool rules catch recurring defects while preserving valid cases."""
+    # 1. Extended speaker-role merges (system prompt in user + multi-paragraph answer lead + quoted-text counterexample)
+    merged_sys = _chat(
+        "You are a helpful AI assistant.\n\nWrite a short story about rain.\n\nRain fell softly over the city.",
+        "Here is a revised version of the story.",
+    )
+    assert sft_rejection("smoltalk2_magpie", merged_sys) == "merged_user_answer"
+    merged_para = _chat(
+        "Write a planning checklist for organizing a neighborhood art fair?\n\n"
+        + "Here are the essential steps to organize your neighborhood art fair successfully. " * 8,
+        "That sounds like a solid checklist.",
+    )
+    assert sft_rejection("smoltalk2_magpie", merged_para) == "merged_user_answer"
+    quoted_ok = _chat(
+        "How do I smooth out this transition?\n\nHere is that part of the text.\n"
+        + "Now let us consider the element of fire in world-building and metaphor. " * 8,
+        "Add a bridging sentence connecting the two paragraphs.",
+    )
+    assert sft_rejection("smoltalk2_magpie", quoted_ok) is None
+
+    # 2. Script leaks, stale cutoffs, think/visible markdown contradictions, mock contact leaks
+    assert (
+        sft_rejection(
+            "opencodeinstruct",
+            _chat(
+                "Write a Python helper function to normalize a list of user names cleanly.",
+                "```python\n# 规范化名称\ndef norm(xs):\n    return [x.strip() for x in xs]\n```",
+            ),
+        )
+        == "script_leak_cjk"
+    )
+    assert (
+        sft_rejection(
+            "ultrachat_200k",
+            _chat("Translate 'hello world' into Chinese characters please.", "你好世界"),
+        )
+        is None
+    )
+    assert (
+        sft_rejection(
+            "ultrachat_200k",
+            _chat("Who won the race?", "My knowledge cutoff is October 2023 so I cannot tell."),
+        )
+        == "stale_knowledge_cutoff"
+    )
+    think_bad = ChatConversation(
+        (
+            ChatTurn("system", "Answer clearly."),
+            ChatTurn("user", "Summarize the plan."),
+            ChatTurn("assistant", "**Step 1:** Do the work.", "I must avoid any markdown in my reply."),
+        )
+    )
+    assert sft_rejection("smoltalk2_system_think", think_bad) == "think_markdown_contradiction"
+    think_ok = ChatConversation(
+        (
+            ChatTurn("system", "Answer clearly."),
+            ChatTurn("user", "Summarize the plan."),
+            ChatTurn("assistant", "Step 1: Do the work.", "I must avoid any markdown in my reply."),
+        )
+    )
+    assert sft_rejection("smoltalk2_system_think", think_ok) is None
+    assert (
+        sft_rejection(
+            "smoltalk2_system_think",
+            _chat("My order arrived damaged.", "Email support@example.com or call 1-800-555-0199."),
+        )
+        == "mock_placeholder_leak"
+    )
+
+    # 3. Tool-calling sibling defects + valid counterexamples
+    movie_tool = ToolDeclaration(
+        name="search_movies",
+        description="Search movies",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "genre": {"type": "string"},
+                "year": {"type": "integer"},
+                "release_year": {"type": "integer"},
+            },
+        },
+    )
+
+    def _tool_conv(turns: tuple[ChatTurn, ...], *, call_only: bool = False) -> ChatConversation:
+        return ChatConversation((ChatTurn("system", "", tools=(movie_tool,)), *turns), call_only=call_only)
+
+    rep_conv = _tool_conv(
+        (
+            ChatTurn("user", "Recommend a comedy."),
+            ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"genre": "comedy"}),)),
+            ChatTurn("tool", "", tool_responses=(ToolResponse("c0", "search_movies", {"movies": ["A"]}),)),
+            ChatTurn("assistant", "Try A."),
+            ChatTurn("user", "Seen it, suggest another."),
+            ChatTurn("assistant", "", tool_calls=(ToolCall("c1", "search_movies", {"genre": "comedy"}),)),
+            ChatTurn("tool", "", tool_responses=(ToolResponse("c1", "search_movies", {"movies": ["B"]}),)),
+            ChatTurn("assistant", "Try B."),
+        )
+    )
+    assert sft_rejection("smoltalk2_hermes", rep_conv) == "tool_repeated_identical_call"
+
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            _tool_conv(
+                (
+                    ChatTurn("user", "Find comedies released after 2010."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"year": 2010}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        == "tool_scalar_year_for_range"
+    )
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            _tool_conv(
+                (
+                    ChatTurn("user", "Find movies from the 90s."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"release_year": 1990}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        == "tool_scalar_year_for_range"
+    )
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            _tool_conv(
+                (
+                    ChatTurn("user", "Find movies released this year."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"year": 2022}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        == "tool_ungrounded_relative_year"
+    )
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            ChatConversation(
+                (
+                    ChatTurn("system", "Today is 2025-05-01.", tools=(movie_tool,)),
+                    ChatTurn("user", "Find movies released this year."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"year": 2025}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        is None
+    )
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            _tool_conv(
+                (
+                    ChatTurn("user", "Suggest a movie starting with 'S'."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"title": "S"}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        == "tool_prefix_as_exact_title"
+    )
+    assert (
+        sft_rejection(
+            "smoltalk2_hermes",
+            _tool_conv(
+                (
+                    ChatTurn("user", "Find the movie Shrek."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "search_movies", {"title": "Shrek"}),)),
+                ),
+                call_only=True,
+            ),
+        )
+        is None
+    )
+
+
+def test_v9_code_and_math_quality_rules_and_counterexamples() -> None:
+    """General v9 static Python and math checks catch recurring bugs while keeping valid code/decimals."""
+    bool_bad = "```python\ndef check_age(x):\n    if not isinstance(x, int):\n        raise TypeError('int required')\n    return x\n```"
+    bool_ok = "```python\ndef check_age(x):\n    if isinstance(x, bool) or not isinstance(x, int):\n        raise TypeError('int required')\n    return x\n```"
+    assert sft_rejection("opencodeinstruct", _chat("Validate a non-negative integer and raise TypeError if invalid.", bool_bad)) == "python_bool_as_integer"
+    assert sft_rejection("opencodeinstruct", _chat("Validate a non-negative integer and raise TypeError if invalid.", bool_ok)) is None
+
+    rx_bad = "```python\nimport re\ndef valid_user(s):\n    return bool(re.match(r'^[a-z]+$', s))\n```"
+    rx_ok = "```python\nimport re\ndef valid_user(s):\n    return bool(re.fullmatch(r'[a-z]+', s))\n```"
+    assert sft_rejection("opencodeinstruct", _chat("Validate a username string.", rx_bad)) == "python_regex_dollar_newline"
+    assert sft_rejection("opencodeinstruct", _chat("Validate a username string.", rx_ok)) is None
+
+    quad_bad = "```python\ndef build(xs):\n    out = ''\n    for x in xs:\n        out += str(x)\n    return out\n```"
+    quad_ok = "```python\ndef build(xs):\n    return ''.join(str(x) for x in xs)\n```"
+    assert sft_rejection("opc_educational", _chat("Build the output string in O(n) time.", quad_bad)) == "python_quadratic_string_concat"
+    assert sft_rejection("opc_educational", _chat("Build the output string in O(n) time.", quad_ok)) is None
+
+    assert (
+        sft_rejection(
+            "opencodeinstruct",
+            _chat("Refactor the provided Python function for clarity.", "```python\ndef f(x):\n    return x\n```"),
+        )
+        == "python_missing_refactor_source"
+    )
+
+    assert sft_rejection("openmathinstruct2", _chat(r"Compute \sqrt{2}.", r"\sqrt{2} = 1.414213")) == "math_false_exact_decimal"
+    assert sft_rejection("openmathinstruct2", _chat("Compute 17 / 8.", "17 / 8 = 2.1250000000")) is None
+    assert sft_rejection("openmathinstruct2", _chat(r"Round \sqrt{2} to 6 decimal places.", r"\sqrt{2} = 1.414213")) is None

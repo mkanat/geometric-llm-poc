@@ -97,6 +97,7 @@ from aro.data.posttrain_quality import sft_rejection
 from aro.data.posttrain_sources import (
     EXPLICIT_THINK_CUE,
     POSTTRAIN_SOURCES,
+    UNRESOLVED_PYTHON_EXIT_REASONS,
     QuarantineCounter,
     SourceSpec,
     adapt_code,
@@ -106,6 +107,7 @@ from aro.data.posttrain_sources import (
     adapt_pair,
     build_validated_preference_pair,
     extract_row_unit_tests,
+    has_oversized_literal_expansion,
     has_unrequested_repetition,
     is_concise_code_conversation,
     is_long_form_chat_request,
@@ -113,8 +115,8 @@ from aro.data.posttrain_sources import (
     math_problem_source_kind,
     passes_python_source_review,
     prepare_explicit_think_conversation,
-    python_test_plan,
-    verify_python_code_tests_batch,
+    python_test_plan_with_reason,
+    verify_python_code_tests_batch_detailed,
 )
 from aro.data.posttrain_tasks import (
     make_broad_code,
@@ -175,7 +177,9 @@ if TYPE_CHECKING:
         def iter_batches(self, *, batch_size: int) -> Iterable[_ParquetBatchProto]: ...
 
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
-type PythonVerifier = Callable[[list[str], list[list[str]]], tuple[list[bool | None], float]]
+type PythonTestReceipt = dict[str, object]
+type PythonVerifier = Callable[[list[str], list[list[str]]], tuple[list[PythonTestReceipt], float]]
+PYTHON_VERIFIER_SEEDS: tuple[int, int] = (42, 43)
 
 # https://modal.com/pricing (4 physical cores, 16 GiB for cache/legacy and 3 GiB for legacy tests).
 CPU_USD_PER_HOUR = 4 * 0.04716 + 16 * 0.007992
@@ -3130,6 +3134,8 @@ class _StandardSourceCounts:
     solution_counts: Counter[bytes] = field(default_factory=Counter)
     prompt_tested_rows: int = 0
     prompt_assertions: int = 0
+    exit_reason_counts: Counter[str] = field(default_factory=Counter)
+    verification_receipts: list[dict[str, object]] = field(default_factory=list)
 
     def accept_solution(self, item: _PendingOciRewrite) -> bool:
         """Count distinct tested Python bodies only when accepting a row."""
@@ -3156,25 +3162,46 @@ class _StandardSourceCounts:
     restrict_modal_access=True,
     allow_pickle=False,
 )
-def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list[bool | None], float]:
+def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list[PythonTestReceipt], float]:
     """Keep imported Python and tests off the builder's credentials and mounted volumes."""
     start = time.perf_counter()
     batch = list(zip(programs, suites, strict=True))
     # Vary hash iteration and pseudorandom choices without making admission depend on process startup.
     isolated = not modal.is_local()
+    s1, s2 = PYTHON_VERIFIER_SEEDS
     with ThreadPoolExecutor(max_workers=2) as ex:
-        fut_first = ex.submit(verify_python_code_tests_batch, batch, seed=42, isolated_container=isolated)
-        fut_second = ex.submit(verify_python_code_tests_batch, batch, seed=43, isolated_container=isolated)
+        fut_first = ex.submit(verify_python_code_tests_batch_detailed, batch, seed=s1, isolated_container=isolated)
+        fut_second = ex.submit(verify_python_code_tests_batch_detailed, batch, seed=s2, isolated_container=isolated)
         first = fut_first.result()
         second = fut_second.result()
-    verdicts = [None if a is None or b is None else a and b for a, b in zip(first, second, strict=True)]
-    return verdicts, time.perf_counter() - start
+    receipts: list[PythonTestReceipt] = []
+    for r1, r2 in zip(first, second, strict=True):
+        if r1.verdict is True and r2.verdict is True:
+            verdict: bool | None = True
+            reason = "pass"
+        elif r1.verdict is None or r2.verdict is None:
+            verdict = None
+            reason = r1.reason if r1.verdict is None else r2.reason
+        else:
+            verdict = False
+            reason = r1.reason if r1.verdict is False else r2.reason
+        receipts.append(
+            {
+                "program_sha256": r1.program_sha256,
+                "tests_sha256": r1.tests_sha256,
+                "seeds": [s1, s2],
+                "seed_reasons": {str(s1): r1.reason, str(s2): r2.reason},
+                "reason": reason,
+                "verdict": verdict,
+            }
+        )
+    return receipts, time.perf_counter() - start
 
 
 def _run_python_test_batches_parallel(
     test_keys: Sequence[tuple[str, tuple[str, ...]]],
     *,
-    verdict_cache: dict[tuple[str, tuple[str, ...]], bool | None],
+    verdict_cache: dict[tuple[str, tuple[str, ...]], PythonTestReceipt],
     python_verifier: PythonVerifier | None = None,
 ) -> float:
     """Run unique cases on the isolated Modal verifier or an explicitly supplied backend."""
@@ -3192,30 +3219,64 @@ def _run_python_test_batches_parallel(
     elif len(batches) == 1:
         results = [run_python_tests.remote(prog_batches[0], suite_batches[0])]
     else:
-        results = cast("Iterable[tuple[list[bool | None], float]]", run_python_tests.map(prog_batches, suite_batches))
-    for batch_keys, (verdicts, elapsed_s) in zip(batches, results, strict=True):
+        results = cast("Iterable[tuple[list[PythonTestReceipt], float]]", run_python_tests.map(prog_batches, suite_batches))
+    for batch_keys, (receipts, elapsed_s) in zip(batches, results, strict=True):
         total_elapsed += elapsed_s
-        verdict_cache.update(zip(batch_keys, verdicts, strict=True))
+        verdict_cache.update(zip(batch_keys, receipts, strict=True))
     return total_elapsed
 
 
 def _resolve_oci_batch_verdicts(
     pending: Sequence[_PendingOciRewrite],
-    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None] | None,
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], PythonTestReceipt] | None,
     counts: _StandardSourceCounts,
     *,
     python_verifier: PythonVerifier | None = None,
-) -> list[bool | None]:
-    """Return cached batch test verdicts when available, else invoke the isolated Python test worker."""
+) -> list[PythonTestReceipt]:
+    """Return cached batch test receipts when available, else invoke the isolated Python test worker."""
     if verdict_cache is not None and all((p.rewritten_code, p.tests) in verdict_cache for p in pending):
         return [verdict_cache[(p.rewritten_code, p.tests)] for p in pending]
     run = python_verifier if python_verifier is not None else run_python_tests.remote
-    verdicts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
+    receipts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
     counts.verifier_elapsed_s += elapsed_s
-    return verdicts
+    return receipts
 
 
-def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
+def _unresolved_rejection_reason(reason: str) -> str:
+    if reason == "wall_timeout":
+        return "python_test_timeout"
+    if reason == "cpu_limit":
+        return "python_test_cpu_limit"
+    if reason == "memory_limit":
+        return "python_test_memory_limit"
+    if reason == "work_budget":
+        return "python_test_work_budget"
+    return "python_test_signal_killed"
+
+
+def _record_python_verification_receipt(
+    counts: _StandardSourceCounts,
+    row_id: str,
+    receipt: PythonTestReceipt,
+) -> tuple[object, str, dict[str, object]]:
+    passed = receipt.get("verdict")
+    reason = str(receipt.get("reason", "pass" if passed is True else ("wall_timeout" if passed is None else "test_fail")))
+    counts.exit_reason_counts[reason] += 1
+    log_entry: dict[str, object] = {
+        "row_id": row_id,
+        "program_sha256": receipt.get("program_sha256", ""),
+        "tests_sha256": receipt.get("tests_sha256", ""),
+        "seeds": receipt.get("seeds", list(PYTHON_VERIFIER_SEEDS)),
+        "seed_reasons": receipt.get("seed_reasons", {}),
+        "reason": reason,
+        "verdict": passed,
+        "accepted": False,
+    }
+    counts.verification_receipts.append(log_entry)
+    return passed, reason, log_entry
+
+
+def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913, PLR0915
     pending: list[_PendingOciRewrite],
     *,
     source_name: str,
@@ -3231,31 +3292,34 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     compact: bool,
     rows: list[PostTrainRow],
     counts: _StandardSourceCounts,
-    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None] | None = None,
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], PythonTestReceipt] | None = None,
     python_verifier: PythonVerifier | None = None,
 ) -> None:
     """Test the emitted Python, including unchanged and explanatory rows in strict builds."""
     if not pending:
         return
-    verdicts = _resolve_oci_batch_verdicts(pending, verdict_cache, counts, python_verifier=python_verifier)
-    for item, passed in zip(pending, verdicts, strict=True):
+    receipts = _resolve_oci_batch_verdicts(pending, verdict_cache, counts, python_verifier=python_verifier)
+    for item, receipt in zip(pending, receipts, strict=True):
         if (split_magicoder and counts.kept_py >= py_limit) or (not split_magicoder and counts.kept_scored >= eff_limit):
             break
         if item.user_fp in sft_fps:
             counter.reject("excluded_or_duplicate")
             continue
-        if passed:
+        row_id = f"{source_name}:{item.idx}"
+        passed, reason, log_entry = _record_python_verification_receipt(counts, row_id, receipt)
+        if passed is True:
             if not item.is_concise and counts.kept_py_for_concise - counts.kept_concise_py >= non_concise_py_limit:
                 counter.reject("non_concise_quota_full")
                 continue
             if not counts.accept_solution(item):
                 counter.reject("repeated_python_solution")
                 continue
+            log_entry["accepted"] = True
             sft_fps.add(item.user_fp)
             rows.append(
                 PostTrainRow(
-                    row_id=f"{source_name}:{item.idx}",
-                    group_id=f"{source_name}:{item.idx}",
+                    row_id=row_id,
+                    group_id=row_id,
                     domain="code",
                     source=source_name,
                     conversation=None if compact else item.concise_conv,
@@ -3280,9 +3344,14 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
             continue
 
         if passed is None:
-            counter.reject("python_test_timeout")
+            counter.reject(_unresolved_rejection_reason(reason))
             continue
-        counter.reject("python_failed_tests" if not item.allow_fallback else "concise_rewrite_failed_tests")
+        rej = (
+            "python_sandbox_blocked"
+            if reason == "sandbox_blocked"
+            else ("python_failed_tests" if not item.allow_fallback else "concise_rewrite_failed_tests")
+        )
+        counter.reject(rej)
         if not item.allow_fallback or item.orig_conv is None:
             continue
         if (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit:
@@ -3390,13 +3459,16 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0911, PLR0913
         return None
     extra_tests: tuple[str, ...] = ()
     if require_tests:
-        plan = python_test_plan(concise_cand, row_tests)
+        plan, plan_reject = python_test_plan_with_reason(concise_cand, row_tests)
         if plan is None:
-            counter.reject("missing_or_weak_python_tests")
+            counter.reject(plan_reject or "missing_or_weak_python_tests")
             return None
         code, extra_tests = plan
     else:
         code = concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```")
+        if has_oversized_literal_expansion(code, row_tests):
+            counter.reject("python_oversized_literal_expansion")
+            return None
     c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, counter)
     if c_checked is None:
         return None
@@ -3567,12 +3639,14 @@ def _prepare_oci_candidate(  # noqa: PLR0911, PLR0913
         return _PreparedOciCand(reject=issue), fw_ok_conv
     extra_tests: tuple[str, ...] = ()
     if require_tests:
-        plan = python_test_plan(concise_cand, row_tests)
+        plan, plan_reject = python_test_plan_with_reason(concise_cand, row_tests)
         if plan is None:
-            return _PreparedOciCand(reject="missing_or_weak_python_tests"), fw_ok_conv
+            return _PreparedOciCand(reject=plan_reject or "missing_or_weak_python_tests"), fw_ok_conv
         code, extra_tests = plan
     else:
         code = concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```")
+        if has_oversized_literal_expansion(code, row_tests):
+            return _PreparedOciCand(reject="python_oversized_literal_expansion"), fw_ok_conv
     render_counter = QuarantineCounter()
     c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, render_counter)
     if c_checked is None:
@@ -3968,7 +4042,7 @@ def _standard_hf_budget_reached(  # noqa: PLR0913
 
 def _collect_chunk_python_tests(
     prepared_batches: Sequence[Sequence[_PreparedHfRow]],
-    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None],
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], PythonTestReceipt],
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Collect unique uncached `(code, tests)` pairs across all prepared Python candidates in a chunk."""
     needed: list[tuple[str, tuple[str, ...]]] = []
@@ -4011,7 +4085,7 @@ def _replay_prepared_hf_item(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915
     counts: _StandardSourceCounts,
     pending_oci: list[_PendingOciRewrite],
     pending_oci_tokens: int,
-    verdict_cache: Mapping[tuple[str, tuple[str, ...]], bool | None],
+    verdict_cache: Mapping[tuple[str, tuple[str, ...]], PythonTestReceipt],
     python_verifier: PythonVerifier | None = None,
 ) -> int:
     """Replay one prepared HF row sequentially and return updated `pending_oci_tokens`."""
@@ -4182,7 +4256,7 @@ def _ingest_standard_hf_source_parallel(  # noqa: PLR0912, PLR0913, PLR0914
     concise_source = name in {"opencodeinstruct", "magicoder_oss"}
     seen_questions: set[str] = set()
     require_tests = require_tested_imported_code and spec.domain == "code"
-    verdict_cache: dict[tuple[str, tuple[str, ...]], bool | None] = {}
+    verdict_cache: dict[tuple[str, tuple[str, ...]], PythonTestReceipt] = {}
     enum_stream = enumerate(stream)
     done = False
 
@@ -4606,6 +4680,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seed: int = 42,
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     shortfalls_out: dict[str, int] | None = None,
+    verification_receipts_out: list[dict[str, object]] | None = None,
     compact: bool = False,
     pool: ProcessPool | None = None,
     workers: int = 1,
@@ -4757,6 +4832,14 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         q_entry: dict[str, object] = {"accepted": kept, "rejected": dict(counter.reasons)}
         if src_counts is not None and src_counts.verifier_elapsed_s:
             q_entry["verifier_elapsed_s"] = round(src_counts.verifier_elapsed_s, 3)
+        if src_counts is not None and src_counts.exit_reason_counts:
+            q_entry["python_verifier_seeds"] = list(PYTHON_VERIFIER_SEEDS)
+            q_entry["python_exit_reasons"] = dict(sorted(src_counts.exit_reason_counts.items()))
+            q_entry["python_unresolved_count"] = sum(
+                cnt for rsn, cnt in src_counts.exit_reason_counts.items() if rsn in UNRESOLVED_PYTHON_EXIT_REASONS
+            )
+            if verification_receipts_out is not None:
+                verification_receipts_out.extend(src_counts.verification_receipts)
         if use_scored_budget:
             q_entry["scored_tokens"] = kept_scored
             if openmath_src_tokens is not None:
@@ -5468,6 +5551,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     quarantine_stats: dict[str, dict[str, object]] = {}
     local_alloc_stats: dict[str, object] = {}
     shortfalls: dict[str, int] = {}
+    python_verification_receipts: list[dict[str, object]] = []
     hf_rows: list[PostTrainRow] = []
     hf_pairs: list[PreferencePair] = []
     pair_fps: set[str] = set()
@@ -5575,6 +5659,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     seed=seed,
                     shuffle_buffer_size=shuffle_buffer_size,
                     shortfalls_out=shortfalls,
+                    verification_receipts_out=python_verification_receipts,
                     compact=True,
                     pool=worker_pool,
                     workers=build_workers,
@@ -5627,6 +5712,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     python_verifier=python_verifier,
                     seed=seed,
                     shuffle_buffer_size=shuffle_buffer_size,
+                    verification_receipts_out=python_verification_receipts,
                     compact=True,
                     pool=worker_pool,
                     workers=build_workers,
@@ -5698,6 +5784,15 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 "fingerprints": sorted(frozen_eval_fps),
             },
         )
+        python_verification_log_sha256: str | None = None
+        if python_verification_receipts:
+            log_path = out_dir / "python_verification_log.jsonl"
+            tmp_log = out_dir / ".python_verification_log.jsonl.tmp"
+            with tmp_log.open("w", encoding="utf-8") as fh:
+                for rec in python_verification_receipts:
+                    _ = fh.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
+            _ = tmp_log.replace(log_path)
+            python_verification_log_sha256 = sha256_file(log_path)
         if pre_publish_hook is not None:
             pre_publish_hook()
         staged = verify_build(out_dir, require_complete=False, verify_masks=True)
@@ -5818,6 +5913,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "gsm_derived_token_share": om_gsm_share,
         "source_revisions": consumed_revs,
         "quarantine": quarantine_stats,
+        "python_verification_log_sha256": python_verification_log_sha256,
+        "python_verification_log_rows": len(python_verification_receipts),
         "extra_rejections": extra_rejected.reasons,
         "local_allocation": local_alloc_stats,
         "public_contamination": pub_filter.summary() if pub_filter is not None else None,

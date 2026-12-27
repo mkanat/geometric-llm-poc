@@ -1680,29 +1680,311 @@ _UNSEEDED_INPUT = re.compile(
     + r"|\b(?:Random|random\.seed)\s*\(\s*(?:None\s*)?\)"
 )
 
+MAX_PYTHON_LITERAL_EXPANSION_UNITS: int = 100_000
+MAX_PYTHON_POWER_BITS: int = 100_000
 
-def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
-    """Require two distinct function cases and at least one check beyond a null result."""
-    if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
+type PythonExitReason = Literal[
+    "pass",
+    "test_fail",
+    "sandbox_blocked",
+    "work_budget",
+    "cpu_limit",
+    "memory_limit",
+    "wall_timeout",
+    "signal_killed",
+    "empty_input",
+]
+
+UNRESOLVED_PYTHON_EXIT_REASONS: frozenset[str] = frozenset(
+    {"work_budget", "cpu_limit", "memory_limit", "wall_timeout", "signal_killed"}
+)
+
+_VALID_PYTHON_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "pass",
+        "test_fail",
+        "sandbox_blocked",
+        "work_budget",
+        "cpu_limit",
+        "memory_limit",
+        "wall_timeout",
+        "signal_killed",
+        "empty_input",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PythonTestResult:
+    """Structured per-program Python verification receipt."""
+
+    program_sha256: str
+    tests_sha256: str
+    seed: int
+    verdict: bool | None
+    reason: PythonExitReason
+    exit_code: int | None = None
+    signal_num: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable receipt mapping."""
+        return {
+            "program_sha256": self.program_sha256,
+            "tests_sha256": self.tests_sha256,
+            "seed": self.seed,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "exit_code": self.exit_code,
+            "signal_num": self.signal_num,
+        }
+
+
+def python_program_sha256(code: str) -> str:
+    """Return the SHA-256 hex digest of the exact Python source string."""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def python_tests_sha256(tests: Sequence[str]) -> str:
+    """Return the SHA-256 hex digest of the canonical JSON test list."""
+    payload = json.dumps(list(tests), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _eval_const_int(node: ast.AST, env: Mapping[str, int], *, cap: int) -> int | None:  # noqa: PLR0911
+    """Evaluate a pure constant integer AST expression without risking huge bignum allocation."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _eval_const_int(node.operand, env, cap=cap)
+        if val is None:
+            return None
+        return val if isinstance(node.op, ast.UAdd) else -val
+    if isinstance(node, ast.BinOp):
+        left = _eval_const_int(node.left, env, cap=cap)
+        right = _eval_const_int(node.right, env, cap=cap)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return max(-cap, min(cap, left + right))
+        if isinstance(node.op, ast.Sub):
+            return max(-cap, min(cap, left - right))
+        if isinstance(node.op, ast.Mult):
+            prod = left * right
+            return max(-cap, min(cap, prod))
+        if isinstance(node.op, ast.FloorDiv) and right != 0:
+            return left // right
+        if isinstance(node.op, ast.Pow) and right >= 0:
+            if abs(left) <= 1:
+                return cast("int", left**right)
+            if right > 64 or right * abs(left).bit_length() > 64:
+                return cap
+            val = cast("int", left**right)
+            return max(-cap, min(cap, val))
+    return None
+
+
+def _is_oversized_power(node: ast.BinOp, env: Mapping[str, int]) -> bool:
+    """Detect giant integer exponentiation like `2 ** 100000` before execution."""
+    if not isinstance(node.op, ast.Pow):
+        return False
+    base = _eval_const_int(node.left, env, cap=MAX_PYTHON_POWER_BITS + 1)
+    exp = _eval_const_int(node.right, env, cap=MAX_PYTHON_POWER_BITS + 1)
+    if base is None or exp is None or abs(base) < 2 or exp <= 0:
+        return False
+    return exp * abs(base).bit_length() > MAX_PYTHON_POWER_BITS
+
+
+def _estimate_call_seq_units(
+    node: ast.Call,
+    env: Mapping[str, int],
+    seq_env: Mapping[str, int],
+    *,
+    cap: int,
+) -> int | None:  # noqa: PLR0911
+    fn_name = (
+        node.func.id
+        if isinstance(node.func, ast.Name)
+        else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+    )
+    if fn_name == "range":
+        vals = [_eval_const_int(arg, env, cap=cap) for arg in node.args[:3]]
+        if len(vals) == 1 and vals[0] is not None:
+            return min(cap, max(0, vals[0]))
+        if len(vals) >= 2 and vals[0] is not None and vals[1] is not None:
+            step = vals[2] if len(vals) >= 3 and vals[2] not in {None, 0} else 1
+            if step is None or (step > 0 and vals[1] <= vals[0]) or (step < 0 and vals[1] >= vals[0]):
+                return 0
+            return min(cap, (abs(vals[1] - vals[0]) + abs(step) - 1) // abs(step))
         return None
+    if fn_name == "repeat" and len(node.args) >= 2:
+        count = _eval_const_int(node.args[1], env, cap=cap)
+        if count is not None:
+            elem_u = _estimate_seq_units(node.args[0], env, seq_env, cap=cap)
+            return min(cap, max(0, count) * max(1, elem_u or 1))
+        return None
+    if fn_name in {"list", "tuple", "set", "frozenset", "bytearray", "bytes"} and len(node.args) == 1:
+        arg_i = _eval_const_int(node.args[0], env, cap=cap)
+        if arg_i is not None and fn_name in {"bytearray", "bytes"}:
+            return min(cap, max(0, arg_i))
+        return _estimate_seq_units(node.args[0], env, seq_env, cap=cap)
+    if fn_name == "join" and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
+        sep_u = _estimate_seq_units(node.func.value, env, seq_env, cap=cap) or 0
+        arg_u = _estimate_seq_units(node.args[0], env, seq_env, cap=cap)
+        if arg_u is not None:
+            return min(cap, arg_u * max(1, sep_u))
+    return None
+
+
+def _estimate_seq_units(  # noqa: PLR0911, PLR0912
+    node: ast.AST,
+    env: Mapping[str, int],
+    seq_env: Mapping[str, int],
+    *,
+    cap: int,
+) -> int | None:
+    """Return bounded static expanded element/character units for sequence/string/iterable expressions."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return min(cap, max(1, len(node.value)))
+    if isinstance(node, ast.Name) and node.id in seq_env:
+        return seq_env[node.id]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        if not node.elts:
+            return 0
+        total = 0
+        for elt in node.elts:
+            eu = _estimate_seq_units(elt, env, seq_env, cap=cap)
+            total = min(cap, total + (max(1, eu) if eu is not None else 1))
+        return total
+    if isinstance(node, ast.Dict):
+        if not node.keys:
+            return 0
+        total = 0
+        for key, val in zip(node.keys, node.values, strict=True):
+            ku = _estimate_seq_units(key, env, seq_env, cap=cap) if key is not None else None
+            vu = _estimate_seq_units(val, env, seq_env, cap=cap)
+            total = min(cap, total + (max(1, ku) if ku is not None else 1) + (max(1, vu) if vu is not None else 1))
+        return total
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        left_i = _eval_const_int(node.left, env, cap=cap)
+        right_i = _eval_const_int(node.right, env, cap=cap)
+        if left_i is not None and right_i is None:
+            su = _estimate_seq_units(node.right, env, seq_env, cap=cap)
+            return None if su is None else min(cap, max(0, left_i) * max(1, su))
+        if right_i is not None and left_i is None:
+            su = _estimate_seq_units(node.left, env, seq_env, cap=cap)
+            return None if su is None else min(cap, max(0, right_i) * max(1, su))
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        lu = _estimate_seq_units(node.left, env, seq_env, cap=cap)
+        ru = _estimate_seq_units(node.right, env, seq_env, cap=cap)
+        if lu is not None or ru is not None:
+            return min(cap, (lu or 0) + (ru or 0))
+        return None
+    if isinstance(node, ast.Call):
+        return _estimate_call_seq_units(node, env, seq_env, cap=cap)
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        mult = 1
+        known = False
+        for gen in node.generators:
+            gu = _estimate_seq_units(gen.iter, env, seq_env, cap=cap)
+            if gu is not None:
+                mult = min(cap, mult * max(1, gu))
+                known = True
+        if not known:
+            return None
+        if isinstance(node, ast.DictComp):
+            ku = _estimate_seq_units(node.key, env, seq_env, cap=cap) or 1
+            vu = (_estimate_seq_units(node.value, env, seq_env, cap=cap) if node.value is not None else None) or 1
+            elt_u = max(1, min(cap, ku + vu))
+        else:
+            elt_u = max(1, _estimate_seq_units(node.elt, env, seq_env, cap=cap) or 1)
+        return min(cap, mult * elt_u)
+    if isinstance(node, ast.Starred):
+        return _estimate_seq_units(node.value, env, seq_env, cap=cap)
+    return None
+
+
+def max_python_literal_expansion(
+    sources: Sequence[str],
+    *,
+    cap: int = MAX_PYTHON_LITERAL_EXPANSION_UNITS + 1,
+) -> int:
+    """Return the maximum static sequence/string/iterable expansion size across Python snippets."""
+    peak = 0
+    env: dict[str, int] = {}
+    seq_env: dict[str, int] = {}
+    for src in sources:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                iv = _eval_const_int(stmt.value, env, cap=cap)
+                if iv is not None:
+                    env[stmt.targets[0].id] = iv
+                else:
+                    su = _estimate_seq_units(stmt.value, env, seq_env, cap=cap)
+                    if su is not None:
+                        seq_env[stmt.targets[0].id] = su
+                        peak = max(peak, su)
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.BinOp) and _is_oversized_power(node, env):
+                    return cap
+                su = _estimate_seq_units(node, env, seq_env, cap=cap)
+                if su is not None:
+                    peak = max(peak, su)
+                    if peak >= cap:
+                        return cap
+    return peak
+
+
+def has_oversized_literal_expansion(
+    code: str,
+    tests: Sequence[str],
+    *,
+    max_units: int = MAX_PYTHON_LITERAL_EXPANSION_UNITS,
+) -> bool:
+    """Deterministically screen oversized literal/sequence/range expansions before verifier dispatch."""
+    return max_python_literal_expansion((code, *tests), cap=max_units + 1) > max_units
+
+
+def python_test_plan_with_reason(
+    conv: ChatConversation,
+    tests: Sequence[str],
+) -> tuple[tuple[str, tuple[str, ...]] | None, str | None]:
+    """Validate Python test eligibility and return `(plan, rejection_reason)`."""
+    if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
+        return None, "missing_or_weak_python_tests"
     blocks = list(_CODE_FENCE_RE.finditer(conv.turns[-1].content))
     if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
-        return None
+        return None, "missing_or_weak_python_tests"
     code = blocks[0][2]
     # Seeding random cannot control the clock or OS entropy in a program or its assertions.
     if _UNSEEDED_INPUT.search(code) or any(_UNSEEDED_INPUT.search(test) for test in tests):
-        return None
+        return None, "missing_or_weak_python_tests"
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             targets = _tested_functions(code, tests)
             if not targets:
-                return None
+                return None, "missing_or_weak_python_tests"
             prompt = conv.turns[-2].content
             extra = _sample_assertions(prompt, targets[0]) if len(targets) == 1 else ()
-            return code, extra
+            if has_oversized_literal_expansion(code, (*tests, *extra)):
+                return None, "python_oversized_literal_expansion"
+            return (code, extra), None
     except (SyntaxError, ValueError, RecursionError):
-        return None
+        return None, "missing_or_weak_python_tests"
+
+
+def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
+    """Require two distinct function cases, at least one check beyond a null result, and bounded literal expansions."""
+    return python_test_plan_with_reason(conv, tests)[0]
 
 
 _SANDBOX_INFRA_EXIT = 99
@@ -1712,8 +1994,13 @@ import contextlib, ctypes, errno, json, os, platform, pwd, random, resource, sel
 
 seed = int(os.environ.pop("PYTHONHASHSEED"))
 
+TEST_FAIL_EXIT = 1
 PASS_EXIT = 42
+SANDBOX_BLOCKED_EXIT = 43
 INFRA_EXIT = 99
+WORK_BUDGET_EXIT = 120
+MEMORY_LIMIT_EXIT = 121
+CPU_LIMIT_EXIT = 122
 WALL_TIMEOUT = 124
 PER_ITEM_TIMEOUT_S = 1.0
 MAX_WORKERS = 4
@@ -1726,7 +2013,7 @@ raw_in = sys.stdin.read()
 with contextlib.suppress(Exception):
     sys.stdin.close()
 items = json.loads(raw_in)
-results = [False] * len(items)
+results = [{"reason": "test_fail", "exit_code": TEST_FAIL_EXIT, "signal": None} for _ in items]
 
 nobody_uid = None
 nobody_gid = None
@@ -1960,7 +2247,11 @@ def _run_child(code, tests, close_fds):
             os._exit(INFRA_EXIT)
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
+    # Soft 1s triggers our tamper-proof SIGXCPU handler -> CPU_LIMIT_EXIT; hard 2s is kernel backstop.
+    def _on_xcpu(_sig, _frame):
+        os._exit(CPU_LIMIT_EXIT)
+    signal.signal(signal.SIGXCPU, _on_xcpu)
+    resource.setrlimit(resource.RLIMIT_CPU, (1, 2))
     soft_as, hard_as = resource.getrlimit(resource.RLIMIT_AS)
     cap_as = AS_LIMIT_BYTES if hard_as == resource.RLIM_INFINITY else min(AS_LIMIT_BYTES, hard_as)
     if soft_as == resource.RLIM_INFINITY or soft_as > cap_as:
@@ -1986,21 +2277,27 @@ def _run_child(code, tests, close_fds):
         nonlocal remaining
         remaining -= 1
         if remaining == 0:
-            os._exit(1)
+            os._exit(WORK_BUDGET_EXIT)
     monitor = sys.monitoring
     monitor.use_tool_id(monitor.PROFILER_ID, "test budget")
     monitor.register_callback(monitor.PROFILER_ID, monitor.events.LINE, count_line)
     monitor.set_events(monitor.PROFILER_ID, monitor.events.LINE)
-    ok = False
+    exit_code = TEST_FAIL_EXIT
     try:
         ns = {"__name__": "__aro_test__"}
         exec(compile(code, "<candidate>", "exec"), ns, ns)
         for test_src in tests:
             exec(compile(test_src, "<test>", "exec"), ns, ns)
-        ok = True
+        exit_code = PASS_EXIT
+    except MemoryError:
+        exit_code = MEMORY_LIMIT_EXIT
+    except PermissionError:
+        exit_code = SANDBOX_BLOCKED_EXIT
+    except OSError as exc:
+        exit_code = SANDBOX_BLOCKED_EXIT if exc.errno == errno.EPERM else TEST_FAIL_EXIT
     except BaseException:
-        ok = False
-    os._exit(PASS_EXIT if ok else 1)
+        exit_code = TEST_FAIL_EXIT
+    os._exit(exit_code)
 
 has_pidfd = hasattr(os, "pidfd_open")
 active = {}
@@ -2027,13 +2324,37 @@ def _reap_pid(pid, status, timed_out=False):
             os.close(pfd)
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pid, signal.SIGKILL)
-    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == INFRA_EXIT:
-        _kill_all_active()
-        os._exit(INFRA_EXIT)
-    if timed_out or (os.WIFEXITED(status) and os.WEXITSTATUS(status) == WALL_TIMEOUT):
-        results[idx] = None
+    if os.WIFEXITED(status):
+        ec = os.WEXITSTATUS(status)
+        if ec == INFRA_EXIT:
+            _kill_all_active()
+            os._exit(INFRA_EXIT)
+        if timed_out or ec == WALL_TIMEOUT:
+            results[idx] = {"reason": "wall_timeout", "exit_code": ec, "signal": None}
+        elif ec == PASS_EXIT:
+            results[idx] = {"reason": "pass", "exit_code": ec, "signal": None}
+        elif ec == WORK_BUDGET_EXIT:
+            results[idx] = {"reason": "work_budget", "exit_code": ec, "signal": None}
+        elif ec == MEMORY_LIMIT_EXIT:
+            results[idx] = {"reason": "memory_limit", "exit_code": ec, "signal": None}
+        elif ec == CPU_LIMIT_EXIT:
+            results[idx] = {"reason": "cpu_limit", "exit_code": ec, "signal": None}
+        elif ec == SANDBOX_BLOCKED_EXIT:
+            results[idx] = {"reason": "sandbox_blocked", "exit_code": ec, "signal": None}
+        else:
+            results[idx] = {"reason": "test_fail", "exit_code": ec, "signal": None}
+    elif os.WIFSIGNALED(status):
+        sig = os.WTERMSIG(status)
+        if timed_out:
+            results[idx] = {"reason": "wall_timeout", "exit_code": None, "signal": sig}
+        elif sig == signal.SIGXCPU:
+            results[idx] = {"reason": "cpu_limit", "exit_code": None, "signal": sig}
+        else:
+            results[idx] = {"reason": "signal_killed", "exit_code": None, "signal": sig}
+    elif timed_out:
+        results[idx] = {"reason": "wall_timeout", "exit_code": None, "signal": None}
     else:
-        results[idx] = os.WIFEXITED(status) and os.WEXITSTATUS(status) == PASS_EXIT
+        results[idx] = {"reason": "test_fail", "exit_code": None, "signal": None}
 
 while next_idx < n_items or active:
     while next_idx < n_items and len(active) < MAX_WORKERS:
@@ -2043,7 +2364,7 @@ while next_idx < n_items or active:
         cur_idx = next_idx
         next_idx += 1
         if not code or not tests:
-            results[cur_idx] = False
+            results[cur_idx] = {"reason": "empty_input", "exit_code": None, "signal": None}
             continue
         extra_fds = [devnull_fd, out_fd]
         for _i, _dl, pfd in active.values():
@@ -2101,14 +2422,22 @@ with os.fdopen(out_fd, "wb") as out_fh:
 """
 
 
-def verify_python_code_tests_batch(
+def _reason_to_verdict(reason: PythonExitReason) -> bool | None:
+    if reason == "pass":
+        return True
+    if reason in UNRESOLVED_PYTHON_EXIT_REASONS:
+        return None
+    return False
+
+
+def verify_python_code_tests_batch_detailed(
     items: Sequence[tuple[str, Sequence[str]]],
     *,
     timeout_s: float = 30.0,
     seed: int = 42,
     isolated_container: bool = False,
-) -> list[bool | None]:
-    """Return per-program verdicts, using None for wall timeouts. Local execution requires Landlock."""
+) -> list[PythonTestResult]:
+    """Return structured per-program verification results, treating all resource-limit exits as unresolved."""
     if not items:
         return []
     payload = json.dumps(
@@ -2154,10 +2483,51 @@ def verify_python_code_tests_batch(
         )
     if proc.returncode:
         raise RuntimeError(f"Python verification batch failed with status {proc.returncode}")
-    verdicts = cast("list[object]", json.loads(stdout))
-    if len(verdicts) != len(items) or not all(v is None or isinstance(v, bool) for v in verdicts):
+    raw_outcomes = cast("list[object]", json.loads(stdout))
+    if len(raw_outcomes) != len(items):
         raise ValueError("Expected one verdict per Python program")
-    return cast("list[bool | None]", verdicts)
+    detailed: list[PythonTestResult] = []
+    for (code, tests), raw in zip(items, raw_outcomes, strict=True):
+        if not isinstance(raw, dict):
+            raise ValueError("Expected structured outcome object per Python program")
+        rec = cast("dict[str, object]", raw)
+        reason_raw = rec.get("reason")
+        if not isinstance(reason_raw, str) or reason_raw not in _VALID_PYTHON_EXIT_REASONS:
+            raise ValueError(f"Unexpected Python verifier exit reason: {reason_raw!r}")
+        reason = cast("PythonExitReason", reason_raw)
+        ec_raw = rec.get("exit_code")
+        sig_raw = rec.get("signal")
+        detailed.append(
+            PythonTestResult(
+                program_sha256=python_program_sha256(code),
+                tests_sha256=python_tests_sha256(tests),
+                seed=seed,
+                verdict=_reason_to_verdict(reason),
+                reason=reason,
+                exit_code=ec_raw if isinstance(ec_raw, int) and not isinstance(ec_raw, bool) else None,
+                signal_num=sig_raw if isinstance(sig_raw, int) and not isinstance(sig_raw, bool) else None,
+            )
+        )
+    return detailed
+
+
+def verify_python_code_tests_batch(
+    items: Sequence[tuple[str, Sequence[str]]],
+    *,
+    timeout_s: float = 30.0,
+    seed: int = 42,
+    isolated_container: bool = False,
+) -> list[bool | None]:
+    """Return per-program verdicts, using None for unresolved resource-limit exits. Local execution requires Landlock."""
+    return [
+        res.verdict
+        for res in verify_python_code_tests_batch_detailed(
+            items,
+            timeout_s=timeout_s,
+            seed=seed,
+            isolated_container=isolated_container,
+        )
+    ]
 
 
 def adapt_code(  # noqa: PLR0911

@@ -55,6 +55,7 @@ from aro.data.posttrain_sources import (
     adapt_pair,
     extract_row_unit_tests,
     extract_terminal_math,
+    has_oversized_literal_expansion,
     has_unrequested_repetition,
     is_concise_code_conversation,
     is_long_form_chat_request,
@@ -62,8 +63,12 @@ from aro.data.posttrain_sources import (
     math_problem_source_kind,
     passes_python_source_review,
     prepare_explicit_think_conversation,
+    python_program_sha256,
     python_test_plan,
+    python_test_plan_with_reason,
+    python_tests_sha256,
     verify_python_code_tests_batch,
+    verify_python_code_tests_batch_detailed,
 )
 from aro.data.posttrain_tasks import (
     advance,
@@ -97,7 +102,9 @@ def _default_data_cfg() -> PostTrainDataConfig:
     return load_data_config(_DEFAULT_DATA_CONFIG_PATH)
 
 
-def _verify_fixture_python(programs: list[str], suites: list[list[str]]) -> tuple[list[bool | None], float]:
+def _verify_fixture_python(
+    programs: list[str], suites: list[list[str]]
+) -> tuple[list[dict[str, object]], float]:
     """Exercise the verifier locally with the hand-written programs and tests in this module."""
     from tools.modal_build_posttrain import run_python_tests  # noqa: PLC0415
 
@@ -4373,13 +4380,19 @@ def test_batch_verification_isolates_an_infinite_loop() -> None:
         ],
         timeout_s=10.0,
     )
-    assert verdicts == [True, False, False, True]
+    # Infinite loop exhausts the work budget (a resource limit) and is reported as unresolved (`None`).
+    assert verdicts == [True, False, None, True]
 
 
 def test_excessive_python_work_is_rejected_even_when_it_finishes_quickly() -> None:
     code = "def count(n):\n    result = 0\n    for _ in range(n):\n        result += 1\n    return result"
     batch = [(code, [f"assert count({n}) == {n}"]) for n in (100, 2_000_000, 200)]
-    assert verify_python_code_tests_batch(batch) == [True, False, True]
+    detailed = verify_python_code_tests_batch_detailed(batch, seed=42)
+    assert [r.verdict for r in detailed] == [True, None, True]
+    assert [r.reason for r in detailed] == ["pass", "work_budget", "pass"]
+    assert all(r.program_sha256 == python_program_sha256(code) for r in detailed)
+    assert [r.tests_sha256 for r in detailed] == [python_tests_sha256(t) for _, t in batch]
+    assert all(r.seed == 42 for r in detailed)
 
 
 def test_randomized_programs_replay_each_draw_from_the_requested_seed() -> None:
@@ -6062,6 +6075,83 @@ def test_verify_python_code_tests_batch_kernel_sandbox_blocks_host_attacks(tmp_p
     assert not evil_file.exists()
     assert not created_dir.exists()
     assert not moved_file.exists()
+
+
+def test_oversized_literal_expansion_screen_and_granular_exit_reasons() -> None:
+    """Oversized literal expansions are screened pre-dispatch while resource-limit exits report granular unresolved reasons."""
+    # Exact replay-drift shapes (10M chars / 10M args) plus large ranges and powers are screened deterministically.
+    assert has_oversized_literal_expansion(
+        "def f(xs): return xs",
+        ['assert f(["a" * 100] * 100000) == ["a" * 100] * 100000'],
+    )
+    assert has_oversized_literal_expansion(
+        "def f(d, *args): return d.join(args)",
+        ['assert f(", ", *["a"] * 10000000) == "a" + ", a" * 9999999'],
+    )
+    assert has_oversized_literal_expansion(
+        "def f(xs): return len(xs)",
+        ["assert f(list(range(1000000))) == 1000000"],
+    )
+    assert has_oversized_literal_expansion(
+        "def f(x): return x",
+        ["assert f(2 ** 200000) > 0"],
+    )
+    # Numeric multiplication (`1000000 * math.pi`) and bounded sequence literals are NOT false-flagged.
+    assert not has_oversized_literal_expansion(
+        "import math\ndef area(r): return math.pi * r * r",
+        ["assert area(1000) == 1000000 * math.pi", "assert area(2) == 4 * math.pi"],
+    )
+    assert not has_oversized_literal_expansion(
+        "def f(xs): return len(xs)",
+        ['assert f(["a" * 10] * 100) == 100', "assert f(list(range(1000))) == 1000"],
+    )
+
+    conv_big = _function_reply("def f(xs):\n    return len(xs)\n")
+    plan_big, reject_big = python_test_plan_with_reason(
+        conv_big,
+        ('assert f(["a"]) == 1', 'assert f(["a" * 100] * 100000) == 100000'),
+    )
+    assert plan_big is None
+    assert reject_big == "python_oversized_literal_expansion"
+    assert python_test_plan(conv_big, ('assert f(["a"]) == 1', 'assert f(["a" * 100] * 100000) == 100000')) is None
+
+    # Detailed batch verifier separates pass, test_fail, sandbox_blocked, work_budget, memory_limit, and wall_timeout.
+    batch = [
+        ("def ok(x): return x + 1", ["assert ok(1) == 2"]),
+        ("def bad(x): return x + 1", ["assert bad(1) == 9"]),
+        ("import socket\ndef net(): return socket.socket()", ["net()"]),
+        ("def spin():\n    i = 0\n    while True:\n        i += 1", ["spin()"]),
+        ("def oom(): return bytearray(700 * 1024 * 1024)", ["oom()"]),
+        ("import time\ndef nap(): time.sleep(2.0)", ["nap()"]),
+    ]
+    detailed = verify_python_code_tests_batch_detailed(batch, seed=42, timeout_s=15.0)
+    assert [r.reason for r in detailed] == [
+        "pass",
+        "test_fail",
+        "sandbox_blocked",
+        "work_budget",
+        "memory_limit",
+        "wall_timeout",
+    ]
+    assert [r.verdict for r in detailed] == [True, False, False, None, None, None]
+    for (code, tests), res in zip(batch, detailed, strict=True):
+        assert res.program_sha256 == python_program_sha256(code)
+        assert res.tests_sha256 == python_tests_sha256(tests)
+        assert res.seed == 42
+
+    # Dual-seed Modal worker function (`run_python_tests.local`) returns hashes, seeds, and per-seed reasons.
+    receipts, _ = _verify_fixture_python([c for c, _ in batch], [list(t) for _, t in batch])
+    assert [r["reason"] for r in receipts] == [
+        "pass",
+        "test_fail",
+        "sandbox_blocked",
+        "work_budget",
+        "memory_limit",
+        "wall_timeout",
+    ]
+    assert [r["verdict"] for r in receipts] == [True, False, False, None, None, None]
+    assert all(r["seeds"] == [42, 43] for r in receipts)
+    assert all(r["seed_reasons"] == {"42": r["reason"], "43": r["reason"]} for r in receipts)
 
 
 def test_local_build_refuses_external_hf_python_test_execution(tmp_path: Path) -> None:

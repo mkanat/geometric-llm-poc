@@ -15,6 +15,7 @@ import unicodedata
 import warnings
 from typing import TYPE_CHECKING, cast
 
+from aro.data.chat_format import canonical_json
 from aro.data.ifeval_verifier import count_sentences
 from aro.data.posttrain_sources import (
     has_competing_duplicate_defs,
@@ -84,6 +85,66 @@ _ENDER = re.compile(
     r"""(?:finish|end) your (?:response|answer) with (?:this|the) exact phrase\s*(?:\[([^\]\n]+)\]|["“]([^"”\n]+)["”])""",
     re.IGNORECASE,
 )
+_SYSTEM_IN_USER = re.compile(
+    r"^\s*you are an? (?:(?:helpful|friendly|virtual|programming|coding|ai)\s+){1,3}assistant\b",
+    re.IGNORECASE,
+)
+_ANSWER_LEAD = re.compile(
+    r"^(?:yes[,.! ]|no[,.! ]|certainly[,.! ]|sure[,.! ]|here (?:are|is)\b|i can assist\b|"
+    + r"we can (?:work on|explore|collaborate|create|help)\b|"
+    + r"to (?:create|make|build|achieve|ensure|improve|address|implement|develop|solve)\b|"
+    + r"(?:implementing|maintaining|creating|developing|using|adding|incorporating)\s+(?:an?|the)\b|"
+    + r"1\.\s+\*\*)",
+    re.IGNORECASE,
+)
+_USER_META_NOTE = re.compile(r"\bthe user will (?:provide|ask|share|give)\b", re.IGNORECASE)
+_USER_QUOTED_TEXT_CUE = re.compile(
+    r"\b(?:here is (?:the|my|that)|below is|following (?:paragraph|text|passage|essay|email|draft|article|excerpt|sentence|story|message)|"
+    + r"revise|rewrite|edit|proofread|summarize|paraphrase|translate|review (?:the|my)|check (?:the|my)|feedback on)\b",
+    re.IGNORECASE,
+)
+_TASKLESS_CONSTRAINT_SENT = re.compile(
+    r"^(?:your (?:response|answer|reply|entire response)|the (?:response|answer)|"
+    + r"include keywords?|use the (?:following|markdown)|do not (?:use|include)|avoid |never |"
+    + r"at the end|highlight at least|wrap your|make sure|ensure (?:the|your|that)|"
+    + r"in your response|there should be|keep (?:the|your)|the keywords are)",
+    re.IGNORECASE,
+)
+_CJK = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_ARABIC = re.compile(r"[\u0600-\u06ff]")
+_HEBREW = re.compile(r"[\u0590-\u05ff]")
+_LANG_REQ = re.compile(
+    r"\b(?:chinese|mandarin|japanese|korean|arabic|hebrew|farsi|persian|urdu|translate|translation|in [a-z]+ language)\b",
+    re.IGNORECASE,
+)
+_EXACT_WORDS = re.compile(r"\b(?:be )?exactly\s+(\d+)\s+words?\b", re.IGNORECASE)
+_EXACT_SENTS = re.compile(r"\b(?:in|be|contain|write|use)\s+(?:exactly\s+)?(\d+)\s+sentences?\b", re.IGNORECASE)
+_EACH_SENT_LETTER = re.compile(
+    r"each sentence (?:should|must) contain the letter ['\"]([a-z])['\"] at least (\d+) times",
+    re.IGNORECASE,
+)
+_REFACTOR_MISSING_CODE = re.compile(
+    r"\b(?:refactor|optimize|debug|fix|improve|modify|rewrite)\s+(?:the\s+)?(?:provided|given|above|following|existing)\s+"
+    + r"(?:python\s+)?(?:function|code|script|snippet|method|class)\b",
+    re.IGNORECASE,
+)
+_UTF8_PROMPT = re.compile(r"\b(?:utf-?8|unicode|non-ascii|international characters|accented)\b", re.IGNORECASE)
+_ASCII_STRIP = re.compile(r"\[\^a-z(?:A-Z)?0-9[^\]]*\]")
+_COMPLEXITY_ON = re.compile(r"\bO\s*\(\s*n\s*\)|linear time complexity", re.IGNORECASE)
+_MOCK_LEAK = re.compile(
+    r"/path/to/|1-800-555-|(?:support|help|contact|info)@example\.(?:com|org)|"
+    + r"https?://(?:www\.)?example\.(?:com|org)/(?:support|contact|help|order|return|account)",
+    re.IGNORECASE,
+)
+_STALE_CUTOFF = re.compile(
+    r"\b(?:knowledge cutoff|cut-?off date|as of (?:october|september|april|march|december) 202[123])\b",
+    re.IGNORECASE,
+)
+_YEAR_BOUND_PROMPT = re.compile(r"\b(?:after|before|since|post-|pre-)\s*((?:19|20)\d{2})\b", re.IGNORECASE)
+_DECADE_PROMPT = re.compile(r"\b(?:from|in)\s+the\s+(?:(19)?([2-9]0)s)\b", re.IGNORECASE)
+_RELATIVE_YEAR_PROMPT = re.compile(r"\b(?:this year|current year|last year)\b", re.IGNORECASE)
+_PREFIX_TITLE_PROMPT = re.compile(r"\b(?:starting|starts|begin(?:s|ning)?)\s+with\b", re.IGNORECASE)
+_ROUNDED_EXACT_EQ = re.compile(r"=\s*-?\d+\.\d{5,}[1-9]")
 
 # Content-only exclusions from blind and diagnostic reviews, keyed to the full example, never a
 # row offset or prompt. Changes to an answer or its context get a fresh review.
@@ -543,6 +604,38 @@ def _constraint_issue(prompt: str, answer: str) -> str | None:
         return "mixed_script_word"
     if ("?" in prompt or "placeholders" not in lower) and _unsupported_service("", lower, answer.casefold().replace("\u2019", "'")):
         return "unverified_service"
+    if "placeholder" not in lower:
+        kw_m = re.search(r"keywords(?:\s+are)?[:\s]+\[([^\]]+)\]", prompt, re.IGNORECASE)
+        if kw_m:
+            kws = {w.strip().strip("[]'\" ").lower() for w in kw_m.group(1).split(",") if w.strip()}
+            brackets_in_ans = {
+                m[1].strip().lower() for m in re.finditer(r"\[([^\[\]\n]{1,30})\]", answer)
+            }
+            if kws & brackets_in_ans:
+                return "bracketed_prose_keyword"
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prompt.strip()) if s.strip()]
+    if len(sents) >= 2 and "?" not in prompt and all(_TASKLESS_CONSTRAINT_SENT.search(s) for s in sents):
+        return "taskless_constraint_prompt"
+    return None
+
+
+def _exact_count_issue(prompt: str, answer: str) -> str | None:
+    if match := _EXACT_WORDS.search(prompt):
+        target_w = int(match.group(1))
+        wc_ws = len(answer.split())
+        wc_re = len(re.findall(r"\b\w+\b", answer))
+        if abs(wc_ws - target_w) > 2 and abs(wc_re - target_w) > 2:
+            return "exact_word_count_fail"
+    if match := _EXACT_SENTS.search(prompt):
+        target_s = int(match.group(1))
+        sent_count = len([s for s in re.split(r"[.!?]+(?:\s+|$)", answer.strip()) if s.strip()])
+        if abs(sent_count - target_s) >= 2:
+            return "exact_sentence_count_fail"
+    if match := _EACH_SENT_LETTER.search(prompt):
+        letter, needed = match.group(1).lower(), int(match.group(2))
+        asents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if len(s.strip()) > 15]
+        if asents and any(s.lower().count(letter) < needed for s in asents):
+            return "per_sentence_letter_fail"
     return None
 
 
@@ -582,6 +675,8 @@ def _instruction_issue(prompt: str, answer: str) -> str | None:  # noqa: PLR0911
         return "invalid_json"
     if _violates_limit(prompt, answer):
         return "instruction_count"
+    if issue := _exact_count_issue(prompt, answer):
+        return issue
     if "no capital letters are allowed" in prompt.casefold() and any(c.isupper() for c in answer):
         return "instruction_lowercase"
     return _missing_if_constraint(prompt, answer)
@@ -733,8 +828,100 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
     return None
 
 
+def _has_bool_as_int_validation(prompt: str, code: str, tree: ast.Module) -> bool:
+    if "isinstance(" not in code:
+        return False
+    if re.search(r"isinstance\s*\([^)]*,\s*bool\s*\)|type\s*\([^)]+\)\s*(?:is|==)\s*int|\bis(?: not)? bool\b", code):
+        return False
+    has_int_isinstance = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance"
+            and len(node.args) == 2
+        ):
+            t_arg = node.args[1]
+            if isinstance(t_arg, ast.Name) and t_arg.id == "int":
+                has_int_isinstance = True
+            elif isinstance(t_arg, ast.Tuple) and any(
+                isinstance(e, ast.Name) and e.id == "int" for e in t_arg.elts
+            ):
+                has_int_isinstance = True
+    if not has_int_isinstance:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:any data type|mixed|non-negative integer|validat|type error|typeerror|valueerror|invalid|json|extract.*integer|only.*integer|isinstance)\b",
+            prompt,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _has_quadratic_string_concat(prompt: str, tree: ast.Module) -> bool:
+    if not _COMPLEXITY_ON.search(prompt):
+        return False
+    str_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    str_vars.add(target.id)
+    if not str_vars:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.While)):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.AugAssign)
+                    and isinstance(sub.op, ast.Add)
+                    and isinstance(sub.target, ast.Name)
+                    and sub.target.id in str_vars
+                ):
+                    return True
+    return False
+
+
+def _has_linear_recursion_large_n(prompt: str, code: str, tree: ast.Module) -> bool:
+    if "setrecursionlimit" in code:
+        return False
+    if not re.search(r"\b(?:1000|1,000|10\^?[456]|10000|100,000)\b", prompt):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            fn = node.name
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == fn:
+                    src_seg = ast.unparse(sub)
+                    if "[1:]" in src_seg or "[:-1]" in src_seg:
+                        return True
+    return False
+
+
+def _python_edge_case_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
+    if _has_bool_as_int_validation(prompt, code, tree):
+        return "python_bool_as_integer"
+    if (
+        re.search(r"\bvalidat|\bfilename|\bextension|\bemail|\bpassword|\busername", prompt, re.IGNORECASE)
+        and "re.fullmatch" not in code
+        and r"\Z" not in code
+        and re.search(r"re\.(?:match|compile|search)\s*\([^)]*\$['\"]", code)
+    ):
+        return "python_regex_dollar_newline"
+    if _UTF8_PROMPT.search(prompt) and _ASCII_STRIP.search(code):
+        return "python_utf8_ascii_strip"
+    if _has_linear_recursion_large_n(prompt, code, tree):
+        return "python_recursion_depth"
+    if _has_quadratic_string_concat(prompt, tree):
+        return "python_quadratic_string_concat"
+    return None
+
+
 def _python_issue(prompt: str, answer: str, *, chat: bool = False, allow_prose: bool = False) -> str | None:  # noqa: PLR0911
     """Parse complete code blocks, never import or evaluate supplied answers."""
+    if not chat and _REFACTOR_MISSING_CODE.search(prompt) and "```" not in prompt and "def " not in prompt:
+        return "python_missing_refactor_source"
     blocks = list(_PYTHON_FENCE.finditer(answer.strip()))
     if not chat and (len(blocks) != 1 or (not allow_prose and blocks[0].group() != answer.strip())):
         return None
@@ -770,12 +957,8 @@ def _python_issue(prompt: str, answer: str, *, chat: bool = False, allow_prose: 
             lower,
         ) and not re.search(r"\bsorted\(|\.sort\(", code):
             return "python_frequency_ties"
-        if (
-            all(term in lower for term in ("json", "schema", "bool", "int"))
-            and "isinstance(" in code
-            and not re.search(r"\btype\(|\bisinstance\([^)\n]+,\s*bool\s*\)|\bis(?: not)? bool\b", code)
-        ):
-            return "python_bool_as_integer"
+        if issue := _python_edge_case_issue(lower, code, tree):
+            return issue
         if has_unused_python_fixture(tree, code, prompt):
             return "python_unused_fixture"
     return None
@@ -795,18 +978,42 @@ def _invented_records(prompt: str, arguments: JsonValue, schema: JsonValue) -> b
     return False
 
 
-def _merged_user_answer(prompt: str) -> bool:
-    """Recognize answers spliced into a question in Magpie synthetic conversations."""
-    if "\n" not in prompt:
+def _merged_user_answer(prompt: str, next_assistant: str | None = None) -> bool:
+    """Recognize system prompts or answers spliced into a user turn."""
+    stripped = prompt.strip()
+    if _SYSTEM_IN_USER.search(stripped) and ("\n\n" in stripped or len(stripped) > 350):
+        return True
+    if _USER_META_NOTE.search(stripped):
+        return True
+    if "\n" not in stripped:
         return False
     if (
-        re.search(r"\?\s*\n+\s*First, take a deep breath\b.*\n\s*To begin with,", prompt, re.IGNORECASE | re.DOTALL)
-        or re.search(r"\?\s*\n\x60{3}python\b.*?\x60{3}\s*This (?:Python )?code (?:defines|generates|is)\b", prompt, re.IGNORECASE | re.DOTALL)
+        re.search(r"\?\s*\n+\s*First, take a deep breath\b.*\n\s*To begin with,", stripped, re.IGNORECASE | re.DOTALL)
+        or re.search(r"\?\s*\n\x60{3}python\b.*?\x60{3}\s*This (?:Python )?code (?:defines|generates|is)\b", stripped, re.IGNORECASE | re.DOTALL)
     ):
         return True
+    # Multi-paragraph user turn where paragraph 2+ immediately answers paragraph 1.
+    if len(stripped) >= 500 and "\n\n" in stripped and not _USER_QUOTED_TEXT_CUE.search(stripped[:300]):
+        raw_parts = [p.strip() for p in re.split(r"\n\s*\n", stripped) if p.strip()]
+        if len(raw_parts) >= 2:
+            p0 = raw_parts[0]
+            rest = "\n\n".join(raw_parts[1:])
+            if len(rest) >= 350 and (
+                p0.endswith("?")
+                or re.match(r"^(?:write|describe|explain|what|how|can|could|suggest|give|list)\b", p0, re.IGNORECASE)
+            ):
+                if _ANSWER_LEAD.search(raw_parts[1]):
+                    return True
+                if next_assistant:
+                    nxt = next_assistant.strip().casefold()
+                    if nxt.startswith("here is the revised response"):
+                        return True
+                    rest_words = rest.casefold().split()
+                    if len(rest_words) >= 12 and " ".join(rest_words[:10]) in nxt:
+                        return True
     # Editing requests and supplied examples often have the same paragraph
     # boundary. Look for a shift from a request to advice addressed to the user.
-    parts = _PARAGRAPH_BREAK.split(prompt.strip().casefold().replace("\u2019", "'"), maxsplit=1)
+    parts = _PARAGRAPH_BREAK.split(stripped.casefold().replace("\u2019", "'"), maxsplit=1)
     if len(parts) != 2:
         return False
     request, reply = (p.strip() for p in parts)
@@ -977,14 +1184,22 @@ def _magpie_issue(conv: ChatConversation) -> str | None:
     return None
 
 
-def _hermes_issue(conv: ChatConversation) -> str | None:
+def _hermes_issue(conv: ChatConversation) -> str | None:  # noqa: PLR0912
     """Check each request through its calls and visible answer, including parallel calls."""
     if _result_below_minimum(conv):
         return "tool_result_below_minimum"
     prompt = ""
     titles: set[str] = set()
     previous_answer = ""
+    seen_read_calls: set[tuple[str, str]] = set()
+    has_date_context = False
     for turn in conv.turns:
+        if turn.role in {"system", "user"} and re.search(
+            r"\b(?:today is|current date|202\d-\d{2}-\d{2})\b",
+            turn.content,
+            re.IGNORECASE,
+        ):
+            has_date_context = True
         if turn.role == "user":
             prompt = turn.content.casefold()
             titles.clear()
@@ -997,9 +1212,38 @@ def _hermes_issue(conv: ChatConversation) -> str | None:
             ):
                 return "tool_parallel_dependency"
             for call in turn.tool_calls:
+                call_key = (call.name, canonical_json(call.arguments))
+                if call_key in seen_read_calls and re.match(
+                    r"^(?:search|find|get|list|fetch|lookup|query|recommend)_",
+                    call.name,
+                    re.IGNORECASE,
+                ):
+                    return "tool_repeated_identical_call"
+                seen_read_calls.add(call_key)
                 year = str(call.arguments.get("year"))
                 if re.fullmatch(r"\d{3}0", year) and re.search(rf"\b{year}s\b", prompt) and not re.search(rf"\b{year}\b", prompt):
                     return "tool_decade_as_year"
+                for arg_key, arg_val in call.arguments.items():
+                    if arg_key.casefold() in {"year", "release_year"} and type(arg_val) is int:
+                        if _YEAR_BOUND_PROMPT.search(prompt) and not re.search(
+                            rf"\b(?:specifically|exactly|in)\s+{arg_val}\b",
+                            prompt,
+                        ):
+                            return "tool_scalar_year_for_range"
+                        if (dec_m := _DECADE_PROMPT.search(prompt)) and not re.search(rf"\b{arg_val}\b", prompt):
+                            dec_year = int((dec_m[1] or "19") + dec_m[2])
+                            if arg_val == dec_year:
+                                return "tool_scalar_year_for_range"
+                        if _RELATIVE_YEAR_PROMPT.search(prompt) and not has_date_context:
+                            return "tool_ungrounded_relative_year"
+                    if (
+                        arg_key.casefold() in {"title", "name"}
+                        and isinstance(arg_val, str)
+                        and len(arg_val.strip()) == 1
+                        and arg_val.strip().isalpha()
+                        and _PREFIX_TITLE_PROMPT.search(prompt)
+                    ):
+                        return "tool_prefix_as_exact_title"
                 if isinstance(title := call.arguments.get("title"), str) and title:
                     titles.add(title.casefold())
         if turn.role != "assistant" or not turn.content:
@@ -1099,7 +1343,46 @@ def _math_issue(prompt: str, answer: str) -> str | None:
         return "math_missing_figure"
     if has_inexact_division(prompt, answer):
         return "inexact_division"
+    if _ROUNDED_EXACT_EQ.search(answer) and not re.search(
+        r"\b(?:round\w*|decimal|nearest|approximat\w*)\b",
+        prompt,
+        re.IGNORECASE,
+    ):
+        return "math_false_exact_decimal"
     return _math_assumption_issue(prompt, answer)
+
+
+def _script_and_metadata_issue(source: str, conv: ChatConversation) -> str | None:
+    full_u = " ".join(t.content for t in conv.turns if t.role in {"system", "user"})
+    full_a = " ".join(t.content for t in conv.turns if t.role == "assistant")
+    full_think = " ".join(t.think or "" for t in conv.turns if t.role == "assistant")
+    if not _LANG_REQ.search(full_u) and len(re.findall(r"[A-Za-z]", full_u)) >= 40:
+        if _CJK.search(full_a) and not _CJK.search(full_u):
+            return "script_leak_cjk"
+        if source == "smoltalk2_rewrite" and _CJK.search(full_u) and len(_CJK.findall(full_u)) <= 40:
+            return "script_leak_cjk"
+        if _ARABIC.search(full_a) and not _ARABIC.search(full_u):
+            return "script_leak_arabic"
+    if source == "smoltalk2_persona_if" and _HEBREW.search(full_a) and not _HEBREW.search(full_u):
+        return "non_english_persona_if"
+    if _STALE_CUTOFF.search(full_a + " " + full_think) and not _STALE_CUTOFF.search(full_u):
+        return "stale_knowledge_cutoff"
+    if full_think and re.search(r"\b(?:avoid (?:any )?markdown|no markdown|plain text only)\b", full_think, re.IGNORECASE):
+        if "**" in full_a or re.search(r"^#{1,3}\s", full_a, re.MULTILINE):
+            return "think_markdown_contradiction"
+    # Flag mock placeholders leaked by the assistant when absent from context/tool outputs and outside code fences.
+    non_code_a = re.sub(r"\x60{3}.*?\x60{3}", "", full_a, flags=re.DOTALL)
+    if (match := _MOCK_LEAK.search(non_code_a)) and not re.search(
+        r"\b(?:example|template|placeholder|sample|mock|dummy)\b",
+        full_u,
+        re.IGNORECASE,
+    ):
+        context_blobs = [full_u] + [
+            json.dumps(r.content) for t in conv.turns for r in t.tool_responses
+        ]
+        if not any(match.group(0).casefold() in blob.casefold() for blob in context_blobs):
+            return "mock_placeholder_leak"
+    return None
 
 
 def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | None:  # noqa: PLR0911
@@ -1133,16 +1416,18 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
         return "answer_not_in_cited_documents"
     if source == "smoltalk2_table_gpt" and '"SQL": "<SQL code>"' in prompt:
         return _sql_issue(answer)
-    if source in {"magicoder_oss", "opencodeinstruct", "codefeedback"}:
-        return _python_issue(prompt, answer, allow_prose=source == "opencodeinstruct")
+    if source in {"magicoder_oss", "opencodeinstruct", "codefeedback", "opc_educational", "acecode_87k"}:
+        return _python_issue(prompt, answer, allow_prose=source in {"opencodeinstruct", "opc_educational", "acecode_87k"})
     return None
 
 
-def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: PLR0911
+def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: PLR0911, PLR0912
     """Return a quarantine reason for an imported example, checking every supervised action."""
     first = conv.turns[0]
     system = first.content.strip().casefold().rstrip(".") if first.role == "system" else ""
     schemas = {decl.name: decl.parameters for decl in first.tools}
+    if issue := _script_and_metadata_issue(source, conv):
+        return issue
     if source == "smoltalk2_magpie" and (issue := _magpie_issue(conv)):
         return issue
     if source in {"smoltalk2_system_think", "smoltalk2_systemchats_nothink", "smoltalk2_everyday"} and (issue := _dialogue_issue(conv, system)):
@@ -1163,11 +1448,21 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
         ):
             return "invented_conversation_history"
     prompt = ""
-    for turn in conv.turns:
+    for turn_idx, turn in enumerate(conv.turns):
         if "\ufffd" in turn.content or (turn.think and "\ufffd" in turn.think):
             return "replacement_character"
         if turn.role == "user":
             prompt = turn.content
+            next_asst = (
+                conv.turns[turn_idx + 1].content
+                if turn_idx + 1 < len(conv.turns) and conv.turns[turn_idx + 1].role == "assistant"
+                else None
+            )
+            if source in {"smoltalk2_magpie", "ultrachat_200k", "tulu3_wildchat", "oasst2_en_top", "smoltalk2_openhermes"} and _merged_user_answer(
+                prompt,
+                next_assistant=next_asst,
+            ):
+                return "merged_user_answer"
         if source == "local_python_tool" and any(
             isinstance(r.content, dict) and r.content.get("ok") is False for r in turn.tool_responses
         ):

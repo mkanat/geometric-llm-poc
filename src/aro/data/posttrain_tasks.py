@@ -3084,7 +3084,7 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
             "a compact project update",
         ),
         (
-            "Core checks for the {subj} passed during the {win}.",
+            "Core checks for the {subj} passed ahead of the {win}.",
             "Error rates across the {subj} stayed within normal thresholds.",
             "The {team} finished reviewing open telemetry charts for the {subj}.",
             "Throughput on the {subj} recovered cleanly after the config adjustment.",
@@ -3095,7 +3095,7 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
             "Recent log metrics from the {subj} show steady response times.",
             "The {team} confirmed that rollout scripts for the {subj} are ready.",
             "Dashboard alerts for the {subj} cleared with zero follow-up tickets.",
-            "Queue depth on the {subj} held steady throughout the {win}.",
+            "Queue depth on the {subj} held steady leading into the {win}.",
         ),
         (
             "Service health checks across active clusters stayed green all morning.",
@@ -3233,7 +3233,7 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
         ),
         (
             "Add structured timing logs to the {subj} to isolate slow queries faster.",
-            "Automate canary validation for the {subj} ahead of each {win}.",
+            "Automate canary validation for the {subj} ahead of the {win}.",
             "Split read and write queues on the {subj} to smooth burst traffic.",
             "Have the {team} document common recovery steps for the {subj}.",
             "Set tighter connection timeouts on the {subj} to prevent thread buildup.",
@@ -3269,7 +3269,7 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
             "a compact watch note",
         ),
         (
-            "Started the {win} watch with all {subj} monitors reporting healthy.",
+            "All {subj} monitors reported healthy heading into the {win}.",
             "Cleared two routine capacity notices on the {subj} after autoscaling.",
             "Coordinated with the {team} to test backup failover for the {subj}.",
             "Observed normal throughput on the {subj} across the full window.",
@@ -3311,7 +3311,7 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
             "Added clearer validation errors to the {subj} configuration loader.",
             "Reduced memory overhead in the {subj} background worker pool.",
             "Updated telemetry dashboards for the {subj} requested by the {team}.",
-            "Improved startup time for the {subj} during the {win}.",
+            "Improved startup time for the {subj} ahead of the {win}.",
             "Hardened timeout handling when the {subj} calls upstream services.",
             "Added export filters to the {subj} reporting endpoint.",
             "Improved batch throughput on the {subj} by pooling connections.",
@@ -3756,6 +3756,53 @@ _IF_CITIES: tuple[str, ...] = (
     "Ann Arbor",
     "Bend",
 )
+_IF_COASTAL_ORGS: frozenset[str] = frozenset(
+    {
+        "Bayside Civic Trust",
+        "Harborview Cooperative",
+    }
+)
+_IF_INLAND_ORGS: tuple[str, ...] = tuple(
+    org for org in _IF_ORGS if org not in _IF_COASTAL_ORGS
+)
+_IF_COASTAL_CITIES: tuple[str, ...] = (
+    "Bellingham",
+    "Olympia",
+    "Providence",
+    "Savannah",
+    "Tacoma",
+)
+_IF_WINTER_CITIES: tuple[str, ...] = tuple(c for c in _IF_CITIES if c != "Savannah")
+_IF_COASTAL_DESTINATIONS: tuple[str, ...] = (
+    "the Oregon coast",
+    "the Olympic coast",
+    "the Maine coast",
+    "the Monterey coast",
+    "the Cape Cod shoreline",
+    "the Outer Banks",
+)
+_IF_INCOMING_AUDIENCES: frozenset[str] = frozenset(
+    {
+        "incoming staff",
+        "new volunteers",
+        "seasonal interns",
+        "operations trainees",
+        "first-time participants",
+    }
+)
+_IF_INCOMING_HANDOFF_ACTIONS: tuple[str, str] = (
+    "During the seasonal handoff confirm how to {correction} if {problem}.",
+    "Request written handoff notes from the outgoing lead explaining how to {correction} if {problem}.",
+)
+_IF_NON_DAILY_FOCUSES: tuple[str, ...] = (
+    "preventive checks",
+    "incident reporting",
+    "seasonal handoffs",
+    "quality verification",
+    "common troubleshooting",
+    "follow-up checks",
+    "team coordination",
+)
 _IF_AUDIENCES: tuple[str, ...] = (
     "new volunteers",
     "weekend coordinators",
@@ -3882,6 +3929,7 @@ class _IFContext:
     season: str
     framing: str
     focus: str
+    destination: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3896,13 +3944,16 @@ class _IFTopic:
     deep_sentences: tuple[str, ...]
     placeholders: tuple[str, ...]
     json_fields: dict[str, JsonValue]
+    key_phrases: tuple[str, ...]
+    supports_daily_routine: bool = False
+    stage_phrase: str | None = None
 
 
 _IF_TOPICS: tuple[_IFTopic, ...] = (
     _IFTopic(
         topic_id="botanical_garden",
         problem="a bed stays dry after watering",
-        correction="check its drip line for blocked emitters",
+        correction="check the bed's drip line for blocked emitters",
         subject="maintaining a neighborhood botanical garden",
         noun_phrase="neighborhood botanical garden",
         sentences=(
@@ -3956,6 +4007,14 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "recommended_plants": ["lavender", "milkweed", "rosemary"],
             "volunteer_shift_hours": 2,
         },
+        key_phrases=(
+            "raised vegetable beds", "soil amendment", "perennial shrubs", "delicate root systems",
+            "lavender beds", "watering intervals", "tool shed", "pruning shears",
+            "heirloom tomatoes", "shade cloth", "garden paths", "stormwater surges",
+            "drip emitter pressure", "soilborne diseases", "hand trowels", "sowing dates",
+            "potting bark", "wire screens", "bean trellises", "rabbit fencing",
+        ),
+        supports_daily_routine=True,
     ),
     _IFTopic(
         topic_id="bike_share",
@@ -4014,6 +4073,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "priority_parts": ["brake pads", "tires", "chains"],
             "target_turnaround_hours": 4,
         },
+        key_phrases=(
+            "tire pressure", "brake pads", "docking stations", "station kiosks",
+            "commuter hubs", "shifting mechanisms", "hub dynamos", "sticky latches",
+            "roadside flat repairs", "chain guards", "depot workshop", "frame inspections",
+            "docking density", "lane markings", "drum brakes", "magnetic lock pins",
+            "quick release clamps", "solar controllers", "frayed cables", "basket struts",
+            "grip sleeves", "rebalancing vans", "broken spokes", "kickstand springs",
+            "valve stems", "rear tail LEDs", "hex bolt sizes",
+        ),
+        supports_daily_routine=True,
     ),
     _IFTopic(
         topic_id="sourdough_schedule",
@@ -4072,6 +4141,15 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "key_stages": ["feed", "autolyse", "bulk", "cold proof"],
             "bake_minutes": 42,
         },
+        key_phrases=(
+            "active yeast", "gluten strands", "gas bubbles", "bulk fermentation",
+            "surface tension", "cold proofing", "Dutch oven", "crust expansion",
+            "wire racks", "hydration ratios", "rye flour", "chill schedules",
+            "country loaves", "dough temperature", "sea salt", "dough volume",
+            "bench scraper", "parchment slings", "reserve starter jars",
+            "proofing basket liners", "backward timeline",
+        ),
+        stage_phrase="before Saturday mixing",
     ),
     _IFTopic(
         topic_id="tidepool_notes",
@@ -4130,6 +4208,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "wildlife": ["sea stars", "anemones", "hermit crabs"],
             "leave_no_trace": True,
         },
+        key_phrases=(
+            "tide predictions", "kelp beds", "barnacle ledges", "ocean swells",
+            "sneaker waves", "mussel clusters", "intertidal habitats", "sea anemones",
+            "snail shells", "sea stars", "gill tissues", "macro lenses",
+            "sea breezes", "minus tides", "urchin zones", "rocky headlands",
+            "swell height", "tide tables", "outer reefs", "kelp canopy health",
+            "exit staircases", "basalt boulders", "field sheets", "upwelling cycles",
+            "tide forecasts",
+        ),
+        stage_phrase="during the low-tide outing",
     ),
     _IFTopic(
         topic_id="backyard_telescope",
@@ -4188,6 +4276,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "starter_targets": ["lunar terminator", "jupiter", "pleiades"],
             "flashlight_color": "red",
         },
+        key_phrases=(
+            "optical tube", "air equilibrium", "tripod legs", "red dot finder",
+            "star clusters", "widest eyepiece", "star atlases", "terminator line",
+            "front objectives", "slow motion cables", "porch lamps", "antireflective coatings",
+            "cloud belts", "star parties", "aperture diameter", "tripod spreader",
+            "diagonal mirror thumbscrews", "observing stool", "heat plumes",
+            "diffraction rings", "air blower", "dark adaptation", "neutral filters",
+            "button cells", "focal lengths",
+        ),
+        stage_phrase="during night observing",
     ),
     _IFTopic(
         topic_id="library_book_repair",
@@ -4246,6 +4344,15 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "tools": ["bone folder", "waxed paper", "linen thread"],
             "drying_hours": 12,
         },
+        key_phrases=(
+            "neutral paste", "tissue strips", "inner hinges", "glued endpapers",
+            "adjacent leaves", "vinyl erasers", "linen thread", "volunteer tables",
+            "archival tape", "wooden boards", "spine joints", "bookcloth patches",
+            "repair cards", "preservation labs", "grain direction", "spine widths",
+            "glue brushes", "mending tissue", "fungal spores", "pressing weights",
+            "circulation scanners", "cutting mats", "archival sleeves", "gutter margins",
+        ),
+        stage_phrase="during bench intake",
     ),
     _IFTopic(
         topic_id="rainwater_cistern",
@@ -4304,6 +4411,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "storage_gallons": 110,
             "winterize_required": True,
         },
+        key_phrases=(
+            "roof gutters", "initial runoff", "storage tanks", "algae blooms",
+            "gravel pads", "stainless mesh", "overflow pipes", "gravity pressure",
+            "storm water", "downspout inspections", "cistern valves", "sight gauges",
+            "balance pipes", "water rebates", "street drains", "catchment roof",
+            "bulkhead gaskets", "brass valves", "basket filters", "ball valve",
+            "drip manifolds", "intake lines", "sediment ports", "setback codes",
+            "diverter hoses",
+        ),
+        stage_phrase="before the next rainfall",
     ),
     _IFTopic(
         topic_id="acoustic_guitar",
@@ -4362,11 +4479,20 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "checks": ["neck relief", "action height", "bridge pins"],
             "string_alloy": "phosphor bronze",
         },
+        key_phrases=(
+            "phosphor bronze strings", "tuning posts", "neck relief", "feeler gauge",
+            "truss rod", "twelfth fret", "nut slot", "fret polish",
+            "bridge pins", "maple bridge plate", "microfiber cloth", "luthier bench",
+            "humidity checks", "setup notes", "tuning machine bushings", "strobe tuner",
+            "saddle compensation", "neck cradle", "strap buttons", "spruce braces",
+            "bridge saddle protrusion", "battery clips", "calibration pack",
+        ),
+        stage_phrase="during setup and tuning",
     ),
     _IFTopic(
         topic_id="winter_trail",
         problem="a spare layer gets wet in the pack",
-        correction="replace it with a dry layer in a waterproof bag before leaving",
+        correction="replace the wet layer with a dry layer in a waterproof bag before leaving",
         subject="packing safely for a winter day hike",
         noun_phrase="winter day hike preparation",
         sentences=(
@@ -4420,11 +4546,21 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "cotton_allowed": False,
             "battery_type": "lithium",
         },
+        key_phrases=(
+            "merino base layers", "windproof shells", "icy switchbacks", "lid freezing",
+            "trail snacks", "topographic maps", "lithium cells", "waterproof sacks",
+            "snow squalls", "turnaround hour", "snowfields", "sitting pads",
+            "daylight windows", "avalanche bulletins", "rubber harnesses", "winter boots",
+            "jacket zippers", "trekking poles", "snow baskets", "battery packs",
+            "emergency bivy sack", "waterproof gaiters", "vacuum flasks",
+            "headlamp lock switches", "mild frostnip",
+        ),
+        stage_phrase="before leaving the trailhead",
     ),
     _IFTopic(
         topic_id="tool_coop",
         problem="a returned tool has a cracked handle",
-        correction="mark it unavailable until repaired",
+        correction="mark the tool unavailable until repaired",
         subject="organizing a neighborhood tool lending library",
         noun_phrase="neighborhood tool lending library",
         sentences=(
@@ -4478,6 +4614,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "intake_checks": ["power cord", "blade guard", "battery charge"],
             "open_days": ["Wednesday", "Saturday"],
         },
+        key_phrases=(
+            "inventory tags", "checkout records", "battery chargers", "loan limits",
+            "pressure washers", "safety cards", "intake checks", "power cords",
+            "blade guards", "membership dues", "home repairs", "hand tools",
+            "mower blades", "reminder emails", "neighborhood workshops", "insurance paperwork",
+            "hardware stores", "charger rails", "fastener kits", "miter saws",
+            "checkout frequency", "finishing oils", "table saw stances", "ground prongs",
+            "seasonal bundles", "waitlist board", "safety goggles", "orientation tours",
+            "storage bins",
+        ),
+        stage_phrase="during tool intake",
     ),
     _IFTopic(
         topic_id="solar_microgrid",
@@ -4536,6 +4683,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "reserve_floor_percent": 20,
             "critical_loads": ["refrigeration", "lighting", "communications"],
         },
+        key_phrases=(
+            "photovoltaic arrays", "lithium iron phosphate banks", "island mode",
+            "medical refrigeration", "panel strings", "battery cabinets", "cooling fans",
+            "telemetry summaries", "demand curves", "transfer switches", "physical isolation",
+            "battery cycle life", "rooftop conduits", "peak tariff hours", "surge protectors",
+            "backup circuits", "rural feeders", "maintenance reserves", "battery modules",
+            "filter inspections", "breaker panel schedules", "busbar lugs",
+            "ground fault protection logs", "thermal camera scans", "combiner boxes",
+        ),
+        supports_daily_routine=True,
     ),
     _IFTopic(
         topic_id="indoor_herbs",
@@ -4594,11 +4751,21 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "beginner_herbs": ["basil", "chives", "mint", "thyme"],
             "drainage_required": True,
         },
+        key_phrases=(
+            "drainage holes", "potting mix", "container soil", "flower buds",
+            "sweet basil", "leafy shoots", "soil moisture", "stem tips",
+            "standing water", "liquid fertilizer", "leaf undersides", "tender foliage",
+            "grow light", "nursery seedlings", "watering routines", "leaf nodes",
+            "salt crust", "terracotta rims", "root tips", "air circulation",
+            "powdery mildew", "creeping thyme", "worm castings", "cork trivets",
+            "craft sticks",
+        ),
+        supports_daily_routine=True,
     ),
     _IFTopic(
         topic_id="kiln_firing",
         problem="a shelf has a visible crack",
-        correction="set it aside for inspection before loading the kiln",
+        correction="set the cracked shelf aside for inspection before loading the kiln",
         subject="loading and firing a studio ceramics kiln",
         noun_phrase="studio ceramics kiln firing",
         sentences=(
@@ -4652,6 +4819,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "safety_steps": ["bone dry check", "wipe foot rings", "run vent"],
             "open_below_f": 200,
         },
+        key_phrases=(
+            "bisque firings", "glaze drips", "refractory posts", "witness cones",
+            "melted silica", "candling ramps", "exhaust vents", "foot rings",
+            "thermal craze cracks", "peak temperatures", "heating element grooves",
+            "kiln capacity", "test tiles", "oxidation colors", "reduction finishes",
+            "thermocouple checks", "kiln shelves", "silicon carbide stones",
+            "kiln wash coats", "firebrick lids", "element resistance", "welder shade glasses",
+            "relay click patterns", "catch cookies", "cordierite shelves", "quartz inversion",
+            "glaze recipes",
+        ),
+        stage_phrase="before loading the kiln",
     ),
     _IFTopic(
         topic_id="weather_station",
@@ -4710,6 +4888,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "sensors": ["thermometer", "tipping rain gauge", "anemometer"],
             "check_interval_days": 30,
         },
+        key_phrases=(
+            "temperature sensors", "radiation shields", "solar heating", "rain gauges",
+            "canopy drip", "open masts", "roof eddies", "tipping bucket funnels",
+            "bullseye bubble", "barometric pressure readings", "sea level offsets",
+            "rain funnels", "wireless transmitters", "solar radiation vents", "wind cups",
+            "hydrology networks", "rain cylinders", "calibration drift", "tipping buckets",
+            "wind vanes", "clock synchronization", "charging panel", "filter membranes",
+            "guy wires", "ice water bath", "sensor cables", "bird spikes", "memory cards",
+        ),
+        stage_phrase="during station calibration",
     ),
     _IFTopic(
         topic_id="ferry_etiquette",
@@ -4768,6 +4956,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "courtesies": ["disembark first", "stow bags", "quiet cabin"],
             "bike_racks_provided": True,
         },
+        key_phrases=(
+            "deck racks", "main walkways", "outer decks", "indoor cabins",
+            "bench seats", "crew announcements", "harbor wakes", "exterior stairs",
+            "sea spray", "weather doors", "return timetables", "terminal piers",
+            "main deck seating", "dock turnarounds", "deck signage", "waiting shelters",
+            "transit cards", "ferry docks", "ticket turnstiles", "boarding queues",
+            "gangway aprons", "marine fog advisories", "bulkhead straps", "safety chains",
+            "lifejacket storage cabinets", "steel ramps", "travel mugs", "deck stewards",
+        ),
+        supports_daily_routine=True,
     ),
     _IFTopic(
         topic_id="seed_archive",
@@ -4826,6 +5024,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "starter_crops": ["peas", "beans", "lettuce", "tomatoes"],
             "viability_test_sample": 10,
         },
+        key_phrases=(
+            "embryo viability", "coffee filters", "airtight jars", "sealed containers",
+            "residual moisture", "harvest year", "pantry shelves", "germination rates",
+            "paper towels", "cross pollination", "sowing depth", "kitchen sieves",
+            "inventory sheets", "seed libraries", "starter varieties", "germination test dates",
+            "glass jars", "surface pathogens", "weevil larvae", "botanical family",
+            "backup tags", "humidity gauges", "archive cabinets", "seed samples",
+            "winnowing trays", "inner liners", "isolation distances", "silica gel beads",
+            "seed exchanges",
+        ),
+        stage_phrase="during intake cataloging",
     ),
     _IFTopic(
         topic_id="canoe_restoration",
@@ -4884,6 +5093,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "finish_coats": 3,
             "storage": "upside down on padded racks",
         },
+        key_phrases=(
+            "cedar ribs", "white cedar strips", "replacement ribs", "backing iron",
+            "interior varnish", "marine spar coats", "cotton duck", "silica filler paste",
+            "canvas weave", "finish enamel", "woven cane seats", "cockpit beam",
+            "marine enamel", "river landings", "stem tips", "padded racks",
+            "hull distortion", "brass hardware", "historic joinery", "fiberglass cloth repairs",
+            "hull rocker", "beam width", "stem bands", "boiled linseed oil",
+            "spreader bars", "canvas filler", "marine sealant", "strand cane",
+            "keel strips", "marine undercoat", "cedar planking",
+        ),
+        stage_phrase="during canvas fitting",
     ),
     _IFTopic(
         topic_id="beeswax_candles",
@@ -4942,6 +5162,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "wick_type": "square braided cotton",
             "trim_wick_inches": 0.25,
         },
+        key_phrases=(
+            "cappings wax", "fine cheesecloth", "water bath", "honey aroma",
+            "cotton wicks", "beeswax viscosity", "dipping vats", "wooden frames",
+            "dinner tapers", "dipping cans", "air bubbles", "kraft paper",
+            "pantry storage", "artificial fragrance", "white bloom", "brass washers",
+            "probe thermometers", "kraft rolls", "dipping tanks", "reserve wax",
+            "air collars", "wick gauge", "trial burn", "wax pool",
+            "cooling racks", "iron plate", "brood comb wax", "storage cartons",
+            "plumbing blockages", "drip catchers",
+        ),
+        stage_phrase="during candle dipping",
     ),
     _IFTopic(
         topic_id="train_timetable",
@@ -5000,6 +5231,18 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "priorities": ["punctuality", "timed transfers", "recovery buffers"],
             "real_time_feed": True,
         },
+        key_phrases=(
+            "minute marks", "bus arrivals", "train departures", "transfer waits",
+            "suburban stations", "recovery buffers", "door delays", "passing sidings",
+            "timing symmetry", "audio boards", "crowding levels", "turnback tracks",
+            "terminal hubs", "maintenance windows", "signal inspections", "weekend frequencies",
+            "departure feeds", "fare zones", "rail corridors", "timetable reviews",
+            "ridership counts", "branch lines", "freight windows", "route maps",
+            "dwell times", "crew changes", "junction conflicts", "layover sidings",
+            "rail adhesion", "digital screens", "shuttle plans", "overtaking loops",
+            "ticket machine clocks", "platform assignments",
+        ),
+        stage_phrase="before publishing the timetable",
     ),
     _IFTopic(
         topic_id="civic_composting",
@@ -5058,6 +5301,19 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "inputs": ["vegetable scraps", "coffee grounds", "wood shavings"],
             "weekly_turning": True,
         },
+        key_phrases=(
+            "vegetable scraps", "wood shavings", "aerated bins", "curing stages",
+            "core temperatures", "weed seeds", "hardware cloth liners", "drop off totes",
+            "corn cobs", "microbial breakdown", "turning cycle", "oxygen pockets",
+            "anaerobic odors", "soil amendment", "municipal landfills", "intake scales",
+            "dry sawdust", "orientation chats", "plastic stickers", "carbon supply",
+            "rotating tumblers", "shift rosters", "wash stations", "scrub brushes",
+            "collection buckets", "food scraps", "fruit flies", "curing bay temperatures",
+            "sifting frames", "wire mesh", "brush twigs", "probe charts",
+            "hinged lids", "radish seed jars", "diversion totals", "thermometer calibration",
+            "work gloves", "school gardens",
+        ),
+        stage_phrase="before turning the pile",
     ),
 )
 
@@ -5081,20 +5337,73 @@ def _pick_present_keywords(response: str, rng: random.Random, count: int) -> lis
 
 
 def _sample_if_context(topic: _IFTopic, rng: random.Random) -> _IFContext:
-    """Choose a compatible season for winter outings and use year-round advice elsewhere."""
+    """Choose compatible city, destination, season, and work-stage focus without shifting valid seeds."""
+    org = rng.choice(_IF_ORGS)
+    raw_city = rng.choice(_IF_CITIES)
+    audience = rng.choice(_IF_AUDIENCES)
+    season = rng.choice(("winter preparation", "midwinter") if topic.topic_id == "winter_trail" else _IF_SEASONS)
+    framing = rng.choice(_IF_FRAMINGS)
+    focus = rng.choice(tuple(_IF_FOCUS_ACTIONS))
+
+    city_idx = _IF_CITIES.index(raw_city)
+    if topic.topic_id == "ferry_etiquette" and raw_city not in _IF_COASTAL_CITIES:
+        city = _IF_COASTAL_CITIES[city_idx % len(_IF_COASTAL_CITIES)]
+    elif topic.topic_id == "winter_trail" and raw_city not in _IF_WINTER_CITIES:
+        city = _IF_WINTER_CITIES[city_idx % len(_IF_WINTER_CITIES)]
+    else:
+        city = raw_city
+
+    if org in _IF_COASTAL_ORGS and city not in _IF_COASTAL_CITIES:
+        org = _IF_INLAND_ORGS[(city_idx + _IF_ORGS.index(org)) % len(_IF_INLAND_ORGS)]
+
+    destination = (
+        _IF_COASTAL_DESTINATIONS[(city_idx + _IF_ORGS.index(org)) % len(_IF_COASTAL_DESTINATIONS)]
+        if topic.topic_id == "tidepool_notes" and city not in _IF_COASTAL_CITIES
+        else None
+    )
+    if not topic.supports_daily_routine and focus == "daily routines":
+        remap_idx = (city_idx + _IF_ORGS.index(org)) % len(_IF_NON_DAILY_FOCUSES)
+        focus = _IF_NON_DAILY_FOCUSES[remap_idx]
     return _IFContext(
-        org=rng.choice(_IF_ORGS),
-        city=rng.choice(_IF_CITIES),
-        audience=rng.choice(_IF_AUDIENCES),
-        season=rng.choice(("winter preparation", "midwinter") if topic.topic_id == "winter_trail" else _IF_SEASONS),
-        framing=rng.choice(_IF_FRAMINGS),
-        focus=rng.choice(tuple(_IF_FOCUS_ACTIONS)),
+        org=org,
+        city=city,
+        audience=audience,
+        season=season,
+        framing=framing,
+        focus=focus,
+        destination=destination,
     )
 
 
 def _if_action(topic: _IFTopic, ctx: _IFContext, *, alternate: bool = False) -> str:
-    """Give an actionable response to the requested focus even in a one-sentence answer."""
-    return _IF_FOCUS_ACTIONS[ctx.focus][int(alternate)].format(problem=topic.problem, correction=topic.correction)
+    """Give an actionable response aligned with the reader role and work stage."""
+    idx = int(alternate)
+    if ctx.focus == "seasonal handoffs" and ctx.audience in _IF_INCOMING_AUDIENCES:
+        tmpl = _IF_INCOMING_HANDOFF_ACTIONS[idx]
+    elif ctx.focus == "incident reporting" and ctx.audience == "shift leads":
+        tmpl = (
+            "If {problem} then {correction} and record the incident in the shift log.",
+            "Notify the site supervisor and {correction} whenever {problem}.",
+        )[idx]
+    elif ctx.focus == "incident reporting" and ctx.audience == "weekend coordinators":
+        tmpl = (
+            "If {problem} then {correction} and log the incident with the shift lead.",
+            "Notify the site supervisor and {correction} whenever {problem}.",
+        )[idx]
+    elif ctx.focus == "team coordination" and ctx.audience == "shift leads":
+        tmpl = (
+            "Assign one person to check whether {problem} and another to {correction} if needed.",
+            "Alert the team and delegate someone to {correction} if {problem}.",
+        )[idx]
+    elif ctx.focus == "preventive checks" and topic.stage_phrase is not None:
+        stage_cap = topic.stage_phrase[0].upper() + topic.stage_phrase[1:]
+        tmpl = (
+            f"{stage_cap} check whether {{problem}} and if so {{correction}}.",
+            f"Make it a standing rule {topic.stage_phrase} to {{correction}} if {{problem}}.",
+        )[idx]
+    else:
+        tmpl = _IF_FOCUS_ACTIONS[ctx.focus][idx]
+    return tmpl.format(problem=topic.problem, correction=topic.correction)
 
 
 def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
@@ -5105,16 +5414,27 @@ def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) ->
         body_pool[0] = "Mix on Saturday once the starter is active and shape the dough after bulk fermentation."
         body_pool[1] = "Proof the shaped loaf in the refrigerator overnight and bake on Sunday morning."
     elif ctx.focus == "seasonal handoffs":
-        body_pool[0] = f"Give the incoming team at {ctx.org} a dated list of unfinished tasks and their owners."
+        if ctx.audience in _IF_INCOMING_AUDIENCES:
+            body_pool[0] = (
+                f"Review the dated list of unfinished tasks and their owners from the outgoing team at {ctx.org}."
+            )
+        else:
+            body_pool[0] = f"Give the incoming team at {ctx.org} a dated list of unfinished tasks and their owners."
     return [_if_action(topic, ctx), *body_pool]
 
 
 def _if_topic_placeholders(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
     """Start the fillable template with a concrete check and an accountable lead."""
+    trip_loc = f"to {ctx.destination} " if ctx.destination is not None else ""
+    checklist_line = (
+        f"Review onboarding guidance on {topic.subject} {trip_loc}using checklist edition [guide_rev]."
+        if ctx.audience in _IF_INCOMING_AUDIENCES
+        else f"Share checklist edition [guide_rev] covering {topic.subject} {trip_loc}with {ctx.org} teammates."
+    )
     extras = [
-        f"Coordinate {ctx.season} plans for the {topic.noun_phrase} at {ctx.org} with [lead_contact].",
+        f"Coordinate {ctx.season} plans for the {topic.noun_phrase} {trip_loc}with {ctx.org} ({ctx.city}) via [lead_contact].",
         f"File {ctx.city} audit logs covering {ctx.focus} for the {topic.noun_phrase} under [record_id].",
-        f"Brief {ctx.audience} on {topic.subject} using checklist edition [guide_rev].",
+        checklist_line,
         f"Confirm seasonal inventory counts for the {topic.noun_phrase} ahead of [cutoff_date].",
         f"Send follow up reports on {ctx.focus} for {ctx.org} directly to [team_inbox].",
     ]
@@ -5140,44 +5460,47 @@ def _if_prompt_opening(
         adj = "clear" if tier == "short" else "well-organized"
     article = "an" if adj[0] in "aeiou" else "a"
     when = f"the {ctx.season}" if "quarter" in ctx.season or ctx.season.endswith(("opening", "transition")) else ctx.season
+    subject = f"a trip to {ctx.destination} for {topic.subject}" if ctx.destination is not None else topic.subject
+    org_prep = "from" if ctx.destination is not None else "at"
     tpl = rng.randrange(8)
     if tpl == 0:
         return (
-            f"Write {article} {adj} {ctx.framing} on {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
+            f"Write {article} {adj} {ctx.framing} on {subject} for {ctx.audience} {org_prep} {ctx.org} in {ctx.city} "
             f"ahead of {when}. Include a tip on {ctx.focus}."
         )
     if tpl == 1:
         return (
-            f"Prepare {article} {adj} {ctx.framing} covering {topic.subject} tailored to {ctx.audience} with {ctx.org} "
+            f"Prepare {article} {adj} {ctx.framing} covering {subject} tailored to {ctx.audience} with {ctx.org} "
             f"({ctx.city}, {when}). Include advice on {ctx.focus}."
         )
     if tpl == 2:
         return (
-            f"Draft {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} in {ctx.city} about "
-            f"{topic.subject} during {when}. Include a practical example of {ctx.focus}."
+            f"Draft {article} {adj} {ctx.framing} for {ctx.audience} {org_prep} {ctx.org} in {ctx.city} about "
+            f"{subject} during {when}. Include a practical example of {ctx.focus}."
         )
     if tpl == 3:
         return (
-            f"Create {article} {adj} {ctx.framing} about {topic.subject} aimed at {ctx.audience} supporting {ctx.org} "
+            f"Create {article} {adj} {ctx.framing} about {subject} aimed at {ctx.audience} supporting {ctx.org} "
             f"in {ctx.city} for {when}. Give a tip on {ctx.focus}."
         )
     if tpl == 4:
         return (
-            f"For {ctx.org} ({ctx.city}), compose {article} {adj} {ctx.framing} guiding {ctx.audience} on {topic.subject} "
+            f"For {ctx.org} ({ctx.city}), compose {article} {adj} {ctx.framing} guiding {ctx.audience} on {subject} "
             f"during {when}. Include a recommendation for {ctx.focus}."
         )
     if tpl == 5:
         return (
-            f"As {when} approaches in {ctx.city}, write {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
-            f"about {topic.subject}. Include a specific tip on {ctx.focus}."
+            f"As {when} approaches in {ctx.city}, write {article} {adj} {ctx.framing} for {ctx.audience} {org_prep} {ctx.org} "
+            f"about {subject}. Include a specific tip on {ctx.focus}."
         )
     if tpl == 6:
+        org_loc = f"organized by {ctx.org} in {ctx.city}" if ctx.destination is not None else f"at {ctx.org} in {ctx.city}"
         return (
-            f"Outline {article} {adj} {ctx.framing} about {topic.subject} at {ctx.org} in {ctx.city}, "
+            f"Outline {article} {adj} {ctx.framing} about {subject} {org_loc}, "
             f"written for {ctx.audience} during {when}. Include guidance on {ctx.focus}."
         )
     return (
-        f"Produce {article} {adj} {ctx.framing} about {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
+        f"Produce {article} {adj} {ctx.framing} about {subject} for {ctx.audience} {org_prep} {ctx.org} in {ctx.city} "
         f"during {when}. Give a concrete suggestion for {ctx.focus}."
     )
 
@@ -5225,12 +5548,13 @@ def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
     allow_sent_bound: bool = False,
     allow_letter_freq: bool = False,
     allow_highlights: bool = False,
+    key_phrases: Sequence[str] = (),
 ) -> str:
     """Attach 1-2 compatible secondary constraints safely (text mutations before observational counts)."""
     pool: list[str] = []
     if allow_no_comma:
         pool.append("no_comma")
-    if allow_highlights:
+    if allow_highlights and key_phrases:
         pool.append("highlights")
     if allow_forb:
         pool.append("forb")
@@ -5261,13 +5585,19 @@ def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
         )
         checks.append(("punctuation:no_comma", {}))
     if "highlights" in chosen:
-        # Highlight 2 distinct mid-sentence words (never at start of a line so bullet regex is unaffected).
-        cand_words = _pick_present_keywords(out, rng, 6)
+        # Highlight up to 2 curated domain key phrases mid-sentence (never generic verbs or half-compounds).
+        cand_phrases = list(key_phrases)
+        rng.shuffle(cand_phrases)
         hl_done = 0
-        for cw in cand_words:
+        for phrase in cand_phrases:
             if hl_done >= 2:
                 break
-            patched, n_sub = re.subn(rf"(?<= )({re.escape(cw)})(?= )", r"*\1*", out, count=1)
+            patched, n_sub = re.subn(
+                rf"(?<= )({re.escape(phrase)})(?= |[.,;:])",
+                r"*\1*",
+                out,
+                count=1,
+            )
             if n_sub == 1:
                 out = patched
                 hl_done += 1
@@ -5469,6 +5799,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     allow_word_bound=True,
                     allow_letter_freq=True,
                     allow_highlights=True,
+                    key_phrases=topic.key_phrases,
                 )
             prompt = " ".join(instructions)
             canon = _finalize_if_canon(cat, "div", topic.topic_id, tier, prompt)
@@ -5523,6 +5854,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     allow_word_bound=True,
                     allow_sent_bound=True,
                     allow_highlights=True,
+                    key_phrases=topic.key_phrases,
                 )
             kws = _pick_present_keywords(response, rng, rng.randint(2, 4))
             kws_txt = ", ".join(f'"{w}"' for w in kws)
@@ -5539,6 +5871,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     allow_word_bound=True,
                     allow_sent_bound=True,
                     allow_highlights=True,
+                    key_phrases=topic.key_phrases,
                 )
             forb = _pick_absent_forbidden(response, rng, rng.randint(2, 4))
             forb_txt = ", ".join(f'"{w}"' for w in forb)
@@ -5672,7 +6005,11 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             use_bullets = add_combo and rng.random() < 0.6
             if use_bullets:
                 b_mark = rng.choice(("* ", "- "))
-                intro = f"Reusable checklist for the {topic.noun_phrase} at {ctx.org} ({ctx.city}):"
+                intro = (
+                    f"Reusable checklist for the {ctx.destination} {topic.noun_phrase} with {ctx.org} ({ctx.city}):"
+                    if ctx.destination is not None
+                    else f"Reusable checklist for the {topic.noun_phrase} at {ctx.org} ({ctx.city}):"
+                )
                 n_bul = len(chosen_ph)
                 if extra_sents:
                     # Pair placeholder bullets with concise same-topic guidance sentences per bullet so exact bullet count matches!
@@ -5711,7 +6048,11 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
 
         # Exact markdown bullet list (`detectable_format:number_bullet_lists`).
         b_mark = rng.choice(("* ", "- "))
-        intro = f"Operational checklist for {topic.subject} at {ctx.org} in {ctx.city}:"
+        intro = (
+            f"Operational checklist for a trip to {ctx.destination} ({topic.subject}) with {ctx.org} from {ctx.city}:"
+            if ctx.destination is not None
+            else f"Operational checklist for {topic.subject} at {ctx.org} in {ctx.city}:"
+        )
         if tier == "short":
             n_bul = rng.randint(3, 6)
             use_ph = add_combo and rng.random() < 0.5
@@ -5795,6 +6136,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     checks,
                     allow_highlights=True,
                     allow_letter_freq=True,
+                    key_phrases=topic.key_phrases,
                 )
             wc = len(WORD_RE.findall(response))
             sc = count_sentences(response)
@@ -5828,6 +6170,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                 allow_word_bound=True,
                 allow_highlights=True,
                 allow_letter_freq=True,
+                key_phrases=topic.key_phrases,
             )
         sc = count_sentences(response)
         if tier != "short" or rng.random() < 0.55:
@@ -5852,6 +6195,8 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
         payload: dict[str, JsonValue] = dict(topic.json_fields)
         payload["organization"] = ctx.org
         payload["city"] = ctx.city
+        if ctx.destination is not None:
+            payload["coastal_destination"] = ctx.destination
         payload["audience"] = ctx.audience
         payload["season"] = ctx.season
         payload["focus"] = ctx.focus
@@ -5970,7 +6315,11 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
     else:
         ps_mark = rng.choice(_IF_POSTSCRIPT_MARKERS)
         ps_prefix = "P.P.S." if ps_mark == "P.P.S" else ps_mark
-        ps_line = f"{ps_prefix} Share any {ctx.season} feedback on the {topic.noun_phrase} with {ctx.org} in {ctx.city}."
+        ps_line = (
+            f"{ps_prefix} Share any {ctx.season} feedback on the {ctx.destination} {topic.noun_phrase} with {ctx.org} in {ctx.city}."
+            if ctx.destination is not None
+            else f"{ps_prefix} Share any {ctx.season} feedback on the {topic.noun_phrase} with {ctx.org} in {ctx.city}."
+        )
         response = f"<<{title_txt}>>\n\n{' '.join(chosen_s)}\n\n{ps_line}"
         instructions.append(
             f"{opening} Include a title enclosed in double angle brackets `<<...>>` and finish with a postscript "
@@ -5987,6 +6336,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             allow_word_bound=True,
             allow_letter_freq=True,
             allow_highlights=True,
+            key_phrases=topic.key_phrases,
         )
     prompt = " ".join(instructions)
     canon = _finalize_if_canon(cat, "struct", topic.topic_id, tier, prompt)

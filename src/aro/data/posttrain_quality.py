@@ -144,7 +144,7 @@ _YEAR_BOUND_PROMPT = re.compile(r"\b(?:after|before|since|post-|pre-)\s*((?:19|2
 _DECADE_PROMPT = re.compile(r"\b(?:from|in)\s+the\s+(?:(19)?([2-9]0)s)\b", re.IGNORECASE)
 _RELATIVE_YEAR_PROMPT = re.compile(r"\b(?:this year|current year|last year)\b", re.IGNORECASE)
 _PREFIX_TITLE_PROMPT = re.compile(r"\b(?:starting|starts|begin(?:s|ning)?)\s+with\b", re.IGNORECASE)
-_ROUNDED_EXACT_EQ = re.compile(r"=\s*-?\d+\.\d{5,}[1-9]")
+_ROOT_EQUALITY = re.compile(r"\\sqrt\{(\d{1,12})\}\s*=\s*(-?\d{1,12})\.(\d{1,32})(?!\d|\.\.|…)")
 
 # Content-only exclusions from blind and diagnostic reviews, keyed to the full example, never a
 # row offset or prompt. Changes to an answer or its context get a fresh review.
@@ -831,6 +831,11 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
 def _has_bool_as_int_validation(prompt: str, code: str, tree: ast.Module) -> bool:
     if "isinstance(" not in code:
         return False
+    if re.search(
+        r"\b(?:including|include|accept|allow|keep) (?:python )?bool(?:ean)?s?\b",
+        prompt, re.IGNORECASE,
+    ) and not re.search(r"\b(?:do not|don't|cannot|never|exclude|reject)\b[^.?!\n]{0,30}\bbool", prompt, re.IGNORECASE):
+        return False
     if re.search(r"isinstance\s*\([^)]*,\s*bool\s*\)|type\s*\([^)]+\)\s*(?:is|==)\s*int|\bis(?: not)? bool\b", code):
         return False
     has_int_isinstance = False
@@ -872,6 +877,15 @@ def _has_quadratic_string_concat(prompt: str, tree: ast.Module) -> bool:
         return False
     for node in ast.walk(tree):
         if isinstance(node, (ast.For, ast.While)):
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.iter, ast.Call)
+                and isinstance(node.iter.func, ast.Name)
+                and node.iter.func.id == "range"
+                and all(isinstance(arg, ast.Constant) and type(arg.value) is int for arg in node.iter.args)
+            ):
+                # Fixed trip counts do not grow with the input. Nested loops are checked separately.
+                continue
             for sub in ast.walk(node):
                 if (
                     isinstance(sub, ast.AugAssign)
@@ -1262,7 +1276,21 @@ def _hermes_issue(conv: ChatConversation) -> str | None:  # noqa: PLR0912
     return None
 
 
+_UNRESOLVED_SEARCH_LINK = re.compile(
+    r"\]\(\s*<?(?:"
+    + r"(?:[a-z0-9-]+\.)+(?:com|net|org|gov|edu|io|co|ai|example)(?:[/:?#][^\s>)]*)?"
+    + r"|image\d+\.(?:jpe?g|png|gif|webp)"
+    + r")>?(?=\s|\))",
+)
+
+
 def _hermes_answer_issue(prompt: str, titles: set[str], answer: str) -> str | None:
+    # This chat has no base URL or file attachments. Even an exact copy of
+    # a simulated search result can become a broken relative Markdown link.
+    if _UNRESOLVED_SEARCH_LINK.search(answer) and not re.search(
+        r"\b(?:relative (?:links?|paths?|urls?)|file ?names?)\b", prompt,
+    ):
+        return "tool_unresolved_search_link"
     if any(re.search(rf"\bstarring {re.escape(title)}\b", answer) for title in titles):
         return "tool_actor_as_title"
     if "{" not in answer and re.search(
@@ -1343,12 +1371,19 @@ def _math_issue(prompt: str, answer: str) -> str | None:
         return "math_missing_figure"
     if has_inexact_division(prompt, answer):
         return "inexact_division"
-    if _ROUNDED_EXACT_EQ.search(answer) and not re.search(
+    # A long decimal alone is no evidence of rounding. Check the asserted
+    # equality exactly, as for division, without evaluating arbitrary math.
+    if not re.search(
         r"\b(?:round\w*|decimal|nearest|approximat\w*)\b",
         prompt,
         re.IGNORECASE,
     ):
-        return "math_false_exact_decimal"
+        for match in _ROOT_EQUALITY.finditer(answer):
+            if answer[match.end():].lstrip().startswith(("+", "-", "*", "/", "\\times", "\\cdot")):
+                continue
+            value = int(match[2] + match[3])
+            if value < 0 or value * value != int(match[1]) * 10 ** (2 * len(match[3])):
+                return "math_false_exact_decimal"
     return _math_assumption_issue(prompt, answer)
 
 
@@ -1430,7 +1465,9 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
         return issue
     if source == "smoltalk2_magpie" and (issue := _magpie_issue(conv)):
         return issue
-    if source in {"smoltalk2_system_think", "smoltalk2_systemchats_nothink", "smoltalk2_everyday"} and (issue := _dialogue_issue(conv, system)):
+    if source in {
+        "smoltalk2_system_think", "smoltalk2_systemchats_nothink", "smoltalk2_everyday", "no_robots", "tulu3_wildchat", "tulu3_oasst1", "helpsteer2",
+    } and (issue := _dialogue_issue(conv, system)):
         return issue
     if source == "smoltalk2_hermes" and (issue := _hermes_issue(conv)):
         return issue
@@ -1458,7 +1495,7 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
                 if turn_idx + 1 < len(conv.turns) and conv.turns[turn_idx + 1].role == "assistant"
                 else None
             )
-            if source in {"smoltalk2_magpie", "ultrachat_200k", "tulu3_wildchat", "oasst2_en_top", "smoltalk2_openhermes"} and _merged_user_answer(
+            if source in {"smoltalk2_magpie", "ultrachat_200k", "tulu3_wildchat", "tulu3_oasst1", "oasst2_en_top", "smoltalk2_openhermes"} and _merged_user_answer(
                 prompt,
                 next_assistant=next_asst,
             ):

@@ -12,8 +12,16 @@ from typing import cast
 import pytest
 
 from aro.data.chat_format import ChatConversation, ChatTurn, render_training_record
+from aro.data.posttrain_tasks import make_compositional_chat
 from tests.tiny_tokenizer import train_tiny_tokenizer
-from tools.recover_sft import Manifest, Preview, checked, recover, selections
+from tools.recover_sft import (
+    Manifest,
+    Preview,
+    checked,
+    recover,
+    recover_generated,
+    selections,
+)
 
 
 def _sha(raw: bytes) -> str:
@@ -192,6 +200,43 @@ def test_recover_inputs_only(tmp_path: Path) -> None:
     }
 
 
+def test_replay_generated_without_a_mirror(tmp_path: Path) -> None:
+    tok = train_tiny_tokenizer(["supply", "request"])
+    token_data = tok.to_str().encode()
+    _ = _put(tmp_path / "tokenizer.json.gz", gzip.compress(token_data))
+    task = make_compositional_chat(16)
+    conversation = task.reference_conversation
+    assert conversation is not None
+    rendered = render_training_record(tok, conversation)
+    ids = rendered.record.body_ids
+    mask = bytes(rendered.assistant_action_mask)
+    wire = _sha(struct.pack(f"<{len(ids)}H", *ids) + mask)
+    n = sum(mask)
+    prompt = " ".join(" ".join(t.content for t in conversation.turns if t.role == "user").lower().split())
+    ordered = _line(["local_chat", task.task_id, n, wire, _sha(prompt.encode()), task.group_id])
+    row = _line({
+        "id": task.task_id, "source": "local_chat", "domain": "chat", "scored_tokens": n,
+        "messages": [{"role": t.role, "content": t.content} for t in conversation.turns],
+    })
+    order = gzip.compress(f"local_chat\t16\tchat\t{task.task_id}\t{n}\tcomp_chat\t0\n".encode())
+    proof: dict[str, object] = {
+        "records": 1, "scored": n,
+        "generated_order_sha256": _put(tmp_path / "generated_order.tsv.gz", order),
+        "rendered": {
+            "tokenizer_sha256": _sha(token_data), "wire_sha256": _sha(bytes.fromhex(wire)),
+            "input_sha256": _sha(row), "order_sha256": _sha(ordered),
+        },
+    }
+    _ = _put(tmp_path / "template_checks.json", _line(proof))
+    recover_generated(tmp_path, tmp_path / "rebuilt")
+    assert (tmp_path / "rebuilt/train.jsonl").read_bytes() == row
+    assert (tmp_path / "rebuilt/ordered.jsonl").read_bytes() == ordered
+    _ = _put(tmp_path / "template_checks.json", _line({**proof, "scored": n + 1}))
+    with pytest.raises(ValueError, match="Generated count"):
+        recover_generated(tmp_path, tmp_path / "wrong")
+    assert not (tmp_path / "wrong").exists()
+
+
 @pytest.mark.parametrize(
     ("old", "new"),
     [
@@ -307,3 +352,10 @@ def test_real_bundle_integrity() -> None:
     with gzip.open(bundle / "order.tsv.gz", "rt", encoding="ascii") as stream:
         scores = [int(row.split("\t")[4]) for row in stream]
     assert (len(scores), sum(scores)) == (meta["preview_rows"], meta["preview_scored"])
+    proof = cast("dict[str, object]", json.loads((bundle / "template_checks.json").read_bytes()))
+    order = checked(bundle / "generated_order.tsv.gz", str(proof["generated_order_sha256"]))
+    with gzip.open(order, "rt", encoding="ascii") as stream:
+        local = [row.split("\t") for row in stream]
+    assert all(row[0].startswith("local_") for row in local)
+    assert len(local) == proof["records"]
+    assert sum(int(row[4]) for row in local) == proof["scored"]

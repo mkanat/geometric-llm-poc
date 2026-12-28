@@ -16,6 +16,7 @@ import re
 import shutil
 import tempfile
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -23,7 +24,7 @@ from aro.data.posttrain_sources import extract_row_unit_tests
 from tools.replay_sft_preview import replay
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterator, Mapping
 
 type Row = dict[str, object]
 
@@ -40,11 +41,12 @@ class _Parquet(Protocol):
 
 class _Options(argparse.Namespace):
     bundle: Path = Path("configs/posttrain/sft_v9")
-    mirror: Path = Path()
+    mirror: Path | None = None
     out: Path = Path()
     fetch: bool = False
     inputs_only: bool = False
     with_order: bool = False
+    generated_only: bool = False
 
 
 class Shard(TypedDict):
@@ -336,6 +338,43 @@ def _audited_order(meta: Manifest) -> str:
     return orders[0]
 
 
+@contextmanager
+def _publish(output: Path) -> Generator[Path]:
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp) / "inputs"
+        stage.mkdir(mode=0o700)
+        # Publication deliberately happens only on normal exit.
+        yield stage  # noqa: RUF075
+        _ = stage.rename(output)
+
+
+def _tokenizer(bundle: Path, stage: Path, expected: str) -> Path:
+    tok = stage / "tokenizer.json"
+    with (
+        gzip.open(bundle / "tokenizer.json.gz", "rb") as source,
+        tok.open("xb") as destination,
+    ):
+        shutil.copyfileobj(source, destination)
+    return checked(tok, expected)
+
+
+def recover_generated(bundle: Path, output: Path) -> None:
+    """Replay the separately repaired local allocation. No source mirror or executions."""
+    proof = cast("dict[str, object]", json.loads((bundle / "template_checks.json").read_bytes()))
+    rendered = cast("dict[str, str]", proof["rendered"])
+    order = checked(bundle / "generated_order.tsv.gz", str(proof["generated_order_sha256"]))
+    with _publish(output) as stage:
+        tok = _tokenizer(bundle, stage, rendered["tokenizer_sha256"])
+        result = replay(stage, order, tok, set(), with_order=True)
+        if result != (proof["records"], proof["scored"], rendered["wire_sha256"]):
+            raise ValueError("Generated count, tokens or masks changed")
+        _ = checked(stage / "train.jsonl", rendered["input_sha256"])
+        _ = checked(stage / "ordered.jsonl", rendered["order_sha256"])
+
+
 def recover(  # noqa: PLR0913
     bundle: Path,
     mirror: Path,
@@ -346,27 +385,16 @@ def recover(  # noqa: PLR0913
     with_order: bool = False,
 ) -> None:
     """Publish only a complete replay into a new directory."""
-    if output.exists():
-        raise FileExistsError(output)
     meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
     if meta["schema"] != 2:
         raise ValueError("Unsupported SFT input manifest version")
     if inputs_only and with_order:
         raise ValueError("An order requires full preview recovery")
     expected_order = _audited_order(meta) if with_order else None
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        stage = Path(tmp) / "inputs"
-        stage.mkdir(mode=0o700)
+    with _publish(output) as stage:
         restore_imports(bundle, mirror, stage, meta, fetch=fetch)
         if not inputs_only:
-            tok = stage / "tokenizer.json"
-            with (
-                gzip.open(bundle / "tokenizer.json.gz", "rb") as source,
-                tok.open("xb") as destination,
-            ):
-                shutil.copyfileobj(source, destination)
-            _ = checked(tok, meta["tokenizer_sha256"])
+            tok = _tokenizer(bundle, stage, meta["tokenizer_sha256"])
             result = replay(
                 stage, bundle / "order.tsv.gz", tok, set(meta["sources"]), with_order=with_order
             )
@@ -379,14 +407,17 @@ def recover(  # noqa: PLR0913
             _ = checked(stage / "train.jsonl", meta["preview_sha256"])
             if expected_order is not None:
                 _ = checked(stage / "ordered.jsonl", expected_order)
-        _ = stage.rename(output)
 
 
 def main() -> None:
     """Restore locally or fetch missing pinned shards on explicit request."""
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--bundle", type=Path, default=_Options.bundle)
-    _ = parser.add_argument("--mirror", type=Path, required=True)
+    _ = parser.add_argument("--mirror", type=Path)
+    _ = parser.add_argument(
+        "--generated-only", action="store_true",
+        help="Restore the repaired template diagnostic and order without any imported sources",
+    )
     _ = parser.add_argument("--out", type=Path, required=True)
     _ = parser.add_argument("--fetch", action="store_true")
     _ = parser.add_argument(
@@ -400,6 +431,13 @@ def main() -> None:
         help="Restore only the curated source files and data.json",
     )
     args = parser.parse_args(namespace=_Options())
+    if args.generated_only:
+        if args.fetch or args.inputs_only or args.with_order or args.mirror:
+            parser.error("Use --generated-only with just --out and optionally --bundle")
+        recover_generated(args.bundle, args.out)
+        return
+    if args.mirror is None:
+        parser.error("--mirror is required to recover imported examples")
     recover(
         args.bundle,
         args.mirror,

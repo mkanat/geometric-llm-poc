@@ -298,6 +298,17 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_chat_contracts",
+    size = "small",
+    srcs = ["test_posttrain_chat_contracts.py"],
+    deps = [
+        ":sft_chat",
+        "//src/aro/data:posttrain_tasks",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_cli",
     size = "small",
     srcs = ["test_posttrain_cli.py"],
@@ -386,6 +397,19 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_generated_actions",
+    size = "small",
+    srcs = ["test_posttrain_generated_actions.py"],
+    deps = [
+        ":sft_actions",
+        ":tiny_tokenizer",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_tasks",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_losses",
     size = "small",
     srcs = ["test_posttrain_losses.py"],
@@ -395,6 +419,16 @@ py_test(
         "//src/aro/train:posttrain_losses",
         "@pypi//pytest",
         "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_math_traces",
+    size = "small",
+    srcs = ["test_posttrain_math_traces.py"],
+    deps = [
+        ":sft_math",
+        "//src/aro/data:posttrain_tasks",
     ],
 )
 
@@ -426,6 +460,19 @@ py_test(
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_public_eval",
         "//src/aro/train:posttrain_sandbox",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_python_checks",
+    size = "small",
+    srcs = ["test_posttrain_python_checks.py"],
+    deps = [
+        "//src/aro/data:posttrain_contract_probes",
+        "//src/aro/data:posttrain_python_checks",
+        "//src/aro/data:posttrain_python_probes",
+        "//src/aro/data:posttrain_tasks",
         "@pypi//pytest",
     ],
 )
@@ -507,6 +554,16 @@ py_test(
         "//src/aro/data:posttrain_tasks",
         "//src/aro/train:posttrain_child",
         "//src/aro/train:posttrain_sandbox",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_template_splits",
+    size = "small",
+    srcs = ["test_posttrain_template_splits.py"],
+    deps = [
+        "//src/aro/data:posttrain_tasks",
         "@pypi//pytest",
     ],
 )
@@ -598,6 +655,7 @@ py_test(
     deps = [
         ":tiny_tokenizer",
         "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_tasks",
         "//tools:recover_sft",
         "@pypi//pytest",
     ],
@@ -643,6 +701,20 @@ py_test(
         "@pypi//pytest",
         "@pypi//tokenizers",
         "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_sft_template_census",
+    size = "small",
+    srcs = ["test_sft_template_census.py"],
+    data = ["//configs/posttrain:sft_v9"],
+    deps = [
+        ":sft_template_census",
+        ":tiny_tokenizer",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_tasks",
+        "@pypi//pytest",
     ],
 )
 
@@ -818,18 +890,23 @@ pyright_test(
         ":test_observer_index",
         ":test_packed_eod",
         ":test_phase3_core",
+        ":test_posttrain_chat_contracts",
         ":test_posttrain_cli",
         ":test_posttrain_config",
         ":test_posttrain_data",
         ":test_posttrain_eval",
+        ":test_posttrain_generated_actions",
         ":test_posttrain_losses",
+        ":test_posttrain_math_traces",
         ":test_posttrain_preferences",
         ":test_posttrain_public_eval",
+        ":test_posttrain_python_checks",
         ":test_posttrain_quality",
         ":test_posttrain_rewards",
         ":test_posttrain_rollouts",
         ":test_posttrain_runner",
         ":test_posttrain_sandbox",
+        ":test_posttrain_template_splits",
         ":test_posttrain_worker",
         ":test_public_eval",
         ":test_rational_ffn_gate",
@@ -838,6 +915,7 @@ pyright_test(
         ":test_review_sft",
         ":test_scaling_corpus",
         ":test_scaling_runner",
+        ":test_sft_template_census",
         ":test_sota_corpus",
         ":test_spec_parsing",
         ":test_subquad_ruler",

@@ -25,6 +25,7 @@ filegroup(
     srcs = [
         "sft_v9/audit.tsv.gz",
         "sft_v9/data.json",
+        "sft_v9/generated_order.tsv.gz",
         "sft_v9/holds.tsv.gz",
         "sft_v9/manifest.json",
         "sft_v9/order.tsv.gz",

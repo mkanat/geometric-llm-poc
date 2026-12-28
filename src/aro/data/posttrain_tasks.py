@@ -422,10 +422,14 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             canon = f"math1:{lo_f}:{hi_f}:{c}"
             if _split_bucket(canon) == split:
                 break
+        else:
+            raise RuntimeError(f"No level 1 math problem routed to {split} for seed={seed}")
         prod = a * b
         ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
         think_body = f"{render_mul_steps(a, b)}\n{render_sub_steps(prod, c)}"
+        if request_think:
+            think_body += f"\nVerify by reversing both operations. {ans} + {c} = {prod} and {prod} / {a} = {b}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
@@ -438,7 +442,8 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         for attempt in range(256):
             n1, d1 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
             n2, d2 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
-            raw_num, raw_den = n1 * d2 + n2 * d1, d1 * d2
+            # Balance the reduction the student actually sees in the trace.
+            raw_num, raw_den = (n1 + n2, d1) if d1 == d2 else (n1 * d2 + n2 * d1, d1 * d2)
             is_red = math.gcd(raw_num, raw_den) > 1
             if want_reducible is not None and attempt < 192 and is_red != want_reducible:
                 continue
@@ -448,6 +453,8 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             canon = f"math2:{p1.numerator}/{p1.denominator}+{p2.numerator}/{p2.denominator}"
             if _split_bucket(canon) == split:
                 break
+        else:
+            raise RuntimeError(f"No level 2 math problem routed to {split} for seed={seed}")
         frac = f1 + f2
         prompt = f"Express {n1}/{d1} + {n2}/{d2} as a reduced fraction or integer.{think_instr}"
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
@@ -479,6 +486,11 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
                 f"Fraction: {num}/{den}\n"
                 f"{render_reduce_fraction_steps(num, den)}"
             )
+        if request_think:
+            think_body += (
+                f"\nVerify by multiplying both sides by {d1 * d2}. "
+                f"{n1} * {d2} + {n2} * {d1} = {n1 * d2 + n2 * d1} = ({answer_str}) * {d1 * d2}."
+            )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
     else:
@@ -492,6 +504,8 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             canon = f"math3:{a // g_lin}:{b // g_lin}:{x}"
             if _split_bucket(canon) == split:
                 break
+        else:
+            raise RuntimeError(f"No level 3 math problem routed to {split} for seed={seed}")
         rhs = a * x + b
         sign = f"+ {b}" if b >= 0 else f"- {abs(b)}"
         prompt = f"Solve for x: {a}x {sign} = {rhs}.{think_instr}"
@@ -631,8 +645,8 @@ def _sample_primitive_div_reduce(rng: random.Random) -> tuple[str, str, str, str
         r = rng.randint(1, d - 1)
         a = d * q + r
         ask_rem = bool(rng.getrandbits(1))
-        kind = "rem" if ask_rem else "quot"
-        canon = f"prim_div_qr:{kind}:{a}:{d}"
+        # Both answers occur in either long-division demonstration.
+        canon = f"prim_div_qr:{a}:{d}"
         if ask_rem:
             prompt = f"What is the remainder when {a} is divided by {d}? Write the final answer inside \\boxed{{...}}."
             ans = str(r)
@@ -683,7 +697,8 @@ def _sample_primitive_compare(rng: random.Random) -> tuple[str, str, str, str]:
     rel = rng.choice(("<=", "<=", ">", "=="))
     ok = (a <= b) if rel == "<=" else ((a > b) if rel == ">" else (a == b))
     ans = "true" if ok else "false"
-    canon = f"prim_cmp:{rel}:{a}:{b}"
+    # The trace reveals the full order, even for a single Boolean question.
+    canon = f"prim_cmp:{min(a, b)}:{max(a, b)}"
     prompt = f"Is {a} {rel} {b}? Answer true or false inside \\boxed{{...}}."
     trace = f"{render_cmp_steps(a, b)}\nTherefore {a} {rel} {b} is {ans}."
     return prompt, trace, ans, canon
@@ -717,6 +732,8 @@ def make_primitive_math(
             answer_format = "boolean"
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No primitive calculation routed to {split} for seed={seed}")
 
     final_line = (
         f"The answer is \\boxed{{{answer_str}}}."
@@ -752,6 +769,12 @@ def _wp_step(label: str, unit: str, body: str) -> str:
     return f"{label} ({unit}):\n{body}"
 
 
+def _product_key(*pairs: tuple[int, int]) -> str:
+    """Keep commutative products and reordering of whole terms in the same split."""
+    terms = sorted((min(a, b), max(a, b)) for a, b in pairs)
+    return ":".join(str(factor) for term in terms for factor in term)
+
+
 def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
     fam: int,
     rng: random.Random,
@@ -767,11 +790,12 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         per_box = rng.randint(3, hi_small)
         total = boxes * per_box
         sold = rng.randint(5, max(6, total - 4))
+        rem = total - sold
+        # Asking for sales or the remainder reveals the same partition.
+        canon = f"wp0:{_product_key((boxes, per_box))}:{min(sold, rem)}"
         ask_sold = bool(rng.getrandbits(1))
         if ask_sold:
-            rem = total - sold
             ans = sold
-            canon = f"wp0:sold:{boxes}:{per_box}:{rem}"
             prompt = (
                 f"After selling some {item}, a store has {rem} {item} left from {boxes} full boxes of {per_box} {item} each. "
                 + f"How many {item} were sold? Write the final answer inside \\boxed{{...}}."
@@ -786,8 +810,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
                 )
             )
         else:
-            ans = total - sold
-            canon = f"wp0:rem:{boxes}:{per_box}:{sold}"
+            ans = rem
             prompt = (
                 f"A store has {boxes} boxes with {per_box} {item} each. "
                 + f"It sells {sold} {item}. How many {item} remain? "
@@ -813,7 +836,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         spent = c1 + c2
         paid = ((spent // 10) + rng.randint(1, 5)) * 10
         ans = paid - spent
-        canon = f"wp1:{q1}:{p1}:{q2}:{p2}:{paid}"
+        canon = f"wp1:{_product_key((q1, p1), (q2, p2))}:{paid}"
         prompt = (
             f"{name} buys {q1} notebooks at ${p1} each and {q2} pens at ${p2} each. "
             + f"{name} pays with ${paid}. How many dollars in change does {name} receive? "
@@ -839,7 +862,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         h2 = rng.randint(2, 6)
         p1_v, p2_v = r1 * h1, r2 * h2
         ans = p1_v + p2_v
-        canon = f"wp2:{r1}:{h1}:{r2}:{h2}"
+        canon = f"wp2:{_product_key((r1, h1), (r2, h2))}"
         prompt = (
             f"A workshop makes {r1} parts per hour for {h1} hours, then makes {r2} parts per hour for {h2} hours. "
             + "How many parts does it make in total? Write the final answer inside \\boxed{...}."
@@ -866,7 +889,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         baked = batches * per_tray
         rem = baked - kept
         ans = rem // box_size
-        canon = f"wp3:{batches}:{per_tray}:{kept}:{box_size}"
+        canon = f"wp3:{_product_key((batches, per_tray))}:{kept}:{box_size}"
         prompt = (
             f"A bakery bakes {batches} trays of {per_tray} muffins, sets aside {kept} muffins, "
             + f"and packs the rest into boxes of {box_size}. How many full boxes can it pack? "
@@ -893,7 +916,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         short = rng.randint(10, 75)
         goal = saved + short
         ans = short
-        canon = f"wp4:{weekly}:{weeks}:{bonus}:{goal}"
+        canon = f"wp4:{_product_key((weekly, weeks))}:{bonus}:{goal}"
         prompt = (
             f"{name} saves ${weekly} per week for {weeks} weeks and receives a ${bonus} gift. "
             + f"If the bicycle costs ${goal}, how many more dollars does {name} need? "
@@ -904,7 +927,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         )
         trace = "\n".join(
             (
-                _wp_step("Weekly savings", "dollars", render_mul_steps(weekly, weeks)),
+                _wp_step(f"Savings over {weeks} weeks", "dollars", render_mul_steps(weekly, weeks)),
                 _wp_step("Total saved", "dollars", render_add_steps(w_save, bonus)),
                 _wp_step("Still needed", "dollars", render_sub_steps(goal, saved)),
             )
@@ -1080,7 +1103,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         rem1 = total - used1
         used2 = rem1 // d2
         ans = rem1 - used2
-        canon = f"wp_frac_rem:{total}:{d1}:{d2}"
+        canon = f"wp_frac_rem:{total}:{min(d1, d2)}:{max(d1, d2)}"
         prompt = (
             f"{name} starts with {total} {item}. {name} gives away 1/{d1} of them, then uses 1/{d2} of the remaining {item}. "
             + f"How many {item} does {name} have left? Write the final answer inside \\boxed{{...}}."
@@ -1112,7 +1135,8 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         ask_change = bool(rng.getrandbits(1))
         p1_str = f"${p1_cents // 100}.{p1_cents % 100:02d}"
         p2_str = f"${p2_cents // 100}.{p2_cents % 100:02d}"
-        canon = f"wp_cents:{int(ask_change)}:{q1}:{p1_cents}:{q2}:{p2_cents}:{paid_dollars}"
+        # Both questions reveal the same total. Never split on an unseen payment.
+        canon = f"wp_cents:{_product_key((q1, p1_cents), (q2, p2_cents))}"
         if ask_change:
             ans = paid_cents - total_cents
             prompt = (
@@ -1162,6 +1186,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
             else f"{name} works from {start_h}:{start_m:02d} until {end_h}:{end_m:02d}, pausing for a {brk}-minute lunch break. "
             + f"How many minutes does {name} spend working? Write the final answer inside \\boxed{{...}}."
         )
+        prompt = "Use the twenty-four-hour clock. " + prompt
         start_h_min = start_h * 60
         end_h_min = end_h * 60
         trace = "\n".join(
@@ -1189,7 +1214,8 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         ans = (r_a * share_unit) if ask_first else (r_b * share_unit)
         target_person = name if ask_first else other_name
         target_ratio = r_a if ask_first else r_b
-        canon = f"wp_unequal:{r_a}:{r_b}:{share_unit}:{int(ask_first)}"
+        # Reordering people or scaling both ratio terms preserves the two shares.
+        canon = f"wp_unequal:{total}:{min(r_a, r_b) * share_unit}"
         prompt = (
             f"{name} and {other_name} split {total} {item} in the ratio {r_a}:{r_b}. "
             + f"How many {item} does {target_person} receive? Write the final answer inside \\boxed{{...}}."
@@ -1219,7 +1245,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
             t1 = n1 * k1
         hi_v, lo_v = (t1, t2) if t1 > t2 else (t2, t1)
         ans = hi_v - lo_v
-        canon = f"wp_cmp_gap:{min(t1, t2)}:{max(t1, t2)}:{n1}:{k1}:{n2}:{k2}"
+        canon = f"wp_cmp_gap:{_product_key((n1, k1), (n2, k2))}"
         prompt = (
             f"Team A packs {n1} crates of {k1} {item} each, while Team B packs {n2} crates of {k2} {item} each. "
             + f"How many more {item} does the larger shipment have than the smaller shipment? "
@@ -1247,7 +1273,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
     distractor_room = rng.randint(101, 499)
     base_total = rows * per_row
     ans = base_total + added
-    canon = f"wp_distract:{rows}:{per_row}:{added}"
+    canon = f"wp_distract:{_product_key((rows, per_row))}:{added}"
     prompt = (
         f"In room {distractor_room}, {name} (age {distractor_age}) arranges {rows} shelves with {per_row} {item} on each shelf "
         + f"and adds {added} extra {item} from a cart. Across the hall are {distractor_other} folders. "
@@ -1304,6 +1330,8 @@ def make_word_problem(  # noqa: PLR0914
             )
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No word problem routed to {split} for seed={seed}")
 
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(role="assistant", content=f"{think_body}\nThe answer is \\boxed{{{ans}}}.")
@@ -1699,6 +1727,8 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         canon = f"grounded:{lead}:{project}:{city_a}:{base_cost}:{units}"
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No grounded task routed to {split} for seed={seed}")
     active_cost = swap_cost if variant == "swapped" else base_cost
     # Sample foil price INDEPENDENTLY (never an offset from base_cost!) and reject accidental equality.
     foil_lo, foil_hi = (10, 140) if train_easy else (120, 1100)
@@ -1912,6 +1942,7 @@ class ToolWorldState:
     carrier_fee: int = 0
     catalog_context: str = ""
     canonical_key: str = ""
+    quote_only: bool = False
 
     def required_call_sequence(self) -> tuple[tuple[str, str, dict[str, JsonValue]], ...]:
         """Return the exact ordered `(transition_tag, tool_name, args)` chain for this world."""
@@ -1962,10 +1993,12 @@ def _world_to_task(
         tools=world.tools,
     )
     prefix_ctx = f"{world.catalog_context}\n\n" if world.catalog_context else ""
+    # The declared tools can quote and check costs. None can place an order.
+    request = "We need a quote for" if world.quote_only else "Order"
     user_turn = ChatTurn(
         role="user",
         content=(
-            f"{prefix_ctx}Order {world.quantity} units of {world.sku}. Our total budget limit is "
+            f"{prefix_ctx}{request} {world.quantity} units of {world.sku}. Our total budget limit is "
             f"{world.budget_limit} credits. Check inventory, verify warehouse availability "
             "(follow fallback warehouses if any are offline), get a shipment quote"
             f"{extra_user}, and "
@@ -2045,12 +2078,15 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
         canon = f"tool:{turns}:{sku}:{quantity}:{unit_price}:{primary}:{backup}:{handling_fee}:{ship_per_unit}"
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No tool world routed to {split} for seed={seed}")
 
     total = quantity * (unit_price + ship_per_unit) + handling_fee + tariff_fee + carrier_fee
     if split == "train" and rng.random() < 0.25:
         budget_limit = total + rng.choice((-1, 0, 1))
     else:
-        budget_limit = total + (rng.randint(10, 60) if rng.random() < 0.5 else -rng.randint(10, 40))
+        offset = rng.randint(10, 60) if rng.random() < 0.5 else -rng.randint(10, 40)
+        budget_limit = max(0, total + offset)
 
     # Optional long-context operations catalog for 4K / 8K Max tool-world training and evaluation.
     catalog_context = ""
@@ -2094,6 +2130,7 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
         carrier_fee=carrier_fee,
         catalog_context=catalog_context,
         canonical_key=canon,
+        quote_only=split == "train",
     )
 
 
@@ -3529,6 +3566,9 @@ def make_format_from_notes(seed: int, *, split: TaskSplit = "train") -> Task:  #
             f"the next update will cover the {subject}",
         ]
         selected = rng.sample(facts, n_items)
+        # Both "all N reports" and "the review" refer to the lead note.
+        if facts[1] in selected or facts[2] in selected:
+            selected = [facts[0], *[note for note in selected if note != facts[0]][:n_items - 1]]
         canon = "format_notes|" + "|".join(sorted(selected))
         if _split_bucket(canon) == split:
             break
@@ -6546,6 +6586,8 @@ def _make_workshop_brief(seed: int, split: TaskSplit) -> Task:  # noqa: PLR0912,
         constraints.append("Do not use any commas.")
         checks.append(("punctuation:no_comma", {}))
     keyword = rng.choice((weekday, town, "bring"))
+    if style == 7:
+        keyword = keyword.upper() if reply.isupper() else keyword.lower()
     constraints.append(f'Use the word "{keyword}" at least once.')
     checks.append(("keywords:existence", {"keywords": [keyword]}))
     if rng.choice((True, False)):
@@ -7041,6 +7083,23 @@ def _build_broad_code_fam17_expanded(
     return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
 
+def _first_match_solution(name: str, values: str, target: str, offset: int, missing: int) -> str:
+    hit = f"lo + {offset}" if offset else "lo"
+    return (
+        f"def {name}({values}: list[int], {target}: int) -> int:\n"
+        f"    lo, hi = 0, len({values})\n"
+        "    while lo < hi:\n"
+        "        mid = (lo + hi) // 2\n"
+        f"        if {values}[mid] < {target}:\n"
+        "            lo = mid + 1\n"
+        "        else:\n"
+        "            hi = mid\n"
+        f"    if lo < len({values}) and {values}[lo] == {target}:\n"
+        f"        return {hit}\n"
+        f"    return {missing}\n"
+    )
+
+
 def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     family: int,
     p1: int,
@@ -7449,7 +7508,7 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
     # Families 0, 4, 5, 6, 8, 9, 10, 11 already have rich simpler parameterizations in `expanded=False`.
-    return _build_broad_code_family(family, p1, p2, rng, expanded=False)
+    return _build_broad_code_family(family, p1, p2, rng, train_simple=True)
 
 
 def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
@@ -7965,7 +8024,7 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
             f"            hi = mid - 1\n"
             f"    return {not_found}\n"
         )
-        golden = wrong.replace("while lo < hi:", "while lo <= hi:")
+        golden = _first_match_solution(fn_name, arr_p, tgt_p, offset, not_found)
         idx_desc = f"`index + {offset}` of `{tgt_p}`" if offset > 0 else f"the index of `{tgt_p}`"
         prompt = (
             f"Fix the bug in the Python function below so `{fn_name}({arr_p}: list[int], {tgt_p}: int) -> int` "
@@ -7980,6 +8039,7 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
             (arr, arr[0], offset),
             (arr, arr[-1], len(arr) - 1 + offset),
             (arr, base + 4, not_found),
+            ([base - 1, base, base, base, base + 1], base, 1 + offset),
         ]
         cases = [_jcase([cast("JsonValue", a), t], e) for a, t, e in bs_cases]
         return "debugging", fn_name, prompt, golden, wrong, cases
@@ -8096,6 +8156,7 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
     rng: random.Random,
     *,
     expanded: bool = False,
+    train_simple: bool = False,
 ) -> tuple[str, str, str, str, str, list[JsonValue]]:
     """Return `(category, fn_name, prompt, golden, wrong, cases)` for one broad Python family."""
     if expanded:
@@ -8569,6 +8630,9 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             (arr, arr[-1], len(arr) - 1 + offset),
             (arr, base + 4, not_found),
         ]
+        if train_simple:
+            golden = _first_match_solution(fn_name, "nums", "target", offset, not_found)
+            bs_cases.append(([base - 1, base, base, base, base + 1], base, 1 + offset))
         cases = [_jcase([cast("JsonValue", a), t], e) for a, t, e in bs_cases]
         return "debugging", fn_name, prompt, golden, wrong, cases
 
@@ -8945,6 +9009,15 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
     return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
 
+_BROAD_CLARIFICATIONS = {
+    2: "Skip pairs with a non-string key or a non-integer value. Booleans do not count as integers.",
+    7: "Here `prev` is the entire current merged interval.",
+    10: "Use the first matching index for duplicates.",
+    11: "For fewer than two values, return the constant floor in the outer max.",
+    13: "Each pair has a string key and an integer value. Use Python string ordering for the keys.",
+}
+
+
 def make_broad_code(
     seed: int,
     *,
@@ -8978,6 +9051,10 @@ def make_broad_code(
     else:  # pragma: no cover - unreachable with 512 draws
         raise RuntimeError(f"Failed to generate broad Python code task for split={split!r}, seed={seed}")
 
+    if split == "train" and fam in _BROAD_CLARIFICATIONS:
+        # Preserve the pre-clarification split key and the frozen evaluation prompts.
+        question, fence, code = prompt.partition("\n\n```python")
+        prompt = f"{question} {_BROAD_CLARIFICATIONS[fam]}{fence}{code}"
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(role="assistant", content=f"```python\n{golden}```")
     return Task(
@@ -9061,6 +9138,8 @@ def _contract_canon(fam: int, fn_name: str, sig_args: str, prose: str) -> str:
 def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
     fam: int,
     rng: random.Random,
+    *,
+    split: TaskSplit,
 ) -> tuple[str, str, str, str, str, str, str, str, list[JsonValue], str]:
     """Build contract-code families 0..6 (multi-arg arithmetic, math, parsing, regex, running stats, window, matrix)."""
     if fam == 0:
@@ -9071,6 +9150,9 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             d2 = rng.randint(2, 19)
         d3_cand = rng.randint(3, 17)
         excl = rng.choice((0, d1 + d2, d1 * d2, d3_cand))
+        if split == "train" and excl and d1 % excl == d2 % excl == 0:
+            # Otherwise every multiple of either divisor is excluded.
+            excl = d1 * d2
         incl_hi = bool(rng.getrandbits(1))
         agg_mode = rng.choice(("count", "sum"))
         scale = 1 if agg_mode == "count" else rng.randint(1, 5)
@@ -9165,6 +9247,10 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
         m2 = min(max_val, m1 + g)
         m3 = min(max_val, m1 + 2 * g)
         raw_xs = [[], [min_val - 1, max_val + 1], [m1, m2, m3], [min_val, min_val + 1, max_val + 5]]
+        if split == "train":
+            # Show an actual aggregate and a distinct single-value result alongside the fallback.
+            single = max_val if max_val * scale_out != fallback else min_val
+            raw_xs = [[], [single], raw_xs[2], raw_xs[1], raw_xs[3]]
         cases = [_jcase([cast("JsonValue", xs)], _f1(xs)) for xs in raw_xs]
         return "math_gcd_lcm", fn_name, "import math", sig_args, "int", prose, doc, golden, cases, _contract_canon(1, fn_name, sig_args, prose)
 
@@ -9242,7 +9328,12 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             _jcase([s2], _aggregate_values(thresh + 1, thresh - 1)),
             _jcase([s3], _aggregate_values(9, -17)),
         ]
-        return "kv_string_parse", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(2, fn_name, sig_args, prose)
+        canon = _contract_canon(2, fn_name, sig_args, prose)
+        if split == "train":
+            rule = f" Split each token at the first `{kv_sep}`. The key may be empty."
+            prose += rule
+            doc += rule
+        return "kv_string_parse", fn_name, "", sig_args, "int", prose, doc, golden, cases, canon
 
     if fam == 3:
         # `import re`: extract signed/unsigned integers in [lo_v, hi_v] and aggregate.
@@ -9307,7 +9398,13 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"delta {-abs(lo_v) - 4} gain {lo_v + 5} dup {lo_v + 5} end {lo_v + 1}",
         ]
         cases = [_jcase([t], _f3(t)) for t in raw_t]
-        return "regex_int_extract", fn_name, "import re", sig_args, ret_t, prose, doc, golden, cases, _contract_canon(3, fn_name, sig_args, prose)
+        canon = _contract_canon(3, fn_name, sig_args, prose)
+        if split == "train":
+            rule = " Match maximal runs of Unicode decimal digits even inside words or decimal numbers."
+            rule += " Include an immediately preceding ASCII minus sign." if allow_neg else " Ignore all signs."
+            prose += rule
+            doc += rule
+        return "regex_int_extract", fn_name, "import re", sig_args, ret_t, prose, doc, golden, cases, canon
 
     if fam == 4:
         # Running balance / accumulation threshold crossing with configurable comparator, per-step bias, index offset, and fallback.
@@ -9376,7 +9473,16 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
                 (lim_v - 2, [2 - step_bias, 1 - step_bias], lim_v),
             ]
         cases = [_jcase([st, cast("JsonValue", ds), lim], _f4(st, ds, lim)) for st, ds, lim in raw_4]
-        return "running_balance_cross", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(4, fn_name, sig_args, prose)
+        canon = _contract_canon(4, fn_name, sig_args, prose)
+        if split == "train":
+            doc = (
+                f"Starting at {p_st}, apply each change in {p_ds}{bias_txt}. "
+                f"Test the balance after each update, using zero-based indices. "
+                f"Return {idx_txt if step_offset else 'the index'} for the first update with balance {op_s} {p_lim}, "
+                f"or {not_found} if none."
+            )
+            prose = f"Write a Python function `{fn_name}({sig_args}) -> int`. {doc}"
+        return "running_balance_cross", fn_name, "", sig_args, "int", prose, doc, golden, cases, canon
 
     if fam == 5:
         # Rolling window stats with stride, bias, and optional lower filter.
@@ -9412,6 +9518,11 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"(return `[]` if `{p_k} <= 0` or `{p_k} > len({p_arr})`)."
         )
         doc = f"Compute rolling {stat_mode}{bias_txt} over length-{p_k} windows (stride {stride}){filt_txt}."
+        if split == "train":
+            doc = (
+                f"Compute the {stat_desc}{bias_txt} over length-{p_k} windows (stride {stride}){filt_txt}. "
+                f"Return [] for {p_k} <= 0 or {p_k} > len({p_arr})."
+            )
         append_block = (
             f"        if val >= {min_out}:\n            out.append(val)\n"
             if min_out is not None
@@ -9448,6 +9559,11 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
         k_v = rng.randint(2, 4)
         arr = [rng.randint(-8, 14) for _ in range(k_v + stride * 2 + 2)]
         raw_5: list[tuple[list[int], int]] = [([], 2), ([1, 2], 3), (arr, k_v), (arr, 1)]
+        if split == "train":
+            # Include a complete window that survives both bias and threshold.
+            high = max(1, (min_out or 0) - bias)
+            example = [0, high] if stat_mode == "range" else [high, high + 1]
+            raw_5 = [([], 2), (example, 2), (arr, k_v), ([1, 2], 3), (arr, 1)]
         cases = [_jcase([cast("JsonValue", xs), k], cast("JsonValue", _f5(xs, k))) for xs, k in raw_5]
         return "rolling_window_stat", fn_name, "", sig_args, "list[int]", prose, doc, golden, cases, _contract_canon(5, fn_name, sig_args, prose)
 
@@ -9481,6 +9597,8 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"(return `[]` if `{param}` or its first row is empty)."
         )
         doc = f"For each column, sum cells >= {min_cell} and return each total {aff_txt}."
+        if split == "train":
+            doc += f" Assume {param} is rectangular. Return [] for no rows or columns."
         golden = (
             f"def {fn_name}({sig_args}) -> list[int]:\n"
             f"    if not {param} or not {param}[0]:\n"
@@ -9551,6 +9669,8 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"and {aff_txt} (return `[]` for empty input)."
         )
         doc = f"Return transposed {param} with cells clamped to >= {min_cell} and {aff_txt}."
+        if split == "train":
+            doc += f" Assume {param} is rectangular. Return [] for no rows or columns."
         cell_e = _aff_py(f"max(row[c], {min_cell})")
         golden = (
             f"def {fn_name}({sig_args}) -> list[list[int]]:\n"
@@ -9574,6 +9694,8 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
 def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
     fam: int,
     rng: random.Random,
+    *,
+    split: TaskSplit,
 ) -> tuple[str, str, str, str, str, str, str, str, list[JsonValue], str]:
     """Build contract-code families 7..14 (Counter, defaultdict, bisect, itertools, intervals, stack, base, intersperse)."""
     if fam == 7:
@@ -9673,6 +9795,12 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             f"by their {key_desc}, and sorts each group's list {ord_w} (keys sorted ascending)."
         )
         doc = f"Group {uniq_w}{case_m} words of len in [{min_len}, {max_len}] by {key_desc}, sorted {ord_w}."
+        if split == "train":
+            doc = (
+                f"Convert each word to {case_m}case. Keep lengths in [{min_len}, {max_len}] "
+                f"and group {uniq_w}words by {key_desc}. "
+                f"Sort each list {ord_w} and return the keys in ascending order."
+            )
         if dedupe:
             golden = (
                 "from collections import defaultdict\n\n"
@@ -9740,6 +9868,8 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             f"in ascending sorted `{p_arr}` satisfy {b_desc}, returning that count{w_txt}."
         )
         doc = f"Count elements in sorted {p_arr} satisfying {b_desc} using bisect{w_txt}."
+        if split == "train":
+            doc = f"Use bisect to count elements in ascending {p_arr} satisfying {b_desc}. Return the count{w_txt}."
         golden = (
             "import bisect\n\n"
             f"def {fn_name}({sig_args}) -> int:\n"
@@ -9785,6 +9915,8 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             f"satisfies `s {op_s} {p_tgt}`{mod_txt}."
         )
         doc = f"Filter {p_arr} to >= {min_elem} and count {r_size}-combinations with sum {op_s} {p_tgt}{mod_txt}."
+        if split == "train":
+            doc += " Count combinations of positions, even when values repeat."
         golden = (
             "from itertools import combinations\n\n"
             f"def {fn_name}({sig_args}) -> int:\n"
@@ -9842,6 +9974,23 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             f"{iv_desc}{gap_txt}{min_txt}{scale_txt} (return `0` for empty input)."
         )
         doc = f"Return total union size of {iv_desc}{gap_txt}{min_txt}{scale_txt}."
+        # Preserve the original family identity and held-out prompt wording.
+        canon = _contract_canon(11, fn_name, sig_args, prose)
+        if split == "train":
+            gap = "Merge overlapping or adjacent spans."
+            if gap_tol:
+                unit = "integer" if gap_tol == 1 else "integers"
+                gap = (
+                    f"Merge overlapping or adjacent spans and fill gaps of at most {gap_tol} "
+                    f"missing {unit}. Include filled gaps in the length."
+                )
+            count = f" of size at least {min_span}" if min_span else ""
+            result = f" Multiply the total by {scale}." if scale > 1 else ""
+            doc = (
+                f"The input contains nonempty {iv_desc}. {gap} "
+                f"Sum the lengths of the resulting spans{count}.{result} Return 0 for an empty list."
+            )
+            prose = f"Write a Python function `{fn_name}({sig_args}) -> int`. {doc}"
         golden = (
             f"def {fn_name}({sig_args}) -> int:\n"
             f"    if not {param}:\n"
@@ -9891,7 +10040,7 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             [[b0 + 30, b0 + 30 + w0], [b0, b0 + 2], [b0 + 2 + merge_lim, b0 + 2 + merge_lim + w0]],
         ]
         cases = [_jcase([cast("JsonValue", ivs)], _f11(ivs)) for ivs in raw_11]
-        return "interval_covered_len", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(11, fn_name, sig_args, prose)
+        return "interval_covered_len", fn_name, "", sig_args, "int", prose, doc, golden, cases, canon
 
     if fam == 12:
         # Stack: maximum balanced bracket nesting depth with configurable bracket set, invalid code, empty code, and scale.
@@ -9917,6 +10066,8 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             f"of balanced {br_txt} in `{param}` (ignoring other characters){empty_txt}, or `{invalid_code}` if unbalanced."
         )
         doc = f"Return max balanced nesting depth{scale_txt} for {br_txt}{empty_txt}, or {invalid_code} if unbalanced."
+        if split == "train":
+            doc += " Ignore all other characters."
         pairs_lit = "{" + ", ".join(f"{k!r}: {v!r}" for k, v in pairs_map.items()) + "}"
         empty_ret = f"    if best == 0:\n        return {empty_code}\n" if empty_code > 0 else ""
         golden = (
@@ -10028,7 +10179,11 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
         v1 = rng.randint(base, base * 4)
         v2 = rng.randint(base * 5, base * 18)
         cases = [_jcase([n], _f13_base(n)) for n in (0, -v1, base - 1, v1, v2)]
-        return "base_convert", fn_name, "", sig_args, "str", prose, doc, golden, cases, _contract_canon(13, fn_name, sig_args, prose)
+        canon = _contract_canon(13, fn_name, sig_args, prose)
+        if split == "train" and not signed_neg:
+            prose = prose.replace("abs(n)", f"abs({param})")
+            doc = doc.replace("abs(n)", f"abs({param})")
+        return "base_convert", fn_name, "", sig_args, "str", prose, doc, golden, cases, canon
 
     # fam == 14: Two-sequence / filtered intersperse with repeat count, end wrapping, min filter, and element scaling.
     repeat_sep = rng.randint(1, 4)
@@ -10047,6 +10202,12 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
         "and returns `[]` if no elements qualify."
     )
     doc = f"Keep elements >= {min_keep}{scale_txt}, insert {rep_txt} between adjacent items{wrap_txt}."
+    if split == "train":
+        doc = (
+            f"Keep elements >= {min_keep}{scale_txt}. Insert {rep_txt} between adjacent kept items. "
+            + (f"Put one `{p_sep}` at each end of a nonempty result. " if wrap_ends else "")
+            + "Return [] if none qualify."
+        )
     filt_e = f"[x * {elem_scale} for x in {p_arr} if x >= {min_keep}]" if elem_scale > 1 else f"[x for x in {p_arr} if x >= {min_keep}]"
     wrap_open = f"    out: list[int] = [{p_sep}, kept[0]]\n" if wrap_ends else "    out: list[int] = [kept[0]]\n"
     wrap_close = f"    out.append({p_sep})\n    return out\n" if wrap_ends else "    return out\n"
@@ -10114,12 +10275,23 @@ def make_contract_code(  # noqa: PLR0914
             golden,
             cases,
             canon,
-        ) = (_build_contract_code_family_a if fam < 7 else _build_contract_code_family_b)(fam, rng)
+        ) = (
+            _build_contract_code_family_a(fam, rng, split=split)
+            if fam < 7
+            else _build_contract_code_family_b(fam, rng, split=split)
+        )
         if _split_bucket(canon) == split:
             break
     else:
         raise RuntimeError(f"No contract code example routed to {split} for seed={seed}")
 
+    if split == "train" and family_name in {"counter_freq_filter", "defaultdict_group"}:
+        order_rule = " Use Python string order for all string comparisons."
+        prose_desc += order_rule
+        doc_summary += order_rule
+    if split == "train" and family_name in {"counter_freq_filter", "two_seq_intersperse"}:
+        # Put the multi-item example among those visible in the prompt.
+        cases[2], cases[3] = cases[3], cases[2]
     prompt = _format_contract_prompt(
         style,
         fn_name=fn_name,
@@ -10584,6 +10756,14 @@ def make_python_tool_task(  # noqa: PLR0914
             break
     else:  # pragma: no cover - unreachable with 512 draws
         raise RuntimeError(f"Failed to generate python tool task for split={split!r}, seed={seed}")
+
+    if split == "train" and family_name == "string_transform":
+        # Clarify the index after routing on the frozen prompt. Both wordings
+        # must describe the same underlying task on the same side of the split.
+        prompt = prompt.replace(
+            "using 0-based index `idx` over characters that are",
+            "where `idx` is the character’s 0-based index in the original string, summing only characters that are",
+        )
 
     sys_turn = ChatTurn(
         role="system",

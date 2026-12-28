@@ -469,6 +469,12 @@ def test_tool_search_respects_requested_fields_and_response_format() -> None:
     assert search("Films with Jo?", {"actor": "Jo"}, "Skies, starring Jo.") is None
     prompt = "Return results as JSON objects."
     assert search(prompt, {}, "Skies.") == "tool_missing_json"
+    assert search("Find films.", {}, "[Skies](films.example/watch)") == "tool_unresolved_search_link"
+    assert search("Find posters.", {}, "[Skies](image3.jpg)") == "tool_unresolved_search_link"
+    assert search("Find films.", {}, "[Skies](https://films.example/watch)") is None
+    assert search("Find films.", {}, "Available from films.example.") is None
+    assert search("Format relative paths.", {}, "[Skies](image3.jpg)") is None
+    assert search("Explain the format.", {}, "[Example](docs/example.md)") is None
     assert search(prompt, {}, '```json\n{"title": "Skies"}\n```') is None
 
 
@@ -997,6 +1003,76 @@ def test_python_program_and_data_contracts() -> None:
     assert issue(prompt, guarded) is None
 
 
+def test_generated_int_extraction_handles_overlong_decimal_runs() -> None:
+    """An out-of-range token must not hide a later small number, even with leading zeros."""
+    fixed = make_contract_code(3_300_343, style="docstring")
+    assert fixed.private_key["family"] == "regex_int_extract"
+    assert "runs of Unicode decimal digits" in fixed.prompt_turns[0].content
+    zeros = "0" * 5_000
+    assert _run_generated_answer(fixed, f"{'9' * 5_000} -{zeros}10 59 -11 {zeros}60") == [-10, 59]
+    assert _run_generated_answer(fixed, f"-{zeros}11 60 {zeros}5 \N{ARABIC-INDIC DIGIT FIVE}") == [5]
+    observed: set[tuple[bool, str]] = set()
+    for seed in range(600):
+        task = make_contract_code(seed, style=("prose", "docstring", "examples")[seed % 3])
+        if task.private_key["family"] != "regex_int_extract":
+            continue
+        prompt = task.prompt_turns[0].content
+        bounds = re.search(r"\[(-?\d+), (-?\d+)\]", prompt)
+        assert bounds
+        lo, hi = int(bounds[1]), int(bounds[2])
+        signed = "all signed integers" in prompt
+        mode = "count" if "how many" in prompt else "sum" if "the sum" in prompt else "distinct"
+        observed.add((signed, mode))
+        nums = [lo, hi, lo, -abs(hi) if signed else abs(hi), 0]
+        eligible = [n for n in nums if lo <= n <= hi]
+        expected = len(eligible) if mode == "count" else sum(eligible) if mode == "sum" else sorted(set(eligible))
+        raw = f"{lo} {hi} {lo} -{zeros}{abs(hi)} {zeros} -{'7' * 5_000}"
+        assert _run_generated_answer(task, raw) == expected
+    assert len(observed) == 6
+
+
+def test_interval_prompts_specify_gap_and_nonempty_span_semantics() -> None:
+    closed = make_contract_code(3_200_336, style="prose")
+    assert closed.group_id == "cc11:4f19d78d03c27e4a"
+    assert "nonempty closed" in closed.prompt_turns[0].content
+    assert "at most 1 missing integer." in closed.prompt_turns[0].content
+    assert _run_generated_answer(closed, [[0, 2], [4, 6]]) == 28
+    assert _run_generated_answer(closed, [[0, 2], [5, 7]]) == 0
+    signed = make_contract_code(3_300_572, style="docstring")
+    assert signed.group_id == "cc11:27d2f4c92f905e40"
+    prompt = signed.prompt_turns[0].content
+    assert "nonempty half-open" in prompt
+    assert "Include filled gaps in the length." in prompt
+    assert _run_generated_answer(signed, [[10, 13], [0, 2]]) == 52
+    assert _run_generated_answer(signed, [[11, 14], [0, 2]]) == 0
+
+
+def test_contract_docs_keep_the_domain_and_output_constraints() -> None:
+    grouped = make_contract_code(3_300_479, style="docstring")
+    assert grouped.group_id == "cc8:7559af817f66edc6"
+    prompt = grouped.prompt_turns[0].content
+    assert "Convert each word to lowercase" in prompt
+    assert "keys in ascending order" in prompt
+    result = _run_generated_answer(grouped, ["ELEPHANT", "TURTLES", "Apricot"])
+    assert isinstance(result, dict)
+    assert list(cast("dict[str, object]", result)) == ["s", "t"]
+    assert result == {"s": ["turtles"], "t": ["elephant", "apricot"]}
+    checks: set[str] = set()
+    for seed in range(500):
+        task = make_contract_code(seed, style="docstring")
+        text = task.prompt_turns[0].content
+        if task.private_key["family"] == "rolling_window_stat":
+            assert "<= 0" in text
+            assert _run_generated_answer(task, [1, 2, 3], 0) == []
+            checks.add("rolling")
+        if "For each column, sum" in text or "Return transposed" in text:
+            assert "rectangular" in text
+            empty_rows: list[list[int]] = [[], []]
+            assert _run_generated_answer(task, empty_rows) == []
+            checks.add("transpose" if "Return transposed" in text else "column")
+    assert checks == {"rolling", "transpose", "column"}
+
+
 def test_local_kv_parser_skips_malformed_values() -> None:
     """The generated parser must progress past valid keys with invalid numeric values."""
     original = make_contract_code(3_403_558, style="examples")
@@ -1372,3 +1448,20 @@ def test_v9_code_and_math_quality_rules_and_counterexamples() -> None:
     assert sft_rejection("openmathinstruct2", _chat(r"Compute \sqrt{2}.", r"\sqrt{2} = 1.414213")) == "math_false_exact_decimal"
     assert sft_rejection("openmathinstruct2", _chat("Compute 17 / 8.", "17 / 8 = 2.1250000000")) is None
     assert sft_rejection("openmathinstruct2", _chat(r"Round \sqrt{2} to 6 decimal places.", r"\sqrt{2} = 1.414213")) is None
+
+
+def test_sft_exact_decimal_and_explicit_python_contracts() -> None:
+    """Use the requested contract and actual arithmetic, even for long decimals."""
+    assert sft_rejection("openmathinstruct2", _chat("Give the exact value.", "1/64 = 0.015625")) is None
+    assert sft_rejection("openmathinstruct2", _chat("Give the exact value.", "1/3 = 0.333333")) == "inexact_division"
+    assert sft_rejection("openmathinstruct2", _chat("Find the root.", r"\sqrt{9} = 3.000000")) is None
+    code = "```python\ndef integers(xs):\n    return [x for x in xs if isinstance(x, int)]\n```"
+    prompt = "Given a mixed list, return the integers including Python booleans. Keep booleans unchanged."
+    assert sft_rejection("opencodeinstruct", _chat(prompt, code)) is None
+    negative = "Given a mixed list, return the integers. Do not include Python booleans."
+    assert sft_rejection("opencodeinstruct", _chat(negative, code)) == "python_bool_as_integer"
+    prefix = "```python\ndef mark(text):\n    prefix = ''\n    for _ in range(3):\n        prefix += '.'\n    return prefix + text.upper()\n```"
+    prompt = "Build a three-dot prefix followed by the uppercase input string in O(n) time."
+    assert sft_rejection("opencodeinstruct", _chat(prompt, prefix)) is None
+    growing = prefix.replace("range(3)", "range(len(text))")
+    assert sft_rejection("opencodeinstruct", _chat(prompt, growing)) == "python_quadratic_string_concat"

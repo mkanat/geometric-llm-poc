@@ -2,7 +2,9 @@
 
 **Start with Standard at 2K.** Use the 7B checkpoint to qualify the infrastructure while pretraining runs. Restart SFT from the cooled 21B weights. If 8K is a release requirement, take the Max branch **before SFT**, retaining the unextended checkpoint as a control. Promote the best passing stage, even if that is SFT.
 
-This is an implementation plan against `92be322`. The commands below are proposed interfaces. Prices are planning estimates. No 21B post-training result or quality ranking is available.
+**CD2 SFT finished on 2026-12-28.** Keep [v5 as the preference parent](../../configs/posttrain/campaign_pref.json). The [v9 comparison](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md#development-decision) completed 33,554,828 scored tokens. v5 led 89.32% to 58.16% on the primary development score. Neither checkpoint has public release approval.
+
+The original implementation plan below was written against `92be322`. Its commands are proposed interfaces and its prices are estimates.
 
 For the implemented pipeline, see the [v7 audit and v8 SFT candidate](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) and [ARO review walkthroughs](#9-aro-review-walkthroughs).
 

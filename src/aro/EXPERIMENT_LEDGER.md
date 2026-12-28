@@ -443,3 +443,52 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - [Development probe](https://modal.com/apps/avatraxiom/main/ap-dMqKjnFCEGXEHMo14dXAX0) with the revised worker `01a92b4f` matched direct compiled actions, log probabilities and stops on full and partial 64- and 17-row batches, both greedy and seeded. Greedy path checks exercised four replays per shape. Maximum errors against eager and full prefix were 2.861e-6 and 1.252e-6, with zero changed top choices.
 - At capacity 2,048, a 1,024-token prefix exercised six graph replays with forced inputs. A separate greedy comparison with a 2,032-token prefix matched exactly. It allocated 71.16 GiB and reserved 78.01 GiB on the 80 GB H100. That is a tight memory case. Both measurements used the cooled parent. Neither qualifies the paid evaluation. The container list was empty and $0.109658 brought campaign accounting to $1.951971.
 - Repeated CPU controls on CD2, v4 and v5 reproduced the earlier numerical results with the current files. All 255 repository tests and 188 coverage targets passed. An independent Sol medium protocol review reconciled all 864 input judgments, 1,952 reference and foil paths, 1,760 transfer and intervention paths and 480 readiness paths. Approved digest `105ed6fe` is conditional on formal calibration and per-checkpoint verification. The task roster is unchanged.
+
+## CD2 SFT v9 revised evaluation review (2026-12-28 UTC)
+
+- A fresh context-free Sol medium reviewer used the shared SFT review skill at `e3ef938`. The reviewer reconstructed the sampled identities and raw decisions, all replacement approvals, 4,409 exclusions, the 41,244 imported Python program hashes, every scheduled wire, the two-pass order and transfer scoring controls. All 110 selected tests passed.
+- Approval `bd416680` covers one private trial on unchanged release `a7444ec0`, revised runtime `01a92b4f` and controller `2e194cdb`. The source snapshot is on local branch `recovery/aro-sft-v9-evalcal02`. Preview Python remains at its limit. Preserve the risks in [the results](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md). The review requires fresh measured calibration before training and retains all evaluation and cost gates.
+
+## CD2 second private volume verification (2026-12-28 UTC)
+
+- The [CPU verification](https://modal.com/apps/avatraxiom/main/ap-eOtBQdiGvhrzrgTuOKftTA) checked all 27 files at the new approval-specific path and revalidated controls on the volume in 38.84 seconds. Attempt `trial-publish02` left no containers. The $0.001884 charge brings settled accounting to $1.953855. The first approval and its measurements remain separate.
+
+## CD2 measured evaluation fits the private comparison (2026-12-28 UTC)
+
+- [Trial evaluation calibration 2](https://modal.com/apps/avatraxiom/main/ap-PZcMoWIcmttXeTZzAiqRgL) passed at 64 rows on one 80 GB H100 in strict FP32. It exercised four exact replays, with maximum incremental error 6.884e-6 and zero changed top choices. Chain, single and sampled rates reached 3,094, 3,531 and 2,596 positions/s, including prefill, sampling and transfer. Warm sandbox calls averaged 1.145 seconds. The same development panel matched the earlier measurement.
+- Pricing the complete workload yields $10.357152 before reserves and $14.988200 across all pending dispatches including reserves. This meets the $15 limit with $0.0118 to spare above the reserves. The optimizer calibration is eligible. Attempt `trial-evalcal02` charged $0.222271, bringing the total to $2.176126. No containers remained.
+
+## CD2 four-rank SFT qualification (2026-12-28 UTC)
+
+- [Optimizer trial](https://modal.com/apps/avatraxiom/main/ap-lGmeWF3lcO3l6ICh9hhXaY) passed on four H100s in strict FP32. All ranks matched direct and captured gradients on consecutive masks. Across ranks the maximum action probability and log probability errors were 1.1504e-5 and 3.9459e-5. Relative gradient error was 4.635e-5 and relative update error 0.001325. The monitored step and reload checks matched exactly. Peak allocation and reservation reached 25.70 and 42.88 GiB.
+- Four disposable steps covered 83,987 scored tokens as predicted and 262,144 positions, with no clipping. Initial and final probe errors were 7.212e-6 and 6.676e-6. The inherited final displacement warning stayed near 7.16. Warm throughput was 4,273.49 positions/GPU/s. Attempt `trial-sftcal01` includes the allocation wait in a conservative $1.618024 charge, giving $3.794150 total. Teardown showed no containers.
+- Calibration `846057da` qualifies the 1,580-step schedule. Production forecast $32.165762 and training reservation $38.945167 give $57.727517 including earlier charges and the entire $14.988200 evaluation reserve. No calibration weight is eligible for reuse.
+
+## CD2 preemption and verified continuation (2026-12-28 UTC)
+
+- [First production worker](https://modal.com/apps/avatraxiom/main/ap-ZaOWpxDHEOO5IG1v2icbMn) committed step 395 of 1,580, with 8,374,300 scored positions. Its first four steps matched qualification exactly on the measured optimizer and loss fields. All eight intervals reconciled. Sim(N) maximum error at 395 was 1.836e-5. No gradients clipped. The initial final-layer displacement warning persisted.
+- Modal preempted the worker after update 464. The platform attempted to restart the same request despite application retries being disabled. The claim check refused the duplicate. Two independent streams of both saved files matched resume digest `98ac73d0` and inference digest `d1ae1139`. The 69 later updates, covering 1,459,911 scored tokens, are diagnostic only.
+- Modal reported $9.66255542 for one failed call on two containers. A one-time reconciliation of the pending reservation charged $10.515584, including the entire app lifetime, the replacement interval again, rounding, dispatch and CPU margins. The durable receipt `d2d4b825` preserves the original $38.945167 fallback. No containers remained. Total charges are $14.309734.
+- Separate context-free Sol medium reviews checked the SFT continuation and the accounting independently. Both approved conditional on durable recovery and spending checks. The signed controller accepted the verified step-395 pointer with a $29.473759 continuation and $14.988200 assessment reserve. This puts training at most at $39.989343 and the overall plan at $58.771693. Preserve the reviewed recipe and require a fresh replay check.
+
+## CD2 preemption replay (2026-12-28 UTC)
+
+- [Continuation](https://modal.com/apps/avatraxiom/main/ap-6OmeszIW9CqFTUrsZ8bKGw) restored step 395. All 69 replayed steps matched the discarded tail on every reported field except segment ID and timings. Their common digest is `e0e99c63`. Count these steps once in the trajectory. Both attempts consume budget.
+- The reloaded model matched both context reports and cumulative geometry exactly. Sim(N) rotation and joint errors varied within tolerance. Local CPU settings can change the seeded rotation matrix while leaving the reflection and shift untouched. The worker did not save the transform bytes, so the specific cause remains open. See [the replay](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md#replay-of-the-interrupted-updates).
+
+## CD2 first pass complete (2026-12-28 UTC)
+
+- Verified step 790, inference digest `885d1ea6` and resume digest `eb3be106`. The ledger of committed updates reconciles to 51,773,440 positions and 16,777,414 scored tokens exactly once. First-pass training NLL was 0.559374 with zero clipped steps. The Sim(N) maximum was 9.358e-6. The displacement warning persisted. This checkpoint precedes cooldown and is diagnostic only.
+- The first six reordered batches reproduced their expected scored counts by domain. Complete the fixed second pass before assessing transfer. No held-out scores have entered training.
+
+## CD2 v9 production SFT completed (2026-12-28 UTC)
+
+- The [continuation](https://modal.com/apps/avatraxiom/main/ap-6OmeszIW9CqFTUrsZ8bKGw) completed at step 1,580 with 33,554,828 scored tokens and 103,546,880 packed positions. Inference SHA-256 `2483b57da558a816e6e27fefb03db159d70379c3c51201ae23adb36fabf1bba8`. All four checkpoint metadata pairs, probes, 33 training intervals, 38 sampled diagnostics and individual step logs reconciled. No skipped or clipped steps. Peak pre-clip norm 0.79256. Final LR 3e-6.
+- Per-token training NLL fell from 0.559374 to 0.429157. All 790 matched batches improved. The final Sim(N) error was 7.838e-6. The inherited final-layer displacement warning persisted at 7.800. These training measurements do not establish generalization.
+- The continuation charged $25.105523, giving $35.621107 total SFT and $39.415257 across the campaign. The container list was empty. The measured reserve covers all remaining assessments. Only the last checkpoint is eligible to challenge v5 on development.
+
+## CD2 SFT finished with v5 retained (2026-12-28 UTC)
+
+- [Matched development evaluation](https://modal.com/apps/avatraxiom/main/ap-SAB125kez47ckVIhAxF5Z4) scored 1,152 cases per model. The final v9 core score was 58.16% versus 89.32% for v5, 9.03% for v4 and 0% for the cooled parent. The paired v9 minus v5 difference was −31.16 percentage points, with a 95% interval of −36.54 to −25.99. v9 lost 60 net tool cases, 26 answerable grounding cases and 25 math cases against v5. Both models completed 128 valid tool chains. v9 failed 62 final JSON checks.
+- The sole formal development failure was 115/128 narrow chat passes below 95%. Among those passes, 102 repeated one bullet. The [results and diagnostic](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md#development-decision) preserve the original scores. No selection, transfer, locked panel, public confirmation, preference training or RL followed. Keep configured v5 `f448f966` as the research parent. Neither this comparison nor earlier v5 results qualify a public release.
+- Four checkpoint probes each passed four exact decoder replays. The roster, 40 retention cells, 512 raw windows, long-context checks and promotion decision reproduced locally. Attempt `trial-dev01` settled at $1.664334. Total campaign charges are $41.079591 and teardown was empty. No further SFT work is pending.

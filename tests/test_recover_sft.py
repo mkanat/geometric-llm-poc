@@ -129,6 +129,7 @@ def _preview(bundle: Path) -> Preview:
     token_data = tok.to_str().encode()
     _ = _put(bundle / "tokenizer.json.gz", gzip.compress(token_data))
     order = f"helpsteer2\t0\tchat\thelpsteer2:0\t{n}\traw\t0\n".encode()
+    audited = _line(["helpsteer2", "helpsteer2:0", n, _sha(wire), _sha(b"salut"), "helpsteer2:0"])
     return Preview(
         order_sha256=_put(bundle / "order.tsv.gz", gzip.compress(order)),
         tokenizer_sha256=_sha(token_data),
@@ -136,6 +137,7 @@ def _preview(bundle: Path) -> Preview:
         preview_sha256=_sha(expected),
         preview_scored=n,
         wire_sha256=_sha(hashlib.sha256(wire).digest()),
+        audits=[{"stage": "pre", "train_sha256": _sha(expected), "ordered_sha256": _sha(audited)}],
     )
 
 
@@ -153,8 +155,30 @@ def test_recover_in_original_order(tmp_path: Path) -> None:
         out / "opencodeinstruct.jsonl"
     ).read_bytes() == b'{"unit_tests":["assert f(0) == 0","assert f(1) == 1"]}\n'
     assert _sha((out / "train.jsonl").read_bytes()) == meta["preview_sha256"]
+    assert not (out / "ordered.jsonl").exists()
     with pytest.raises(FileExistsError):
         _restore(tmp_path, meta)
+
+
+def test_recover_private_audit_order(tmp_path: Path) -> None:
+    meta = _sample(tmp_path)
+    bundle, mirror, out = tmp_path / "bundle", tmp_path / "mirror", tmp_path / "out"
+    audits = meta.get("audits")
+    assert audits
+    _ = _put(bundle / "manifest.json", _line(meta))
+    with pytest.raises(ValueError, match="full preview"):
+        recover(bundle, mirror, out, with_order=True, inputs_only=True)
+    recover(bundle, mirror, out, with_order=True)
+    assert _sha((out / "ordered.jsonl").read_bytes()) == audits[0]["ordered_sha256"]
+    audits[0]["ordered_sha256"] = "f" * 64
+    _ = _put(bundle / "manifest.json", _line(meta))
+    with pytest.raises(ValueError, match=r"ordered\.jsonl"):
+        recover(bundle, mirror, tmp_path / "bad", with_order=True)
+    assert not (tmp_path / "bad").exists()
+    audits.append(audits[0])
+    _ = _put(bundle / "manifest.json", _line(meta))
+    with pytest.raises(ValueError, match="ambiguous"):
+        recover(bundle, mirror, tmp_path / "bad", with_order=True)
 
 
 def test_recover_inputs_only(tmp_path: Path) -> None:

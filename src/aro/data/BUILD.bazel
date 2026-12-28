@@ -60,6 +60,13 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_contract_probes",
+    srcs = ["posttrain_contract_probes.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+)
+
+py_library(
     name = "posttrain_data",
     srcs = ["posttrain_data.py"],
     imports = ["../.."],
@@ -92,6 +99,24 @@ py_library(
         ":posttrain_sources",
         ":posttrain_tasks",
     ],
+)
+
+py_library(
+    name = "posttrain_python_checks",
+    srcs = ["posttrain_python_checks.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_contract_probes",
+        ":posttrain_python_probes",
+    ],
+)
+
+py_library(
+    name = "posttrain_python_probes",
+    srcs = ["posttrain_python_probes.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
 )
 
 py_library(
@@ -235,8 +260,11 @@ pyright_test(
         ":data",
         ":ifeval_verifier",
         ":local_tool_fixtures",
+        ":posttrain_contract_probes",
         ":posttrain_data",
         ":posttrain_preferences",
+        ":posttrain_python_checks",
+        ":posttrain_python_probes",
         ":posttrain_quality",
         ":posttrain_sources",
         ":posttrain_tasks",

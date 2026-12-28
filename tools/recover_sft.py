@@ -17,7 +17,7 @@ import shutil
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
 from aro.data.posttrain_sources import extract_row_unit_tests
 from tools.replay_sft_preview import replay
@@ -44,6 +44,7 @@ class _Options(argparse.Namespace):
     out: Path = Path()
     fetch: bool = False
     inputs_only: bool = False
+    with_order: bool = False
 
 
 class Shard(TypedDict):
@@ -79,6 +80,7 @@ class Preview(TypedDict):
     preview_scored: int
     preview_sha256: str
     wire_sha256: str
+    audits: NotRequired[list[dict[str, object]]]
 
 
 class Manifest(Preview):
@@ -323,13 +325,25 @@ def restore_imports(
         _ = checked(path, spec["sha256"])
 
 
-def recover(
+def _audited_order(meta: Manifest) -> str:
+    orders = [
+        a["ordered_sha256"]
+        for a in meta.get("audits", [])
+        if a["stage"] == "pre" and a["train_sha256"] == meta["preview_sha256"]
+    ]
+    if len(orders) != 1 or not isinstance(orders[0], str):
+        raise ValueError("Missing or ambiguous original preview order")
+    return orders[0]
+
+
+def recover(  # noqa: PLR0913
     bundle: Path,
     mirror: Path,
     output: Path,
     *,
     fetch: bool = False,
     inputs_only: bool = False,
+    with_order: bool = False,
 ) -> None:
     """Publish only a complete replay into a new directory."""
     if output.exists():
@@ -337,6 +351,9 @@ def recover(
     meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
     if meta["schema"] != 2:
         raise ValueError("Unsupported SFT input manifest version")
+    if inputs_only and with_order:
+        raise ValueError("An order requires full preview recovery")
+    expected_order = _audited_order(meta) if with_order else None
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "inputs"
@@ -350,7 +367,9 @@ def recover(
             ):
                 shutil.copyfileobj(source, destination)
             _ = checked(tok, meta["tokenizer_sha256"])
-            result = replay(stage, bundle / "order.tsv.gz", tok, set(meta["sources"]))
+            result = replay(
+                stage, bundle / "order.tsv.gz", tok, set(meta["sources"]), with_order=with_order
+            )
             if result != (
                 meta["preview_rows"],
                 meta["preview_scored"],
@@ -358,6 +377,8 @@ def recover(
             ):
                 raise ValueError("Preview counts, token IDs or loss masks changed")
             _ = checked(stage / "train.jsonl", meta["preview_sha256"])
+            if expected_order is not None:
+                _ = checked(stage / "ordered.jsonl", expected_order)
         _ = stage.rename(output)
 
 
@@ -368,6 +389,11 @@ def main() -> None:
     _ = parser.add_argument("--mirror", type=Path, required=True)
     _ = parser.add_argument("--out", type=Path, required=True)
     _ = parser.add_argument("--fetch", action="store_true")
+    _ = parser.add_argument(
+        "--with-order",
+        action="store_true",
+        help="Also restore the exact private ordered.jsonl for audit replay",
+    )
     _ = parser.add_argument(
         "--inputs-only",
         action="store_true",
@@ -380,6 +406,7 @@ def main() -> None:
         args.out,
         fetch=args.fetch,
         inputs_only=args.inputs_only,
+        with_order=args.with_order,
     )
 
 

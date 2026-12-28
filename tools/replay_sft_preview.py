@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import struct
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -38,7 +39,9 @@ class Entry(NamedTuple):
     draw: int
 
 
-def _local(entry: Entry, tokenizer: Tokenizer) -> wire.ChatConversation:  # noqa: PLR0912
+def _local(  # noqa: PLR0912
+    entry: Entry, tokenizer: Tokenizer
+) -> tuple[wire.ChatConversation, str]:
     mode, seed, draw = entry.mode, entry.offset, entry.draw
     match mode.split(":"):
         case ["comp_chat"]:
@@ -76,7 +79,7 @@ def _local(entry: Entry, tokenizer: Tokenizer) -> wire.ChatConversation:  # noqa
             world = tasks.make_tool_world(seed, train_easy=difficulty == "easy")
             if world.world_id != entry.row_id:
                 raise ValueError(f"Tool world changed for {entry.row_id}")
-            return tasks.make_tool_world_reference_conversation(world)
+            return tasks.make_tool_world_reference_conversation(world), world.world_id
         case ["grounded", name, difficulty]:
             task = tasks.make_grounded(
                 seed,
@@ -89,7 +92,7 @@ def _local(entry: Entry, tokenizer: Tokenizer) -> wire.ChatConversation:  # noqa
             raise ValueError(f"Unexpected local generator {mode}")
     if task.task_id != entry.row_id or task.reference_conversation is None:
         raise ValueError(f"Generated task identity changed for {entry.row_id}")
-    return task.reference_conversation
+    return task.reference_conversation, task.group_id
 
 
 def _adapt(entry: Entry, raw: dict[str, object]) -> wire.ChatConversation:
@@ -163,8 +166,20 @@ def _entries(order: Path) -> Iterator[Entry]:
             yield Entry(src, int(loc), domain, uid, int(score), mode, int(draw))
 
 
+def _ordered_line(
+    entry: Entry, conversation: wire.ChatConversation, digest: bytes, group: str
+) -> bytes:
+    # Reproduce the builder's normalize_fingerprint without importing Torch.
+    prompt = "\n".join(t.content for t in conversation.turns if t.role == "user")
+    normalized = " ".join(prompt.lower().split())
+    users = hashlib.sha256(normalized.encode()).hexdigest()
+    row = [entry.source, entry.row_id, entry.score, digest.hex(), users, group]
+    return (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
 def replay(
-    directory: Path, order: Path, tokenizer_path: Path, sources_in_build: set[str]
+    directory: Path, order: Path, tokenizer_path: Path, sources_in_build: set[str],
+    *, with_order: bool = False,
 ) -> tuple[int, int, str]:
     """Restore the exact unshuffled record stream, verifying loss masks and row identities."""
     tokenizer = load_verified_tokenizer(tokenizer_path)
@@ -175,25 +190,31 @@ def replay(
     seen: set[tuple[str, str]] = set()
     tokens = 0
     wire_digest = hashlib.sha256()
-    with (directory / "train.jsonl").open("xb") as output:
+    with (
+        (directory / "train.jsonl").open("xb") as output,
+        (directory / "ordered.jsonl").open("xb") if with_order else nullcontext() as index,
+    ):
         for entry in _entries(order):
             src, uid = entry.source, entry.row_id
             if (src, uid) in seen or entry.offset < 0:
                 raise ValueError(f"Invalid or repeated row {uid}")
             seen.add((src, uid))
             if src.startswith("local_"):
-                conversation = _local(entry, tokenizer)
+                conversation, group = _local(entry, tokenizer)
             else:
                 raw = cast("dict[str, object]", json.loads(imports[src][entry.offset]))
                 conversation = _adapt(entry, raw)
+                group = uid
             rendered = wire.render_training_record(tokenizer, conversation)
             if sum(rendered.assistant_action_mask) != entry.score:
                 raise ValueError(f"Scored exposure changed for {uid}")
             ids = rendered.record.body_ids
-            wire_bytes = struct.pack(f"<{len(ids)}H", *ids) + bytes(
-                rendered.assistant_action_mask
-            )
-            wire_digest.update(hashlib.sha256(wire_bytes).digest())
+            digest = hashlib.sha256(
+                struct.pack(f"<{len(ids)}H", *ids) + bytes(rendered.assistant_action_mask)
+            ).digest()
+            wire_digest.update(digest)
+            if index is not None:
+                _ = index.write(_ordered_line(entry, conversation, digest, group))
             tokens += entry.score
             obj = {
                 "id": uid,

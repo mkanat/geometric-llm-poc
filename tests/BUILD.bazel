@@ -20,6 +20,43 @@ py_library(
     ],
 )
 
+py_library(
+    name = "sft_actions",
+    srcs = ["sft_actions.py"],
+)
+
+py_library(
+    name = "sft_chat",
+    srcs = ["sft_chat.py"],
+)
+
+py_library(
+    name = "sft_math",
+    srcs = ["sft_math.py"],
+)
+
+py_library(
+    name = "sft_template_census",
+    srcs = ["sft_template_census.py"],
+    deps = [
+        ":sft_actions",
+        ":sft_chat",
+        ":sft_math",
+        ":sft_wires",
+        "//src/aro/data:posttrain_python_checks",
+        "//src/aro/data:scaling_corpus",
+    ],
+)
+
+py_library(
+    name = "sft_wires",
+    srcs = ["sft_wires.py"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "@pypi//tokenizers",
+    ],
+)
+
 py_test(
     name = "test_aro_pure",
     size = "small",
@@ -567,6 +604,18 @@ py_test(
 )
 
 py_test(
+    name = "test_review_sft",
+    size = "small",
+    srcs = ["test_review_sft.py"],
+    data = ["//configs/posttrain:sft_v9"],
+    deps = [
+        "//src/aro/train:posttrain_review",
+        "//tools:review_sft",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_scaling_corpus",
     size = "small",
     srcs = ["test_scaling_corpus.py"],
@@ -749,6 +798,11 @@ pyright_test(
     deps = [
         ":conftest",
         ":invariant_checks",
+        ":sft_actions",
+        ":sft_chat",
+        ":sft_math",
+        ":sft_template_census",
+        ":sft_wires",
         ":test_aro_pure",
         ":test_causality",
         ":test_checkpoint",
@@ -781,6 +835,7 @@ pyright_test(
         ":test_rational_ffn_gate",
         ":test_readout_hopper_opt",
         ":test_recover_sft",
+        ":test_review_sft",
         ":test_scaling_corpus",
         ":test_scaling_runner",
         ":test_sota_corpus",

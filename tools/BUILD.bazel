@@ -122,6 +122,13 @@ py_library(
 )
 
 py_library(
+    name = "review_sft",
+    srcs = ["review_sft.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = ["//src/aro/train:posttrain_confirmation"],
+)
+
+py_library(
     name = "run_observer",
     srcs = ["run_observer.py"],
 )
@@ -171,6 +178,7 @@ pyright_test(
         ":modal_train_sota",
         ":recover_sft",
         ":replay_sft_preview",
+        ":review_sft",
         ":run_observer",
         ":runfiles",
         ":tools",

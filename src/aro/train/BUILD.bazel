@@ -70,6 +70,16 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_confirmation",
+    srcs = ["posttrain_confirmation.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+)
+
+py_library(
     name = "posttrain_eval",
     srcs = ["posttrain_eval.py"],
     imports = ["../.."],
@@ -121,6 +131,17 @@ py_library(
         "@pypi//tokenizers",
         "@pypi//torch",
     ],
+)
+
+py_library(
+    name = "posttrain_review",
+    srcs = ["posttrain_review.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [":posttrain_confirmation"],
 )
 
 py_library(
@@ -331,9 +352,11 @@ pyright_test(
         ":modal_train",
         ":posttrain_child",
         ":posttrain_config",
+        ":posttrain_confirmation",
         ":posttrain_eval",
         ":posttrain_losses",
         ":posttrain_public_eval",
+        ":posttrain_review",
         ":posttrain_rewards",
         ":posttrain_rollouts",
         ":posttrain_runner",

@@ -68,7 +68,7 @@ def test_exact_recipe_and_world_size() -> None:
         "expected_corpus_manifest_hash": admission.CORPUS_SHA, "parent_sha256": admission.BASE_SHA,
         "required_milestone": "21b", "batch_positions": 65536, "peak_lr": 3e-5, "sft_fp8": "off",
         "build_relpath": "posttrain/data/pt_cd2_v9_r02", "tested_code_config_sha256": "d" * 64,
-        "sft_execution": sft_execution_policy("off", graph=True), "sft_probe_sha256": B01_SFT_PROBE_SHA256,
+        "sft_execution": sft_execution_policy("off"), "sft_probe_sha256": B01_SFT_PROBE_SHA256,
         "emb_lr_scale": 1.0, "radial_lr_scale": 1.0, "res_alpha_lr_scale": 1.0, "role_pairs_lr_scale": 1.0,
         "segment_end_step": 680, "checkpoint_interval_s": 0.0,
         "sft_scored_tokens": 16_777_216, "total_steps": 680, "long_sft_fraction": 0.0,
@@ -679,7 +679,7 @@ def test_approval_authenticates_the_ordered_schedule_and_review(
     })
     doc: dict[str, object] = {
         "campaign": CAMPAIGN_ID, "release": release, "independent_replay": release,
-        "runtime_sha256": "d" * 64, "execution": sft_execution_policy("off", graph=True),
+        "runtime_sha256": "d" * 64, "execution": sft_execution_policy("off"),
         "probe_sha256": B01_SFT_PROBE_SHA256, "parent_sha256": admission.BASE_SHA,
         "incumbent_sha256": admission.V5_SHA, "evidence_sha256": evidence,
         "decision": "approved", "unresolved_blockers": [], "known_bad_scheduled": 0,
@@ -703,7 +703,7 @@ def test_approval_authenticates_the_ordered_schedule_and_review(
 def test_calibration_requires_both_workloads_and_every_measured_rate() -> None:
     common: dict[str, object] = {
         "stage": "calibrate", "approval_sha256": "a" * 64, "parent_sha256": admission.BASE_SHA,
-        "batch_positions": 65536, "max_seq_len": 2048, "sft_execution": sft_execution_policy("off", graph=True),
+        "batch_positions": 65536, "max_seq_len": 2048, "sft_execution": sft_execution_policy("off"),
         "sft_fp8": "off", "use_compile": True, "truncated_by_deadline": False, "qualified": True, "startup_s": 40,
     }
     records = [{
@@ -714,7 +714,7 @@ def test_calibration_requires_both_workloads_and_every_measured_rate() -> None:
     sft = {
         **common, "calibrate_for": "sft", "probes_executed": ["sft"], "gpu": "H100!:4", "world_size": 4,
         "steps_completed": 4, "consumed_tokens": 262144, "final_loss": 4.2, "rank_count": 4,
-        "strict_operands": True, "gradient_parity": True, "update_parity": True,
+        "fast_hopper": True, "gradient_parity": True, "update_parity": True,
         "readout_gap_version": 2, "reload_exact": True, "diagnostics_exact": True,
         "sim_max": 1e-4, "probe_s": 10, "rank_measurements": records, **rank_summary(records),
     }
@@ -808,7 +808,7 @@ def test_only_settled_production_boundaries(tmp_path: Path, *, final: bool) -> N
             "policy_version": step, "data_cursor": step, "executed_steps": step, "scheduled_steps": step,
             "input_sha256": "b" * 64, "parent_sha256": admission.BASE_SHA,
             "lineage_sha256": "f" * 64, "tokenizer_sha256": admission.TOK_SHA, "corpus_sha256": admission.CORPUS_SHA,
-            "sft_probe_sha256": B01_SFT_PROBE_SHA256, "sft_execution": sft_execution_policy("off", graph=True),
+            "sft_probe_sha256": B01_SFT_PROBE_SHA256, "sft_execution": sft_execution_policy("off"),
             "sft_segment_id": "123",
         },
     }

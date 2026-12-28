@@ -2256,32 +2256,16 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
     assert py_diag["failure_reasons"] == {expected_reason: 1}
 
 
-def test_strict_sft_pins_compile_policy_and_restores_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib  # noqa: PLC0415
-
-    from aro.kernels import aro_runtime_mode, get_aro_runtime_mode  # noqa: PLC0415
+def test_sft_rejects_retired_compile_policy(tmp_path: Path) -> None:
     from aro.train import posttrain_worker as worker  # noqa: PLC0415
-    from aro.train.posttrain_config import sft_execution_policy  # noqa: PLC0415
 
-    gpu = torch.device("cuda")
-    config = importlib.import_module("torch._inductor.config")
-    old_numerics = str(config.numerics)  # pyright: ignore[reportAny]
-    monkeypatch.setenv("TORCHINDUCTOR_NUMERICS", "default")
-    monkeypatch.delenv("TRITON_DEFAULT_FP_FUSION", raising=False)
-    with aro_runtime_mode("stage2b"):
-        with worker._train_numerics(gpu, fp8=False, strict=True):  # pyright: ignore[reportPrivateUsage]
-            assert get_aro_runtime_mode() == "reference"
-            assert config.numerics == "strict"  # pyright: ignore[reportAny]
-            assert os.environ["TORCHINDUCTOR_NUMERICS"] == "strict"
-            assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "0"
-            assert not config.triton.enable_fp_fusion  # pyright: ignore[reportAny]
-            assert torch.get_float32_matmul_precision() == "highest"
-        assert get_aro_runtime_mode() == "stage2b"
-    assert config.numerics == old_numerics
-    assert os.environ["TORCHINDUCTOR_NUMERICS"] == "default"
-    assert "TRITON_DEFAULT_FP_FUSION" not in os.environ
-    assert worker._sft_microbatch_rows(2048, 8, gpu, {"sft_fp8": "off"}) == 1  # pyright: ignore[reportPrivateUsage]
-    assert worker._sft_microbatch_rows(1024, 8, gpu, {"sft_fp8": "off"}) == 2  # pyright: ignore[reportPrivateUsage]
-    assert sft_execution_policy("off") != sft_execution_policy("safe")
-    with pytest.raises(ValueError, match="Strict post-training"), worker._train_numerics(gpu, fp8=True, strict=True):  # pyright: ignore[reportPrivateUsage]
-        pytest.fail("entered conflicting execution contexts")
+    model = _tiny_model(train_tiny_tokenizer([_CORPUS_TEXT]))
+    with (
+        pytest.raises(ValueError, match="execution policy"),
+        worker._posttrain_compile_scope(  # pyright: ignore[reportPrivateUsage]
+            model, stage="sft", bucket_lens=[2048], dev=torch.device("cpu"),
+            payload={"sft_fp8": "off", "sft_execution": "reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-v3"},
+            output_root=tmp_path, is_primary=True,
+        ),
+    ):
+        pytest.fail("entered obsolete SFT runtime")

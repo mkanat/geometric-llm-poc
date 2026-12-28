@@ -1,4 +1,5 @@
 """Settlement tests for bounded repeated SFT dispatches using inert local bytes."""
+from __future__ import annotations
 
 import errno
 from dataclasses import asdict
@@ -65,7 +66,8 @@ def test_verified_return_and_durable_listing(tmp_path: Path, monkeypatch, corrup
     atomic_write_json(local / "returned.json", status)
     if corruption == "none":
         outcome = control._settle_artifacts(state, local, plan, request, evidence)
-        assert outcome["status"] == "complete" and not outcome["recovered_final"]
+        assert outcome["status"] == "complete"
+        assert not outcome["recovered_final"]
     else:
         with pytest.raises(ValueError, match="differs|disagrees"):
             control._settle_artifacts(state, local, plan, request, evidence)

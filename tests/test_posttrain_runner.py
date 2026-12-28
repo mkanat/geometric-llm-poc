@@ -16,6 +16,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
 from aro.train import posttrain_runner as posttrain_runner_mod
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
+from aro.train.posttrain_config import sft_execution_policy
 from aro.train.posttrain_losses import (
     LossTerms,
     PairLossConfig,
@@ -31,6 +32,7 @@ from aro.train.posttrain_runner import (
     OnlineRolloutMinibatch,
     ReferenceCacheHeader,
     ReferenceScoreCache,
+    SftContinuation,
     StageRunConfig,
     build_posttrain_optimizer,
     build_reference_score_cache,
@@ -41,7 +43,7 @@ from aro.train.posttrain_runner import (
     train_online,
     verify_reference_cache,
 )
-from aro.train.posttrain_state import resume_boundary
+from aro.train.posttrain_state import BoundarySnapshot, resume_boundary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -1379,3 +1381,34 @@ def test_sft_probe_series_follows_boundary_chain(tmp_path: Path) -> None:  # noq
         _ = fh.write(b"modified")
     with pytest.raises(ValueError, match="digest mismatch"):
         _ = validate_sft_boundary(resume)
+
+
+def test_sft_continuation_only_accepts_pinned_source(tmp_path: Path) -> None:
+    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
+
+    panel = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9), (1, 1, 1), (1, 4, 7))
+    change = SftContinuation("a" * 64, "b" * 64, 3120, 80_384_029)
+    cfg = StageRunConfig(
+        stage="sft", total_steps=4260, peak_lr=3e-5, track_sft=True, execution_policy=sft_execution_policy("off"),
+        lineage_sha256="c" * 64, resume_pointer_sha256=change.pointer_sha256, continuation=change,
+    )
+    path = tmp_path / "resume_step_003120.pt"
+    change.check_source(cfg, path, panel)
+    with pytest.raises(ValueError, match="verified optimizer"):
+        change.check_source(cfg, None, panel)
+    with pytest.raises(ValueError, match="pointer mismatch"):
+        change.check_source(replace(cfg, resume_pointer_sha256="d" * 64), path, panel)
+    with pytest.raises(ValueError, match="distinct source"):
+        change.check_source(replace(cfg, lineage_sha256=change.lineage_sha256), path, panel)
+    source = BoundarySnapshot(
+        stage="sft", step=3120, policy_version=3120, data_cursor=3120, consumed_tokens=204_472_320,
+        scored_tokens=80_384_029, spend_usd=0.0, parent_sha256="parent", input_sha256="input",
+        lineage_sha256=change.lineage_sha256, sft_execution="reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2",
+    )
+    change.check_cursor(source)
+    for wrong in (
+        replace(source, step=3121), replace(source, consumed_tokens=0),
+        replace(source, scored_tokens=80_384_030), replace(source, sft_execution=cfg.execution_policy),
+    ):
+        with pytest.raises(ValueError, match="Mismatched source"):
+            change.check_cursor(wrong)

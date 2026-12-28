@@ -100,7 +100,7 @@ def runtime_identity() -> str:
         "data/scaling_corpus.py", "train/distributed.py", "train/distributed_worker.py", "train/modal_train.py",
         "train/posttrain_admission.py", "train/posttrain_assessment.py", "train/posttrain_calibration.py", "train/posttrain_campaign.py", "train/posttrain_child.py",
         "train/posttrain_config.py", "train/posttrain_confirmation.py", "train/posttrain_dispatch.py", "train/posttrain_eval.py", "train/posttrain_eval_calibration.py",
-        "train/posttrain_graph.py", "train/posttrain_judgments.py", "train/posttrain_losses.py",
+        "train/posttrain_execution.py", "train/posttrain_judgments.py", "train/posttrain_losses.py",
         "train/posttrain_observability.py", "train/posttrain_probes.py", "train/posttrain_public_eval.py",
         "train/posttrain_retention.py", "train/posttrain_review.py", "train/posttrain_rewards.py", "train/posttrain_rollouts.py",
         "train/posttrain_runner.py", "train/posttrain_sandbox.py", "train/posttrain_state.py",
@@ -282,7 +282,7 @@ def verify_approval(directory: Path, release: dict[str, object], expected_sha: s
         raise ValueError("CD2 approval digest mismatch")
     _expect(document, {
         "campaign": CAMPAIGN_ID, "release": release, "independent_replay": release,
-        "runtime_sha256": runtime_identity(), "execution": sft_execution_policy("off", graph=True),
+        "runtime_sha256": runtime_identity(), "execution": sft_execution_policy("off"),
         "probe_sha256": B01_SFT_PROBE_SHA256, "parent_sha256": BASE_SHA, "incumbent_sha256": V5_SHA,
         "decision": "approved", "unresolved_blockers": [], "known_bad_scheduled": 0,
     })
@@ -347,7 +347,7 @@ def _check_trial(record: Mapping[str, object], mode: str, approval: str) -> None
         "stage": "calibrate", "calibrate_for": mode, "probes_executed": [mode],
         "approval_sha256": _sha(approval), "parent_sha256": BASE_SHA, "sft_fp8": "off",
         "world_size": ranks, "gpu": "H100!:4" if ranks == 4 else "H100!",
-        "batch_positions": 65_536, "max_seq_len": 2048, "sft_execution": sft_execution_policy("off", graph=True),
+        "batch_positions": 65_536, "max_seq_len": 2048, "sft_execution": sft_execution_policy("off"),
         "use_compile": True, "truncated_by_deadline": False, "qualified": True,
     })
     if record.get("stopped_early_reason") or record.get("calibration_failed"):
@@ -395,7 +395,7 @@ def calibration_rates(sft: dict[str, object], evaluation: dict[str, object], app
     _check_trial(sft, "sft", approval)
     inference = inference_rates(evaluation, approval)
     _expect(sft, {
-        "strict_operands": True, "gradient_parity": True, "update_parity": True, "rank_count": 4,
+        "fast_hopper": True, "gradient_parity": True, "update_parity": True, "rank_count": 4,
         "reload_exact": True, "diagnostics_exact": True, "readout_gap_version": 2,
     })
     maximum = sft.get("sim_max")
@@ -540,7 +540,7 @@ def verify_recovered_final(
     snapshot = cast("dict[str, object]", pointer["snapshot"])
     _expect(snapshot, {
         "step": step, "lineage_sha256": request["lineage_sha256"], "sft_probe_sha256": B01_SFT_PROBE_SHA256,
-        "sft_execution": sft_execution_policy("off", graph=True), "consumed_tokens": step * 65_536,
+        "sft_execution": sft_execution_policy("off"), "consumed_tokens": step * 65_536,
     })
     resume = directory / f"resume_step_{step:06d}.pt"
     meta = resume.with_suffix(".meta.json")
@@ -584,7 +584,7 @@ def check_production_boundary(  # noqa: PLR0913
     _expect(snapshot, {
         "stage": "sft", "input_sha256": release["manifest_sha256"], "parent_sha256": BASE_SHA,
         "lineage_sha256": run_id, "tokenizer_sha256": TOK_SHA, "corpus_sha256": CORPUS_SHA,
-        "sft_probe_sha256": B01_SFT_PROBE_SHA256, "sft_execution": sft_execution_policy("off", graph=True),
+        "sft_probe_sha256": B01_SFT_PROBE_SHA256, "sft_execution": sft_execution_policy("off"),
         "executed_steps": step, "scheduled_steps": step, "policy_version": step, "data_cursor": step,
         "consumed_tokens": step * 65536,
     })
@@ -626,7 +626,7 @@ def validate_recipe(payload: Mapping[str, object], release: Mapping[str, object]
         _expect(payload, {
             "gpu": "H100!:4" if mode == "sft" else "H100!", "parent_sha256": BASE_SHA,
             "parent_checkpoint": BASE_PATH, "required_milestone": "21b", "batch_positions": 65_536, "sft_fp8": "off", "peak_lr": 3e-5,
-            "sft_execution": sft_execution_policy("off", graph=True), "sft_probe_sha256": B01_SFT_PROBE_SHA256,
+            "sft_execution": sft_execution_policy("off"), "sft_probe_sha256": B01_SFT_PROBE_SHA256,
             "emb_lr_scale": 1.0, "radial_lr_scale": 1.0, "res_alpha_lr_scale": 1.0, "role_pairs_lr_scale": 1.0,
         })
         if mode == "sft":

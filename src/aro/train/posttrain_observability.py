@@ -182,7 +182,6 @@ class SftJournal:
     phase: str = ""
     segment_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     probes: list[dict[str, object]] = field(default_factory=list)
-    graph_reports: list[dict[str, object]] = field(default_factory=list)
     last_boundary: str = ""
     last_inference: str = ""
     failure: str = ""
@@ -280,7 +279,6 @@ class SftJournal:
             "sampled_updates": self.measurements,
             "warnings": self.warnings,
             "probe_reports": self.probes,
-            "graph_reports": self.graph_reports,
             "resume_sha256": self.last_boundary,
             "inference_sha256": self.last_inference,
             "applicability": {
@@ -367,6 +365,7 @@ def validate_sft_receipts(
             raise ValueError(f"Changed SFT {key} identity")
     if snapshot["sft_execution"] != lineage["execution"] or snapshot["sft_probe_sha256"] != lineage["probe"]:
         raise ValueError("Changed SFT policy or probe identity")
+    # Read-only validation for snapshots written before the Hopper transition.
     if "-graph-" in lineage["execution"]:
         validate_graph_reports(cast("list[dict[str, object]]", log["graph_reports"]))
     if lineage["probe"]:

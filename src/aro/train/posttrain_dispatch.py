@@ -70,7 +70,7 @@ class Review:
         request.update({
             "parent_checkpoint": admission.BASE_PATH, "parent_sha256": admission.BASE_SHA,
             "required_milestone": "21b", "batch_positions": 65_536, "peak_lr": 3e-5, "sft_fp8": "off",
-            "sft_execution": sft_execution_policy("off", graph=True),
+            "sft_execution": sft_execution_policy("off"),
             "emb_lr_scale": 1.0, "radial_lr_scale": 1.0, "res_alpha_lr_scale": 1.0, "role_pairs_lr_scale": 1.0,
             "sft_scored_tokens": self.identity["target"], "total_steps": self.identity["steps"],
             "long_sft_fraction": 0.0, "segment_end_step": self.identity["steps"], "checkpoint_interval_s": 0.0,

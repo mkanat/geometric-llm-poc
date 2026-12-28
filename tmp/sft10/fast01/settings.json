@@ -1,0 +1,9 @@
+{
+  "build": "/home/mkanat/projects/ai/tmp/sft10/release04/posttrain/data/pt_cd2_v10",
+  "campaign_cap_microusd": 10000000,
+  "external_microusd": 0,
+  "maximum_scored": 109730015,
+  "minimum_scored": 109730015,
+  "schema": "aro-cd2-v10-sft-1",
+  "sft_cap_microusd": 10000000
+}

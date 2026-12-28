@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 from aro.data.benchmark_registry import stable_json_sha256
@@ -193,7 +193,7 @@ def _mode_quote(
     if mode == "publish":
         return 600.0, 900
     if mode == "calibrate":
-        return 330.0, 900
+        return 190.0, 335
     if calibration is None:
         fail("Fresh numerical qualification is required before pricing production")
     schedule = make_posttrain_wsd(PEAK_LR, plan["exposure"]["total_steps"])
@@ -208,6 +208,7 @@ def _mode_quote(
     restore = (
         number(calibration["resume_s"], "resume", minimum=0.001) + 45.0
         if start
+        and "continuation" not in plan  # the pilot already prices a full restore
         else 0.0
     )
     quarters = {
@@ -259,11 +260,11 @@ def _segment_quote(
     total = plan["exposure"]["total_steps"]
     settle_s = number(calibration["settlement_s"], "host settlement", minimum=0.001)
 
-    @lru_cache(maxsize=None)
+    @cache
     def quote(first: int, stop: int) -> tuple[float, int]:
         return _mode_quote("train", plan, first, stop, calibration)
 
-    @lru_cache(maxsize=None)
+    @cache
     def max_stop(first: int, upper: int) -> int:
         step_s = max(calibration["warm_steps_s"])
         possible = int((MAX_REMOTE_SECONDS - CHECKPOINT_HEADROOM) / (1.2 * step_s))
@@ -366,7 +367,7 @@ def make_request(
         q["mode"] == "train" and r is not None and r["status"] == "failed_validation"
         for q, r in ledger
     ):
-        fail("A prior optimizer gate failed and requires independent review")
+        fail("A prior optimizer gate failed and requires investigation")
     start = end = 0
     published = _find_receipt(ledger, "publish", "published")
     qualified = _find_receipt(ledger, "calibrate", "qualified")
@@ -380,10 +381,13 @@ def make_request(
         if published is None:
             fail("Publish and verify the frozen V10 build first")
         pub_sha = published["publication_sha256"]
+        recovery = plan.get("continuation")
+        if recovery is not None:
+            start = recovery["step"]
         if mode == "calibrate":
             if qualified:
                 fail("The exact V10 recipe is already qualified")
-            end = TRIAL_STEPS
+            end = start + TRIAL_STEPS
         else:
             if qualified is None:
                 fail("Four disposable V10 updates must qualify before production")
@@ -405,8 +409,16 @@ def make_request(
             ):
                 fail("The measured qualification belongs to a different V10 plan")
             qualification = {"attempt": trial_attempt, "sha256": sha256_file(evidence)}
-            recovery = _find_recovery(ledger)
-            if recovery is not None:
+            if "continuation" in plan and (
+                calibration_data["start_step"] != start
+                or calibration_data["short_sft_pos_per_s"] < 25_000
+            ):
+                fail(
+                    "Production requires a representative, fast pilot from the source checkpoint"
+                )
+            settled = _find_recovery(ledger)
+            if settled is not None:
+                recovery = settled
                 start = recovery["step"]
                 local_recovery = (
                     _state_attempt(state, recovery["attempt"]) / "recovery.json"
@@ -427,6 +439,14 @@ def make_request(
         )
         - spent
     )
+    if "continuation" in plan:
+        phase_cost = sum(
+            r["charged_microusd"]
+            for q, r in ledger
+            if r is not None and (q["mode"] == "train") == (mode == "train")
+        )
+        phase_cap = 8_000_000 if mode == "train" else 2_000_000
+        available = min(available, phase_cap - phase_cost)
     if mode == "train":
         (
             end,
@@ -572,7 +592,7 @@ def _provider_cost(
         elapsed + extra_seconds + 2 * (1 + extra_count) + DISPATCH_MARGIN,
         request["mode"],
     )
-    provider = Decimal("0")
+    provider = Decimal(0)
     for row in billed:
         amount = Decimal(str(row["cost"]))
         if row["object_id"] != app or not amount.is_finite() or amount < 0:
@@ -623,7 +643,11 @@ def provider_evidence(local: Path, request: Record) -> Record:
         fail("Missing or invalid Modal app ID for post-exit accounting")
     if launch["request_sha256"] != stable_json_sha256(request):
         fail("Modal launch receipt belongs to a different request")
-    teardown = json.loads(_cli("container", "list", "--json"))
+    for _ in range(6):
+        teardown = json.loads(_cli("container", "list", "--json"))
+        if teardown == []:
+            break
+        time.sleep(2)
     if teardown != []:
         fail(
             "Modal still lists live containers. Settlement requires an empty teardown readback."
@@ -961,7 +985,7 @@ def _settle_artifacts(
     qualified = read_json(calibration, expected_sha256=qualifier["sha256"])
     prior = request["resume"]
     discarded = []
-    if prior is not None:
+    if prior is not None and prior != plan.get("continuation"):
         recovery = _state_attempt(state, prior["attempt"]) / "recovery.json"
         discarded = read_json(recovery, expected_sha256=prior["sha256"])[
             "discarded_updates"
@@ -1139,7 +1163,7 @@ def launch(state: Path, request: Record) -> Record:
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(
-        description="One-pass strict FP32 CD2 V10 Modal controller"
+        description="One-pass Hopper CD2 V10 continuation controller"
     )
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -1147,9 +1171,9 @@ def main() -> None:
         "prepare", help="Fully verify local packed data and freeze its training plan"
     )
     prepare_args.add_argument("--build", type=Path, required=True)
-    prepare_args.add_argument("--sft-cap", type=float, default=150.0)
-    prepare_args.add_argument("--campaign-cap", type=float, default=160.0)
-    prepare_args.add_argument("--external-usd", type=float, default=10.0)
+    prepare_args.add_argument("--sft-cap", type=float, default=10.0)
+    prepare_args.add_argument("--campaign-cap", type=float, default=10.0)
+    prepare_args.add_argument("--external-usd", type=float, default=0.0)
     prepare_args.add_argument("--min-scored", type=int, default=100_000_000)
     prepare_args.add_argument("--max-scored", type=int, default=120_000_000)
     for action in ("quote", "launch"):
@@ -1198,7 +1222,7 @@ def _dispatch_control(state: Path, args: argparse.Namespace) -> Record:
             minimum=args.min_scored,
             maximum=args.max_scored,
         )
-    elif args.action in {"launch", "quote"}:
+    if args.action in {"launch", "quote"}:
         request = make_request(
             state,
             args.mode,
@@ -1208,7 +1232,7 @@ def _dispatch_control(state: Path, args: argparse.Namespace) -> Record:
             now=time.time(),
         )
         return launch(state, request) if args.action == "launch" else request
-    elif args.action == "settle":
+    if args.action == "settle":
         return settle(state, args.attempt)
     fail("Unknown V10 controller action")
 

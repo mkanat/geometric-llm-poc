@@ -500,6 +500,22 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_execution",
+    size = "small",
+    srcs = ["test_posttrain_execution.py"],
+    deps = [
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:posttrain_config",
+        "//src/aro/train:posttrain_execution",
+        "//src/aro/train:posttrain_observability",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_posttrain_generated_actions",
     size = "small",
     srcs = ["test_posttrain_generated_actions.py"],
@@ -509,20 +525,6 @@ py_test(
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_tasks",
         "@pypi//pytest",
-    ],
-)
-
-py_test(
-    name = "test_posttrain_graph",
-    size = "small",
-    srcs = ["test_posttrain_graph.py"],
-    deps = [
-        "//src/aro:nn_utils",
-        "//src/aro/models:aro_lm",
-        "//src/aro/train:posttrain_graph",
-        "//src/aro/train:posttrain_observability",
-        "@pypi//pytest",
-        "@pypi//torch",
     ],
 )
 
@@ -1095,8 +1097,8 @@ pyright_test(
         ":test_posttrain_dispatch",
         ":test_posttrain_eval",
         ":test_posttrain_eval_calibration",
+        ":test_posttrain_execution",
         ":test_posttrain_generated_actions",
-        ":test_posttrain_graph",
         ":test_posttrain_judgments",
         ":test_posttrain_losses",
         ":test_posttrain_math_traces",

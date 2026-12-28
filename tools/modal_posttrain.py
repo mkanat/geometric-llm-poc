@@ -447,7 +447,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
         "checkpoint_interval_s": checkpoint_interval_s,
     }
     if stage in {"sft", "calibrate"}:
-        base["sft_execution"] = sft_execution_policy(plan.sft_fp8, graph=plan.build_id.startswith("pt_cd2_v9"))
+        base["sft_execution"] = sft_execution_policy(plan.sft_fp8)
         base["sft_probe_sha256"] = plan.sft_probe_sha256
     if stage == "sft":
         base.update(
@@ -844,7 +844,7 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
         return None
     if str(rec["gpu"]) != plan.gpu:
         return None
-    if rec.get("sft_execution", sft_execution_policy(plan.sft_fp8)) != sft_execution_policy(plan.sft_fp8):
+    if rec.get("sft_execution") != sft_execution_policy(plan.sft_fp8):
         return None
     if str(rec["sft_fp8"]) != plan.sft_fp8:
         return None

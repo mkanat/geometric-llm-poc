@@ -1,4 +1,4 @@
-"""Strict four-H100 worker for the frozen CD2 V10 full-epoch schedule."""
+"""Hopper four-H100 worker for the frozen CD2 V10 full-epoch schedule."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import random
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,21 +17,27 @@ import torch
 from aro.data.benchmark_registry import stable_json_sha256
 from aro.data.posttrain_data import load_bucket_metas, read_batch
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
-from aro.geometry import prewarm_static_geometry_cache
+from aro.kernels import (
+    fast_hopper_enabled,
+    get_flash_alg_attn,
+    get_geom_block_fusion,
+    hopper_fp8_safe_enabled,
+)
 from aro.nn_utils import seed_all
 from aro.train import posttrain_probes, train_lm
 from aro.train.distributed import barrier, broadcast_module_params
 from aro.train.distributed_worker import torchrun_process_group
-from aro.train.modal_train import (
-    portable_compile_cache_scope_for_tag,
-    posttrain_compile_workload_tag,
-)
 from aro.train.posttrain_calibration import SftCalibration, trial_summary
 from aro.train.posttrain_config import MODAL_H100_WITH_CPU_MEM_USD_PER_HOUR
 from aro.train.posttrain_observability import action_domains
-from aro.train.posttrain_runner import StageRunConfig, all_gather_objects, run_stage
+from aro.train.posttrain_runner import (
+    SftContinuation,
+    StageRunConfig,
+    all_gather_objects,
+    run_stage,
+)
 from aro.train.posttrain_worker import (
-    _train_numerics,
+    _posttrain_compile_scope,
     _validate_checkpoint_lineage,
     _verified_probe_panel,
 )
@@ -51,6 +57,8 @@ from tmp.sft10.train.contract import (
     SAVE_STEPS,
     SCHEMA,
     SEED,
+    SOURCE,
+    SOURCE_ROOT,
     TOK_SHA,
     WORLD_SIZE,
     Record,
@@ -64,7 +72,7 @@ from tmp.sft10.train.contract import (
 )
 from tmp.sft10.train.receipts import (
     CHECKPOINT_HEADROOM,
-    STRICT_NUMERICS,
+    HOPPER_NUMERICS,
     assert_replay,
     completion,
     replay_reference,
@@ -124,41 +132,14 @@ def reported_probe_transforms():
         yield
 
 
-@contextmanager
-def compile_scope(model, dev: torch.device, root: Path, plan: Record, *, primary: bool):
-    """Use the existing strict FP32 numerical settings and a V10-scoped compile cache."""
-    if (
-        model.token_emb.dtype != torch.float32
-        or os.environ.get("CUBLAS_WORKSPACE_CONFIG") != ":4096:8"
-    ):
-        fail("The optimizer process is missing the required strict FP32 inputs")
-    model.cfg = replace(model.cfg, readout_gap_version=2)
-    tag = posttrain_compile_workload_tag(
-        f"v10_{EXECUTION}_{plan['lineage_sha256']}",
-        asdict(model.cfg),
-        dtype=str(model.token_emb.dtype),
-        fp8=False,
-        bucket_lens=[BUCKET],
-        microbatch_tokens=BUCKET,
-    )
-    with (
-        _train_numerics(dev, fp8=False, strict=True),
-        portable_compile_cache_scope_for_tag(
-            tag,
-            use_compile=True,
-            output_root=root / ROOT,
-            dev=dev,
-            save_on_miss=primary,
-        ),
-    ):
-        prewarm_static_geometry_cache(BUCKET, dev, model.token_emb.dtype)
-        model.compile_backbone_layers()
-        yield
-
-
 def _numerical_environment(model, dev: torch.device) -> Record:
     evidence = {
         "master_dtype": str(model.token_emb.dtype),
+        "fast_hopper": fast_hopper_enabled(),
+        "fp8": hopper_fp8_safe_enabled(),
+        "flash_alg_attn": get_flash_alg_attn(),
+        "geom_block_fusion": get_geom_block_fusion(),
+        "compiled_backbone": model.compiled_backbone_active,
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
         "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
         "cudnn_tf32": torch.backends.cudnn.allow_tf32,
@@ -173,8 +154,8 @@ def _numerical_environment(model, dev: torch.device) -> Record:
         "device": torch.cuda.get_device_name(dev),
         "device_capability": list(torch.cuda.get_device_capability(dev)),
     }
-    if any(evidence[key] != value for key, value in STRICT_NUMERICS.items()):
-        fail("The actual compiled runtime differs from the strict IEEE FP32 recipe")
+    if any(evidence[key] != value for key, value in HOPPER_NUMERICS.items()):
+        fail("The actual compiled runtime differs from the compiled Hopper SFT recipe")
     return evidence
 
 
@@ -184,6 +165,27 @@ def recovery(root: Path, plan: Record, request: Record, *, primary: bool):
     ref = request["resume"]
     if ref is None:
         yield None, None, []
+        return
+    if ref == SOURCE:
+        old = root / SOURCE_ROOT / "attempts" / ref["attempt"]
+        receipt = read_json(old / "recovery.json", expected_sha256=ref["sha256"])
+        pointer = read_json(
+            old / "latest_boundary.json", expected_sha256=ref["pointer_sha256"]
+        )
+        if (
+            pointer != receipt["pointer"]
+            or receipt["lineage_sha256"] != ref["lineage_sha256"]
+            or request["start_step"] != receipt["step"]
+            or receipt["step"] != ref["step"]
+            or pointer["resume_sha256"] != ref["resume_sha256"]
+            or pointer["snapshot"]["input_sha256"]
+            != plan["exposure"]["manifest_sha256"]
+            or pointer["snapshot"]["scored_tokens"] != ref["scored_tokens"]
+        ):
+            fail("Continuation differs from the settled V10 source")
+        # run_stage authenticates the actual bytes and checks optimizer and schedule.
+        # The unsaved FP32 tail supplies no state for this new arithmetic trajectory.
+        yield old / f"resume_step_{ref['step']:06d}.pt", ref["pointer_sha256"], []
         return
     old = root / attempt_relpath(ref["attempt"])
     receipt = read_json(old / "recovery.json", expected_sha256=ref["sha256"])
@@ -277,7 +279,7 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
         if ctx.world_size != WORLD_SIZE or "H100" not in torch.cuda.get_device_name(
             dev
         ):
-            fail("V10 strict qualification requires the matched four H100 ranks")
+            fail("V10 Hopper qualification requires the matched four H100 ranks")
         if ctx.is_primary:
             validate_build(build, plan, full=False)
             if sha256_file(tok_path) != TOK_SHA:
@@ -296,9 +298,15 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
         broadcast_module_params(model, ctx)
         random.seed(SEED)
         seed_all(SEED)
+        # Use deterministic indexed gradient reductions for exact control replay.
+        torch.use_deterministic_algorithms(mode=True)
         metadata = load_bucket_metas(build, [BUCKET])[BUCKET]
         total_steps = plan["exposure"]["total_steps"]
-        trial = SftCalibration(began) if request["mode"] == "calibrate" else None
+        trial = (
+            SftCalibration(began, start_step=request["start_step"])
+            if request["mode"] == "calibrate"
+            else None
+        )
         if trial is None and qualification is None:
             fail("Production requires a disposable numerical qualification")
         training_log = attempt / "telemetry.jsonl"
@@ -341,20 +349,19 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
                     allow_wrap=False,
                 )
                 base = LOCAL_ROWS * (WORLD_SIZE * step + rank)
-                microbatches: list[object] = []
-                for row in range(LOCAL_ROWS):
-                    row_slice = slice(row, row + 1)
-                    x, y, mask = (
-                        data.x[row_slice],
-                        data.y[row_slice],
-                        data.mask[row_slice],
-                    )
-                    labels = action_domains(
-                        y, mask, metadata[base + row : base + row + 1]
-                    )
-                    microbatches.append((x, y, mask, labels))
-                return microbatches
+                labels = action_domains(
+                    data.y, data.mask, metadata[base : base + LOCAL_ROWS]
+                )
+                return [(data.x, data.y, data.mask, labels)]
 
+            change = None
+            if request["resume"] == SOURCE:
+                change = SftContinuation(
+                    lineage_sha256=SOURCE["lineage_sha256"],
+                    pointer_sha256=SOURCE["pointer_sha256"],
+                    step=SOURCE["step"],
+                    scored_tokens=SOURCE["scored_tokens"],
+                )
             cfg = StageRunConfig(
                 stage="sft",
                 total_steps=total_steps,
@@ -376,12 +383,25 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
                 checkpoint_interval_s=0 if trial is not None else SAVE_SECONDS,
                 hourly_usd_rate=MODAL_H100_WITH_CPU_MEM_USD_PER_HOUR * WORLD_SIZE,
                 track_sft=True,
-                capture_sft=True,
+                continuation=change,
                 execution_policy=EXECUTION,
                 resume_pointer_sha256=pointer_sha,
             )
             with (
-                compile_scope(model, dev, runs_root, plan, primary=ctx.is_primary),
+                _posttrain_compile_scope(
+                    model,
+                    stage="sft",
+                    bucket_lens=[BUCKET],
+                    dev=dev,
+                    payload={
+                        "sft_fp8": "off",
+                        "sft_execution": EXECUTION,
+                        "campaign_attempt": request["attempt"],
+                        "approval_sha256": plan["lineage_sha256"],
+                    },
+                    output_root=runs_root / ROOT,
+                    is_primary=ctx.is_primary,
+                ),
                 reported_probe_transforms(),
             ):
                 rank_numerics = all_gather_objects(
@@ -477,7 +497,10 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
             worker_result["readback_s"] = time.perf_counter() - readback_start
             if trial is not None:
                 worker_result.update(
-                    trial_summary(attempt / resume_name, ranks), qualified=True
+                    trial_summary(
+                        attempt / resume_name, ranks, start_step=request["start_step"]
+                    ),
+                    qualified=True,
                 )
             if terminal:
                 write_once(

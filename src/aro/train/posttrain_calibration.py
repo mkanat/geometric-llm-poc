@@ -98,10 +98,12 @@ class ExactUpdate:
 
 @dataclass(slots=True)
 class UpdateParity:
-    """Compare selected eager and fixed-shape graph updates from the same fresh parent."""
+    """Compare selected-action updates from the same parent or verified optimizer cursor."""
 
     params: Sequence[Tensor]
     opt: torch.optim.Optimizer
+    resume_step: int = 0
+    original_state: list[dict[str, Tensor]] = field(default_factory=list, init=False)
     initial: list[Tensor] = field(init=False)
     rng: dict[str, object] = field(init=False)
     eager_logp: list[Tensor] = field(default_factory=list)
@@ -109,9 +111,15 @@ class UpdateParity:
     deltas: list[Tensor] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        """Refuse to use a running training optimizer as a trial."""
-        if self.opt.state or not self.params:
-            raise ValueError("SFT qualification requires fresh AdamW")
+        """For a continuation, rewind the moments as well as the weights after each control."""
+        if not self.params or (self.opt.state and not self.resume_step):
+            raise ValueError("SFT qualification requires fresh AdamW or an explicit continuation")
+        if self.resume_step:
+            for p in self.params:
+                state = cast("dict[str, Tensor]", self.opt.state.get(p, {}))
+                if set(state) != {"step", "exp_avg", "exp_avg_sq"} or state["step"].item() != self.resume_step:
+                    raise ValueError("SFT optimizer cursor differs from the continuation")
+                self.original_state.append({k: v.to("cpu", copy=True) for k, v in state.items()})
         self.initial = [p.detach().clone() for p in self.params]
         self.rng = capture_local_rng_state(self.params[0].device)
 
@@ -119,8 +127,14 @@ class UpdateParity:
     def _reset(self) -> None:
         for dest, original in zip(self.params, self.initial, strict=True):
             _ = dest.copy_(original)
-        self.opt.state.clear()
-        self.opt.zero_grad(set_to_none=False)
+        if self.original_state:
+            for p, original in zip(self.params, self.original_state, strict=True):
+                current = cast("dict[str, Tensor]", self.opt.state[p])
+                for key, value in original.items():
+                    _ = current[key].copy_(value)
+        else:
+            self.opt.state.clear()
+        self.opt.zero_grad(set_to_none=True)
         _check_rng(self.rng, self.params[0].device)
 
     @torch.no_grad()
@@ -151,7 +165,7 @@ class UpdateParity:
         }
         for key, error in errors.items():
             if not math.isfinite(error) or error > PARITY_LIMITS[key]:
-                raise ValueError(f"Strict eager vs compiled SFT {key} failed at {error}")
+                raise ValueError(f"Control vs compiled SFT {key} failed at {error}")
         self.gradients.clear()
         self.deltas.clear()
         ref = ExactUpdate.capture(self.params, self.opt)
@@ -164,6 +178,7 @@ class SftCalibration:
     """Time real updates and checkpoint publication separately from disposable controls."""
 
     start: float
+    start_step: int = 0
     startup_s: float = 0.0
     excluded_s: float = 0.0
     step_s: list[float] = field(default_factory=list)
@@ -174,7 +189,7 @@ class SftCalibration:
     reload_s: float = 0.0
 
     def check_trajectory(self, params: Sequence[Tensor], opt: torch.optim.Optimizer) -> None:
-        """Assert bitwise identity with the same graph step without monitoring."""
+        """Assert bitwise identity with the same compiled update without monitoring."""
         if self.expected is None:
             raise ValueError("Missing diagnostic-free trajectory")
         self.expected.verify(params, opt)
@@ -198,7 +213,8 @@ class SftCalibration:
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         self.reload_s = time.perf_counter() - start
-        if snap.step != TRIAL_STEPS or snap.data_cursor != TRIAL_STEPS or snap.consumed_tokens != TRIAL_STEPS * 65_536:
+        end = self.start_step + TRIAL_STEPS
+        if snap.step != end or snap.data_cursor != end or snap.consumed_tokens != end * 65_536:
             raise ValueError("Incomplete SFT calibration boundary")
         before.verify(params, opt)
 
@@ -261,12 +277,15 @@ def rank_summary(records: object) -> dict[str, object]:
     }
 
 
-def trial_summary(path: Path, rank_records: Sequence[dict[str, object]]) -> dict[str, object]:
-    """Require actual probe and graph evidence, and use the slowest rank for every warm step."""
+def trial_summary(path: Path, rank_records: Sequence[dict[str, object]], *, start_step: int = 0) -> dict[str, object]:
+    """Require actual endpoint probes and use the slowest rank for every warm step."""
     summary = rank_summary(list(rank_records))
     log = validate_sft_boundary(path)
+    lineage = cast("dict[str, str]", log["lineage"])
+    if not lineage["execution"].startswith("hopper-bf16-"):
+        raise ValueError("SFT trial did not use the Hopper execution policy")
     reports = cast("list[dict[str, object]]", log["probe_reports"])
-    if [r["step"] for r in reports] != [0, TRIAL_STEPS]:
+    if [r["step"] for r in reports] != [start_step, start_step + TRIAL_STEPS]:
         raise ValueError("Missing SFT calibration probes")
     maximum = 0.0
     for report in reports:
@@ -280,6 +299,6 @@ def trial_summary(path: Path, rank_records: Sequence[dict[str, object]]) -> dict
         **summary,
         "probe_s": max(float(str(r["elapsed_s"])) for r in reports),
         "sim_max": maximum, "rank_measurements": list(rank_records), "segment_id": log["segment_id"],
-        "strict_operands": True, "gradient_parity": True, "update_parity": True,
-        "diagnostics_exact": True, "reload_exact": True, "graph_reports": log["graph_reports"],
+        "fast_hopper": True, "gradient_parity": True, "update_parity": True,
+        "diagnostics_exact": True, "reload_exact": True,
     }

@@ -39,7 +39,7 @@ def _settle(directory: Path, dispatch: Dispatch) -> CampaignLedger:
         "request_sha256": stable_json_sha256(request), "approval_sha256": request["approval_sha256"],
         "lineage_sha256": request["lineage_sha256"], "parent_sha256": admission.BASE_SHA,
         "sft_fp8": "off", "batch_positions": 65_536, "max_seq_len": 2048, "startup_s": 5,
-        "sft_execution": sft_execution_policy("off", graph=True), "use_compile": True,
+        "sft_execution": sft_execution_policy("off"), "use_compile": True,
         "truncated_by_deadline": False, "readout_gap_version": 2,
     }
     if mode == "eval":
@@ -65,7 +65,7 @@ def _settle(directory: Path, dispatch: Dispatch) -> CampaignLedger:
             "errors": dict.fromkeys(PARITY_LIMITS, 0.0), "diagnostics_exact": True,
         } for rank in range(4)]
         trial.update({
-            "strict_operands": True, "gradient_parity": True, "update_parity": True, "rank_count": 4,
+            "fast_hopper": True, "gradient_parity": True, "update_parity": True, "rank_count": 4,
             "reload_exact": True, "diagnostics_exact": True, "sim_max": 0.00001, "steps_completed": 4,
             "consumed_tokens": 4 * 65_536, "final_loss": 4.2, "probe_s": 1,
             "rank_measurements": records, **rank_summary(records),

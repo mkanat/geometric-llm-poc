@@ -12,10 +12,8 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import importlib
 import json
 import math
-import os
 import random
 import re
 import threading
@@ -78,7 +76,6 @@ from aro.data.scaling_corpus import (
 )
 from aro.geometry import prewarm_static_geometry_cache
 from aro.inference import StaticInferenceSession, compile_decode_layers
-from aro.kernels import aro_runtime_mode, fast_hopper_mode, hopper_fp8_mode
 from aro.nn_utils import backward_loss, highest_precision_scope, module_device, seed_all
 from aro.train.distributed import (
     CoalescedGradAllReducer,
@@ -109,7 +106,6 @@ from aro.train.posttrain_config import (
     EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
-    STRICT_SFT_MICROBATCH_TOKENS,
     calibration_probes_for_mode,
     eval_baseline_cache_index_relpath,
     gpu_hourly_rate_usd,
@@ -132,6 +128,13 @@ from aro.train.posttrain_eval import (
     validate_eval_roster,
 )
 from aro.train.posttrain_eval_calibration import dev_timings, price_public_work
+from aro.train.posttrain_execution import (
+    check_sft_execution,
+    evaluation_numerics,
+    microbatch_budget,
+    microbatch_rows,
+    training_numerics,
+)
 from aro.train.posttrain_losses import PairLossConfig, PolicyLossConfig, masked_nll
 from aro.train.posttrain_observability import action_domains, validate_sft_boundary
 from aro.train.posttrain_probes import load_probe_panel
@@ -192,7 +195,6 @@ from aro.train.public_eval import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
-    from contextlib import AbstractContextManager
 
     from tokenizers import Tokenizer
 
@@ -513,46 +515,7 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913
     return cache
 
 
-_CUDA_DEFAULT_MICROBATCH_TOKENS = 16_384
-_CUDA_LONG_MICROBATCH_TOKENS = 8_192
 _CUDA_DEFAULT_CHUNK_SIZE = 2_048
-
-
-@contextmanager
-def _train_numerics(dev: torch.device, *, fp8: bool, strict: bool) -> Generator[None]:
-    if dev.type != "cuda":
-        yield
-        return
-    if not strict:
-        with highest_precision_scope(), fast_hopper_mode(), hopper_fp8_mode("safe" if fp8 else "off"):  # pragma: no cover
-            yield
-        return
-    if fp8:
-        raise ValueError("Strict post-training cannot enable FP8")
-    env = {"TORCHINDUCTOR_NUMERICS": "strict", "TRITON_DEFAULT_FP_FUSION": "0"}
-    saved = {key: os.environ.get(key) for key in env}
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    try:
-        os.environ.update(env)
-        if os.environ.get("CUBLAS_WORKSPACE_CONFIG") == ":4096:8":
-            torch.use_deterministic_algorithms(mode=True)
-        config = importlib.import_module("torch._inductor.config")
-        patch = cast("Callable[[dict[str, object]], AbstractContextManager[object]]", config.patch)
-        with (
-            highest_precision_scope(),
-            aro_runtime_mode("reference"),
-            hopper_fp8_mode("off"),
-            patch({"numerics": "strict", "triton.enable_fp_fusion": False}),
-        ):
-            yield
-    finally:
-        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
-        for key, old in saved.items():
-            if old is None:
-                _ = os.environ.pop(key, None)
-            else:
-                os.environ[key] = old
 
 
 @contextmanager
@@ -570,20 +533,15 @@ def _posttrain_compile_scope(  # noqa: PLR0913
     use_compile = dev.type == "cuda"
     mode = str(payload.get("sft_fp8", "off"))
     fp8 = mode == "safe"
-    strict = stage == "sft" and not fp8
-    policy = sft_execution_policy(mode, graph=bool(payload.get("campaign_attempt"))) if stage == "sft" else ""
+    policy = sft_execution_policy(mode) if stage == "sft" else ""
     if stage == "sft":
         if payload.get("sft_execution", policy) != policy:
             raise ValueError("SFT execution policy does not match this worker")
-        if strict and use_compile and any(p.dtype != torch.float32 for p in model.parameters()):
-            raise ValueError("Strict SFT requires FP32 weights")
-        if strict:
-            model.cfg = replace(model.cfg, readout_gap_version=2)
+        model.cfg = replace(model.cfg, readout_gap_version=2)
+        _ = model.train()
     uniq_lens = sorted(set(bucket_lens))
     max_len = max(uniq_lens, default=model.cfg.max_seq_len)
-    mb_tokens = _CUDA_DEFAULT_MICROBATCH_TOKENS if max_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
-    if strict:
-        mb_tokens = STRICT_SFT_MICROBATCH_TOKENS
+    mb_tokens = microbatch_budget(max_len)
     workload = f"{stage}_{policy}" if stage == "sft" else stage
     if stage == "sft" and payload.get("campaign_attempt"):
         workload += "_" + str(payload["approval_sha256"])
@@ -595,7 +553,7 @@ def _posttrain_compile_scope(  # noqa: PLR0913
         bucket_lens=uniq_lens,
         microbatch_tokens=mb_tokens,
     )
-    with _train_numerics(dev, fp8=fp8, strict=strict), portable_compile_cache_scope_for_tag(
+    with training_numerics(dev, fp8=fp8), portable_compile_cache_scope_for_tag(
         tag,
         use_compile=use_compile,
         output_root=output_root,
@@ -606,20 +564,9 @@ def _posttrain_compile_scope(  # noqa: PLR0913
             for b_len in uniq_lens:
                 prewarm_static_geometry_cache(b_len, dev, model.token_emb.dtype)
             model.compile_backbone_layers()
+            if stage == "sft":
+                check_sft_execution(model, policy)
         yield
-
-
-def _microbatch_rows(row_len: int, local_rows: int, dev: torch.device) -> int:
-    if dev.type == "cuda":
-        budget = _CUDA_DEFAULT_MICROBATCH_TOKENS if row_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
-        return max(1, min(local_rows, budget // row_len))
-    return 1
-
-
-def _sft_microbatch_rows(row_len: int, local_rows: int, dev: torch.device, payload: dict[str, object]) -> int:
-    if dev.type == "cuda" and payload.get("sft_fp8", "off") == "off":
-        return max(1, min(local_rows, STRICT_SFT_MICROBATCH_TOKENS // row_len))
-    return _microbatch_rows(row_len, local_rows, dev)
 
 
 def _default_chunk_size(dev: torch.device) -> int:
@@ -635,7 +582,7 @@ def _hourly_rate_from_payload(payload: dict[str, object], world_size: int, devic
 
 def _verified_probe_panel(tok_path: Path | None, tokenizer_sha256: str, expected: object) -> ProbePanel:
     if tok_path is None:
-        raise ValueError("Strict SFT requires the verified diagnostic panel and tokenizer")
+        raise ValueError("SFT requires the verified diagnostic panel and tokenizer")
     panel = load_probe_panel(tok_path.parent / "eval" / "dev.bin", tok_path.parent / "token_byte_lengths.bin", tokenizer_sha256)
     if panel.digest() != expected:
         raise ValueError("Frozen SFT diagnostic panel differs from the approved identity")
@@ -698,14 +645,14 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
     track_sft = not manifest.is_fixture
     probe_panel = (
         _verified_probe_panel(tok_path, tokenizer_sha256, payload.get("sft_probe_sha256"))
-        if track_sft and payload.get("sft_fp8", "off") == "off" else None
+        if track_sft else None
     )
     metadata = load_bucket_metas(build_dir, sorted({b for b, _ in schedule})) if track_sft else None
     step_plan = _sft_step_plan(schedule, repeat=repeat)
 
     def _batch_fn(step: int, rank: int) -> list[object]:
         b_len, local_windows, b_step = step_plan[step]
-        micro_windows = _sft_microbatch_rows(b_len, local_windows, dev, payload)
+        micro_windows = microbatch_rows(b_len, local_windows, dev)
         b = read_batch(
             build_dir,
             b_step,
@@ -733,10 +680,7 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
             str(payload["resume_pointer_sha256"]) if payload.get("campaign_attempt") and resume_from is not None else None
         ),
         track_sft=track_sft,
-        capture_sft=bool(payload.get("campaign_attempt")),
-        execution_policy=sft_execution_policy(
-            str(payload.get("sft_fp8", "off")), graph=bool(payload.get("campaign_attempt")),
-        ),
+        execution_policy=sft_execution_policy(str(payload.get("sft_fp8", "off"))),
         total_steps=total_steps,
         segment_end_step=seg_end if trial is None else TRIAL_STEPS,
         peak_lr=float(str(payload["peak_lr"])),
@@ -870,7 +814,7 @@ def _run_pref_stage(  # noqa: PLR0913
     if batch_pairs <= 0 or batch_pairs % ctx.world_size != 0:
         raise ValueError(f"batch_pairs={batch_pairs} must be a positive multiple of world_size={ctx.world_size}")
     local_pairs = batch_pairs // ctx.world_size
-    micro_pairs = _microbatch_rows(manifest.pref_slot_len, local_pairs, dev)
+    micro_pairs = microbatch_rows(manifest.pref_slot_len, local_pairs, dev)
     pref_mode = cast("PrefLossMode", str(payload.get("pref_mode", "simpo")))
     chunk_size = _default_chunk_size(dev)
     allow_wrap = bool(payload.get("allow_fixture"))
@@ -1901,7 +1845,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     truncated = True
                     break
                 avail_w = max(1, manifest.buckets[b_len].num_windows // ctx.world_size)
-                cal_local_batch = _sft_microbatch_rows(b_len, avail_w, dev, payload)
+                cal_local_batch = microbatch_rows(b_len, min(avail_w, max(1, batch_positions // (ctx.world_size * b_len))), dev)
                 b = read_batch(
                     build_dir,
                     0,
@@ -1969,7 +1913,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             pref_probe_model = copy.deepcopy(model)
             _ = pref_probe_model.train()
             avail_pairs = max(1, manifest.pref_pairs // ctx.world_size)
-            cal_local_pairs = _microbatch_rows(manifest.pref_slot_len, avail_pairs, dev)
+            cal_local_pairs = microbatch_rows(manifest.pref_slot_len, avail_pairs, dev)
             px, py, cm, rm, _ = read_pref_batch(
                 build_dir,
                 0,
@@ -2045,7 +1989,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
         # Timed representative eval slice.
         if run_eval_probe and not truncated:
-            if run_sft_probe and sft_fp8_mode == "off":
+            if run_sft_probe:
                 model.cfg = replace(model.cfg, readout_gap_version=2)
             eval_slice_n = max(1, min(4, int(str(payload.get("eval_cases_per_domain", 2 if enforce_c8 else 1)))))
             eval_cap = int(str(payload.get("eval_max_new_tokens", cal_rl_cap)))
@@ -3612,7 +3556,7 @@ def _campaign_eval_scope(
         "eval_cd2_" + str(payload["approval_sha256"]), asdict(model.cfg), dtype=str(model.token_emb.dtype),
         fp8=False, bucket_lens=[512, 1024], microbatch_tokens=CD2_DECODE_ROWS,
     )
-    with _train_numerics(dev, fp8=False, strict=True), portable_compile_cache_scope_for_tag(
+    with evaluation_numerics(dev), portable_compile_cache_scope_for_tag(
         tag, use_compile=True, output_root=output_root, dev=dev,
     ):
         if not torch.are_deterministic_algorithms_enabled():

@@ -15,8 +15,8 @@ from tmp.sft10.train import contract, control, receipts
 os.umask(0o077)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-STATE = ROOT / "prod04"
-PLAN_SHA = "a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633"
+STATE = ROOT / "fast01"
+PLAN_SHA = "e67663ebc104678e535272cc2b3fbc71e1969ed6fc5f907c719337e1b8865813"
 
 
 def audit(state=STATE):
@@ -32,16 +32,36 @@ def audit(state=STATE):
         gates["scored_tokens"] == exp["scored_tokens"] == 109730015
         and exp["total_steps"] == 4260
     )
-    progress = spent = remaining = reported = maxgrad = maxsim = clipped = intervals = (
-        samples
-    ) = probes = lost = lost_tokens = 0
-    cumulative = Counter()
-    losses = Counter()
-    stages = []
-    cursor = qual = published = None
-    warnings = Counter()
+    prior = contract.read_json(HERE / "audit-003120.json", expected_sha256="0e2f664e51ddf2f7772774627312917c9d6c82f78865e50c90a02ee7eb9e91f0")
+    cursor = plan["continuation"]
+    progress = cursor["step"]
+    assert progress == prior["steps"] and not prior["pending"]
+    source_path = ROOT / "prod04" / "attempts" / cursor["attempt"]
+    source = contract.read_json(source_path / "recovery.json", expected_sha256=cursor["sha256"])
+    source_ptr = contract.read_json(source_path / "latest_boundary.json", expected_sha256=cursor["pointer_sha256"])
+    assert source_ptr == source["pointer"] and source_ptr["resume_sha256"] == cursor["resume_sha256"]
+    assert source_ptr["snapshot"]["input_sha256"] == exp["manifest_sha256"]
+    counts = source_ptr["snapshot"]["sft_counters"]
+    cumulative = Counter({d: counts[d + "_tokens"] for d in exp["domain_order"]})
+    losses = Counter({d: counts[d + "_nll_sum"] for d in exp["domain_order"]})
+    assert cumulative.total() == prior["scored"] == cursor["scored_tokens"]
+    assert math.isclose(losses.total() / cumulative.total(), prior["nll"], rel_tol=1e-10)
+    maxgrad, maxsim, clipped = prior["maxgrad"], prior["maxsim"], prior["clipped"]
+    intervals, samples, probes = prior["intervals"], prior["samples"], prior["probes"]
+    lost, lost_tokens = prior["discarded_steps"], prior["discarded_tokens"]
+    stages = list(prior["segments"])
+    warnings = Counter(prior["warnings"])
+    qual = published = None
+    spent = remaining = reported = 0
     replay = []
     trace = hashlib.sha256()
+    for stage in stages:
+        folder = ROOT / "prod04" / "attempts" / stage["attempt"]
+        rows = receipts.step_rows(folder / "telemetry.jsonl", tolerate_torn_tail=True)
+        for row in rows:
+            if row["step"] <= stage["end"]:
+                trace.update(bytes.fromhex(receipts.step_sha256(row)))
+    assert trace.hexdigest() == prior["trace_sha"]
     history = sorted(control.history(state), key=lambda row: row[0]["created_unix"])
     for q, settled in history:
         receipts.verify_request(q, plan, PLAN_SHA)
@@ -198,6 +218,7 @@ def audit(state=STATE):
             )
             for d in exp["domain_order"]
         },
+        original_bound=prior["charged"],
         charged=spent / 1e6,
         reported=reported / 1e6,
         pending=remaining / 1e6,
@@ -211,5 +232,5 @@ if __name__ == "__main__":
     if result["segments"]:
         print(result["segments"][-1])
         path = HERE / f"audit-{result['steps']:06d}.json"
-        if not result["pending"]:
+        if result["steps"] > contract.SOURCE["step"] and not result["pending"]:
             contract.write_once(path, result)

@@ -1,7 +1,8 @@
 # ARO Training & Modal Hardware Defaults
 
 - **Modal GPU:** `H100!` (`DEFAULT_MODAL_GPU` in `train/modal_train.py`) — Arm C equation-of-record production GPU (`6x128, K=128, 14L, d=768, f=2688, H=4, m=96, b=192`, `151M` params).
-- **Precision & runtime:** Strict IEEE `float32` (`allow_tf32=False`, zero `bf16`) with fixed-shape CUDA Graph replay (`use_cuda_graph=True`, bitwise identical to eager). Use `--precision fp64` on `H100` or `A100-40GB` when 15-digit verification is needed.
+- **CUDA SFT:** Use the shared compiled Hopper training path in `train/posttrain_execution.py` and `train/posttrain_worker.py`. Keep selective BF16, FP32 masters, fused kernels, readout v2 and the 16,384-position local budget at lengths through 2,048. Disabling FP8 keeps this path active. Verify the actual microbatch and measured pilot throughput against the last successful comparable SFT before scaling. Keep strict reference probes and scoring separate.
+- **Reference precision & runtime:** Strict IEEE `float32` (`allow_tf32=False`, zero `bf16`) with fixed-shape CUDA Graph replay (`use_cuda_graph=True`, bitwise identical to eager). Use `--precision fp64` on `H100` or `A100-40GB` when 15-digit verification is needed.
 - **Phase 2 runtime optimizations:**
   - *Long pretraining runs (`>= 10` min):* Enable `torch.compile` with `TORCHINDUCTOR_NUMERICS=strict`, `TRITON_DEFAULT_FP_FUSION=0`, and a persistent `TORCHINDUCTOR_CACHE_DIR` on the `/runs` Modal volume to amortize compile cost across resumed segments—gated on automated eager-vs-compiled FP32 parity and `Sim(N)` invariance (`<= 1e-4`) before promoting.
   - *Stage 3 variable-length adaptation:* Pad synthetic batches into fixed length buckets (e.g., `{32, 64, 96, 128}`) to enable CUDA Graph replay or compiled kernels without dynamic-shape recompilation.

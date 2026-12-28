@@ -14,6 +14,7 @@ import json
 import math
 import operator
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -34,7 +35,8 @@ from aro.train.distributed import (
     barrier,
 )
 from aro.train.posttrain_calibration import TRIAL_STEPS, UpdateParity
-from aro.train.posttrain_graph import FixedActionGraph
+from aro.train.posttrain_config import sft_execution_policy
+from aro.train.posttrain_execution import check_sft_execution, microbatch_rows
 from aro.train.posttrain_losses import (
     PairLossConfig,
     PairScores,
@@ -354,8 +356,6 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     grad_clip: float = 1.0,
     params: Sequence[torch.nn.Parameter] | None = None,
     sample: UpdateSample | None = None,
-    graph: FixedActionGraph | None = None,
-    attribution: DomainLoss | None = None,
 ) -> StepResult:
     """Accumulate local numerators, all-reduce sums globally, divide by global denominator, clip, step.
 
@@ -364,10 +364,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     """
     dev = module_device(model)
     active_params = [p for p in model.parameters() if p.requires_grad] if params is None else params
-    if graph is None:
-        opt.zero_grad(set_to_none=True)
-    else:
-        graph.begin(opt)
+    opt.zero_grad(set_to_none=True)
 
     local_num = 0.0
     local_cnt = 0.0
@@ -387,7 +384,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     local_nonfinite = False
 
     for mb in microbatches:
-        terms = compute_terms(mb) if graph is None else graph.accumulate(mb, attribution)
+        terms = compute_terms(mb)
         num_val = float(terms.numerator.detach().item())
         cnt_val = float(terms.count.detach().item())
         if not math.isfinite(num_val) or not math.isfinite(cnt_val):
@@ -409,8 +406,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         local_pair_cnt += terms.metrics.get("pair_count", 0.0)
         local_consumed_toks += terms.metrics.get("consumed_tokens", 0.0)
         if terms.has_signal and cnt_val > 0.0:
-            if graph is None:
-                backward_loss(terms.numerator)
+            backward_loss(terms.numerator)
             local_num += num_val
             local_has_signal = True
 
@@ -541,6 +537,36 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
 
 
 @dataclass(frozen=True, slots=True)
+class SftContinuation:
+    """Bind a single transition from the retired CD2 runtime to an authenticated optimizer snapshot."""
+
+    lineage_sha256: str
+    pointer_sha256: str
+    step: int
+    scored_tokens: int
+
+    def check_source(self, cfg: StageRunConfig, resume: Path | None, probe: ProbePanel | None) -> None:
+        """Refuse implicit precision changes or a new schedule masquerading as a resume."""
+        if resume is None or probe is None or not cfg.track_sft or cfg.stage != "sft":
+            raise ValueError("SFT transition requires a verified optimizer checkpoint and probe")
+        if not self.pointer_sha256 or cfg.resume_pointer_sha256 != self.pointer_sha256:
+            raise ValueError("SFT transition pointer mismatch")
+        if not cfg.lineage_sha256 or not self.lineage_sha256 or cfg.lineage_sha256 == self.lineage_sha256:
+            raise ValueError("SFT transition requires distinct source and target lineages")
+        if cfg.execution_policy != sft_execution_policy("off") or not 0 < self.step < cfg.total_steps or self.scored_tokens <= 0:
+            raise ValueError("Invalid SFT execution transition")
+
+    def check_cursor(self, snapshot: BoundarySnapshot) -> None:
+        """Require the pinned cursor and the old CD2 execution policy."""
+        if (
+            snapshot.step != self.step or snapshot.scored_tokens != self.scored_tokens
+            or snapshot.consumed_tokens != self.step * 65_536
+            or snapshot.sft_execution != "reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2"
+        ):
+            raise ValueError("Mismatched source for SFT execution transition")
+
+
+@dataclass(frozen=True, slots=True)
 class StageRunConfig:
     """Configuration for executing an SFT or Preference training stage."""
 
@@ -566,7 +592,7 @@ class StageRunConfig:
     checkpoint_interval_s: float = 600.0
     hourly_usd_rate: float = 0.0
     track_sft: bool = False
-    capture_sft: bool = False
+    continuation: SftContinuation | None = None
     execution_policy: str = ""
     resume_pointer_sha256: str | None = None
 
@@ -590,41 +616,49 @@ class StageRunResult:
     recommended_lr_scale: float = 1.0
 
 
-def _calibration_graph(  # noqa: PLR0913
+def _calibrate_sft_update(  # noqa: PLR0913
     model: AROLanguageModel, opt: torch.optim.Optimizer, reducer: CoalescedGradAllReducer,
     ctx: DistributedContext, mbs: Sequence[object], *, cfg: StageRunConfig, trial: SftCalibration,
-) -> FixedActionGraph:
+) -> None:
+    """Check the selected-action update with a rewindable control on the exact starting Adam state."""
     dev = model.token_emb.device
     started = time.perf_counter()
     params = [p for p in model.parameters() if p.requires_grad]
-    parity = UpdateParity(params, opt)
+    parity = UpdateParity(params, opt, resume_step=trial.start_step)
+    scores: list[Tensor] = []
 
-    def _eager(mb: object) -> LossTerms:
+    def _terms(mb: object) -> LossTerms:
         x, y, mask, _ = cast("tuple[Tensor, Tensor, Tensor, Tensor]", mb)
         lp = model.forward_action_log_probs(x.to(dev), y.to(dev), mask.to(dev), chunk_size=cfg.chunk_size)
-        parity.eager_logp.append(lp.detach())
+        scores.append(lp.detach())
         return masked_nll(lp)
 
-    with model.eager_mode():
-        ref = step_update(model, opt, reducer, ctx, mbs, _eager, grad_clip=cfg.grad_clip, params=params)
+    # A precision transition has archived reference updates on the same batches.
+    # Replay its compiled control from the saved moments, including the first compilation in startup.
+    resume_control = cfg.continuation is not None
+    with nullcontext() if resume_control else model.eager_mode():
+        ref = step_update(model, opt, reducer, ctx, mbs, _terms, grad_clip=cfg.grad_clip, params=params)
     if not ref.stepped:
-        raise ValueError("Eager SFT calibration failed")
+        raise ValueError("SFT calibration control failed")
+    if resume_control:
+        torch.cuda.synchronize(dev)
+        started = time.perf_counter()
+    parity.eager_logp.extend(scores)
+    scores.clear()
     parity.finish_eager(clip=ref.metrics["clip_coefficient"])
     torch.cuda.synchronize(dev)
     trial.excluded_s += time.perf_counter() - started
-    graph = FixedActionGraph(model, opt, mbs[0], chunk_size=cfg.chunk_size)
-    torch.cuda.synchronize(dev)
+    # Compilation belongs to startup. The trial rewinds this uninstrumented update before timing training.
     started = time.perf_counter()
-    scores: list[Tensor] = []
-    graph.trial_scores = scores
-    updated = step_update(model, opt, reducer, ctx, mbs, _eager, grad_clip=cfg.grad_clip, params=params, graph=graph)
-    graph.trial_scores = None
+    updated = step_update(model, opt, reducer, ctx, mbs, _terms, grad_clip=cfg.grad_clip, params=params)
+    torch.cuda.synchronize(dev)
+    if not resume_control:
+        started = time.perf_counter()
     if not updated.stepped or updated.global_count != ref.global_count or updated.global_count <= 0:
-        raise ValueError("Graph SFT calibration failed")
+        raise ValueError("Compiled SFT calibration failed")
     trial.errors, trial.expected = parity.compare(scores, clip=updated.metrics["clip_coefficient"])
     torch.cuda.synchronize(dev)
     trial.excluded_s += time.perf_counter() - started
-    return graph
 
 
 def run_stage(  # noqa: PLR0913
@@ -676,12 +710,17 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     trial: SftCalibration | None,
 ) -> StageRunResult:
     dev = module_device(model)
-    if trial is not None and (not cfg.capture_sft or resume_from is not None or probe_panel is None):
-        raise ValueError("Calibration requires a fresh reviewed SFT schedule")
-    if trial is not None and (
-        cfg.segment_end_step != TRIAL_STEPS or cfg.total_steps <= TRIAL_STEPS
-    ):
-        raise ValueError("Calibration requires a fresh reviewed SFT schedule")
+    change = cfg.continuation
+    if change is not None:
+        change.check_source(cfg, resume_from, probe_panel)
+    if trial is not None:
+        if cfg.stage != "sft" or not cfg.track_sft or probe_panel is None or ctx.world_size != 4:
+            raise ValueError("Calibration requires the reviewed four-rank SFT recipe")
+        if (
+            trial.start_step != (change.step if change else 0) or (resume_from is not None) != (change is not None)
+            or cfg.segment_end_step != trial.start_step + TRIAL_STEPS or cfg.total_steps <= trial.start_step + TRIAL_STEPS
+        ):
+            raise ValueError("Calibration requires four disposable updates from the reviewed SFT origin")
     probes: ProbeSeries | None = None
     if probe_panel is not None:
         if not cfg.track_sft or cfg.stage != "sft" or cfg.tokenizer_sha256 != probe_panel.tokenizer_sha256:
@@ -720,7 +759,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             dev=dev,
             expected_stage=cfg.stage,
             expected_pointer_sha256=cfg.resume_pointer_sha256,
-            expected_lineage_sha256=cfg.lineage_sha256 or None,
+            expected_lineage_sha256=change.lineage_sha256 if change else cfg.lineage_sha256 or None,
             expected_parent_sha256=cfg.parent_sha256 or None,
             expected_input_sha256=cfg.input_sha256 or None,
             expected_reference_sha256=(
@@ -734,7 +773,9 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if snap.tokenizer_sha256 != cfg.tokenizer_sha256 or snap.corpus_sha256 != cfg.corpus_sha256:
                 raise ValueError("SFT resume assets differ")
             expected_probe = probe_panel.digest() if probe_panel is not None else ""
-            if snap.sft_execution != cfg.execution_policy or snap.sft_probe_sha256 != expected_probe:
+            if change is not None:
+                change.check_cursor(snap)
+            if (change is None and snap.sft_execution != cfg.execution_policy) or snap.sft_probe_sha256 != expected_probe:
                 raise ValueError("SFT resume execution or diagnostic panel differs")
             counters = snap.sft_counters.copy()
             predecessor = sha256_file(resume_from) if ctx.is_primary else ""
@@ -863,9 +904,8 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         last_saved_step = committed_step
 
     last_saved_step = start_step
-    graph: FixedActionGraph | None = None
-    if cfg.capture_sft and (cfg.stage != "sft" or not cfg.track_sft or ctx.world_size != 4):
-        raise ValueError("SFT CUDA graph requires the four-rank tracked SFT recipe")
+    if cfg.stage == "sft":
+        check_sft_execution(model, cfg.execution_policy)
     for step in range(start_step, end_step):
         tick = time.perf_counter() if trial is not None else 0.0
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
@@ -877,24 +917,21 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         lr_now = wsd_lr(step, sched)
         set_optimizer_lr(opt, lr_now)
         mbs = batch_fn(step, ctx.rank)
-        if cfg.capture_sft:
-            if len(mbs) != 8:
-                raise ValueError("Expected eight SFT microbatches per rank")
-            if graph is None:
-                graph = (
-                    FixedActionGraph(model, opt, mbs[0], chunk_size=cfg.chunk_size)
-                    if trial is None else _calibration_graph(model, opt, reducer, ctx, mbs, cfg=cfg, trial=trial)
-                )
-                evidence = all_gather_objects(graph.evidence(), ctx)
-                if recorder is not None:
-                    recorder.graph_reports = evidence
-                    recorder.persist("in_progress")
-                if bool(allreduce_any_bool_(torch.tensor(
-                    cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix, device=dev,
-                ), ctx).item()):
-                    stopped_reason = "wall_clock_deadline_reached"
-                    break
-        if trial is not None and step == 0:
+        if cfg.stage == "sft" and dev.type == "cuda":
+            windows = [cast("tuple[Tensor, ...]", mb)[0] for mb in mbs]
+            rows = sum(w.size(0) for w in windows)
+            size = microbatch_rows(windows[0].size(1), rows, dev)
+            if any(w.size(0) != min(size, rows - i * size) for i, w in enumerate(windows)):
+                raise ValueError("Fragmented SFT microbatch would bypass Hopper batching")
+            if trial is not None and (len(windows) != 1 or windows[0].shape != (8, 2048)):
+                raise ValueError("CD2 requires one 8 by 2048 training batch per rank")
+        if trial is not None and step == start_step:
+            _calibrate_sft_update(model, opt, reducer, ctx, mbs, cfg=cfg, trial=trial)
+            if bool(allreduce_any_bool_(torch.tensor(
+                cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix, device=dev,
+            ), ctx).item()):
+                stopped_reason = "wall_clock_deadline_reached"
+                break
             torch.cuda.synchronize(dev)
             tick = time.perf_counter()
             trial.startup_s = tick - trial.start - trial.excluded_s
@@ -903,10 +940,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         attribution_seconds = 0.0
         res = step_update(
             model, opt, reducer, ctx, mbs, _compute, grad_clip=cfg.grad_clip, params=params, sample=sample,
-            graph=graph, attribution=attribution,
         )
-        if graph is not None:
-            attribution_seconds = graph.attribution_seconds
         if res.skipped_reason == "nonfinite" or (cfg.track_sft and not res.stepped):
             stopped_reason = "nonfinite_update_detected" if res.skipped_reason == "nonfinite" else "empty_sft_update"
             if recorder is not None:
@@ -969,12 +1003,12 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if trial is not None:
             torch.cuda.synchronize(dev)
             trial.step_s.append(time.perf_counter() - tick)
-            if step == 0:
+            if step == start_step:
                 trial.check_trajectory(params, opt)
                 barrier(ctx)
         measure = (
             committed_step in milestone_steps or committed_step in {sched.warmup_steps, sched.cooldown_start_step}
-            or (trial is not None and committed_step == TRIAL_STEPS)
+            or (trial is not None and committed_step == start_step + TRIAL_STEPS)
         )
         if probes is not None and recorder is not None and measure:
             recorder.validate(committed_step, consumed, scored)
@@ -1000,7 +1034,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if should_save or (cfg.track_sft and committed_step in milestone_steps):
             started_save = time.perf_counter() if trial is not None else 0.0
             _save_committed(now_t)
-            if trial is not None and committed_step == TRIAL_STEPS:
+            if trial is not None and committed_step == start_step + TRIAL_STEPS:
                 trial.boundary_s = time.perf_counter() - started_save
                 trial.reload(
                     attempt_dir / f"resume_step_{committed_step:06d}.pt", model, opt,

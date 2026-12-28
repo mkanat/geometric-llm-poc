@@ -35,15 +35,20 @@ from tmp.sft10.train.contract import (
 CHECKPOINT_HEADROOM = 90
 DISPATCH_MARGIN = 30
 MAX_REMOTE_SECONDS = 1800
-STRICT_NUMERICS = {
+HOPPER_NUMERICS = {
     "master_dtype": "torch.float32",
     "float32_matmul_precision": "highest",
     "matmul_tf32": False,
     "cudnn_tf32": False,
     "autocast_cuda": False,
     "deterministic_algorithms": True,
-    "torchinductor_numerics": "strict",
-    "triton_default_fp_fusion": "0",
+    "fast_hopper": True,
+    "fp8": False,
+    "flash_alg_attn": True,
+    "geom_block_fusion": True,
+    "compiled_backbone": True,
+    "torchinductor_numerics": "default",
+    "triton_default_fp_fusion": "1",
     "cublas_workspace_config": ":4096:8",
     "readout_gap_version": 2,
 }
@@ -88,14 +93,20 @@ def verify_request(
             fail("Publication request contains optimizer state")
         return
     digest(request["publication_sha256"])
+    source = plan.get("continuation")
+    origin = source["step"] if source else 0
+    if start < origin or (start == origin and resume != source):
+        fail("V10 must continue from the authorized optimizer state")
     if mode == "calibrate":
         if (
-            start
-            or end != TRIAL_STEPS
-            or resume is not None
+            start != origin
+            or end != origin + TRIAL_STEPS
+            or resume != source
             or qualification is not None
         ):
-            fail("Calibration must start fresh and run exactly four disposable updates")
+            fail(
+                "Calibration must run exactly four disposable updates from the authorized state"
+            )
         return
     if not 0 <= start < end <= plan["exposure"]["total_steps"] or (start == 0) != (
         resume is None
@@ -416,6 +427,37 @@ def completion(plan: Record, request: Record, boundary: Boundary) -> Record:
     }
 
 
+# Logged after the last durable boundary, with the same masks and schedule.
+# The first batch starts on identical weights. Subsequent weights may drift
+# slightly as the new trajectory uses the fused selective BF16 kernels.
+PREVIOUS_TRACE = [
+    (3121, 24006, 0.37392779119827346, 0.11324458977150648),
+    (3122, 23076, 0.4420007668599592, 0.1448952044647531),
+    (3123, 24630, 0.4223372333571527, 0.11574324228655217),
+    (3124, 23256, 0.31494750024569496, 0.11868671480096347),
+]
+
+
+def compare_previous(rows: list[Record]) -> dict[str, float]:
+    """Catch large changes at the arithmetic boundary before allowing any production spend."""
+    loss_delta = norm_delta = 0.0
+    for row, (step, count, loss, norm) in zip(rows, PREVIOUS_TRACE, strict=True):
+        if row["step"] != step or row["global_count"] != count:
+            fail("Transition pilot saw a different batch")
+        loss_delta = max(loss_delta, abs(number(row["loss"], "loss") - loss))
+        norm_delta = max(
+            norm_delta, abs(number(row["grad_norm"], "gradient norm") / norm - 1)
+        )
+    if loss_delta > 0.01 or norm_delta > 0.15:
+        fail(
+            f"Transition pilot diverged from the saved FP32 trace ({loss_delta=}, {norm_delta=})"
+        )
+    return {
+        "max_absolute_loss_change": loss_delta,
+        "max_relative_norm_change": norm_delta,
+    }
+
+
 def qualification_result(
     plan: Record,
     request: Record,
@@ -423,9 +465,10 @@ def qualification_result(
     result: Record,
     rows: list[Record],
 ) -> Record:
+    start = request["start_step"]
     if (
         request["mode"] != "calibrate"
-        or boundary.step != TRIAL_STEPS
+        or boundary.step != start + TRIAL_STEPS
         or result["request_sha256"] != stable_json_sha256(request)
         or result["attempt"] != request["attempt"]
         or result["lineage_sha256"] != plan["lineage_sha256"]
@@ -440,14 +483,16 @@ def qualification_result(
             fail(f"Qualification timing disagrees with rank receipts for {key}")
     numerics = result["numerics_by_rank"]
     if len(numerics) != result["rank_count"] or any(
-        any(evidence.get(key) != expected for key, expected in STRICT_NUMERICS.items())
+        any(evidence.get(key) != expected for key, expected in HOPPER_NUMERICS.items())
         for evidence in numerics
     ):
-        fail("Incomplete strict IEEE FP32 rank attestations")
+        fail("Incomplete Hopper rank attestations")
+    if ranks["short_sft_pos_per_s"] < 25_000:
+        fail("Pilot below the V10 minimum of 25,000 packed positions/s per H100")
     if not 0.0 <= number(result["sim_max"], "qualification Sim(N)") <= 1e-4:
         fail("Disposable qualification did not pass five-transform Sim(N) checks")
-    evidence = replay_rows(rows, 0, TRIAL_STEPS)
-    if [e["step"] for e in evidence] != list(range(1, TRIAL_STEPS + 1)):
+    evidence = replay_rows(rows, start, start + TRIAL_STEPS)
+    if [e["step"] for e in evidence] != list(range(start + 1, start + TRIAL_STEPS + 1)):
         fail("First four optimizer updates are unavailable for replay")
     return {
         "schema": SCHEMA,
@@ -457,9 +502,14 @@ def qualification_result(
         "plan_file_sha256": request["plan_file_sha256"],
         "lineage_sha256": plan["lineage_sha256"],
         "checkpoint_evidence_sha256": boundary.audit_sha256,
-        "scored_tokens": boundary.pointer["snapshot"]["scored_tokens"],
+        "start_step": start,
+        "scored_tokens": boundary.pointer["snapshot"]["scored_tokens"]
+        - sum(_expected_domain(plan, 0, start).values()),
         "packed_positions": TRIAL_STEPS * BATCH_POSITIONS,
         "first_four_updates": evidence,
+        "transition_check": compare_previous(rows)
+        if plan.get("continuation")
+        else None,
         "numerics_by_rank": numerics,
         "probe_s": number(result["probe_s"], "probe elapsed", minimum=0.001),
         "readback_s": number(

@@ -125,7 +125,8 @@ LOCKED_EVAL_SANDBOX_USD = 0.25
 DEV_EVAL_SANDBOX_USD = 0.10
 CALIBRATION_RL_SANDBOX_USD = 0.05
 DEFAULT_SFT_BATCH_POSITIONS = 65_536
-STRICT_SFT_MICROBATCH_TOKENS = 2_048
+CUDA_MICROBATCH_TOKENS = 16_384
+CUDA_LONG_MICROBATCH_TOKENS = 8_192
 B01_SFT_PROBE_SHA256 = "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0"
 DEFAULT_SFT_SCORED_DENSITY = 0.5
 DEFAULT_PREF_BATCH_PAIRS = 32
@@ -802,7 +803,7 @@ class PostTrainSpec:
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
-        d["sft_execution"] = sft_execution_policy(self.sft_fp8, graph=self.build_id.startswith("pt_cd2_v9"))
+        d["sft_execution"] = sft_execution_policy(self.sft_fp8)
         if self.tested_code_config_sha256 is None:
             del d["tested_code_config_sha256"]
         if not self.targeted_preferences:
@@ -836,7 +837,7 @@ class PostTrainSpec:
             "parent_sha256": eff_parent_sha,
         }
         if norm in {"sft", "calibration"}:
-            payload["sft_execution"] = sft_execution_policy(self.sft_fp8, graph=self.build_id.startswith("pt_cd2_v9"))
+            payload["sft_execution"] = sft_execution_policy(self.sft_fp8)
             payload["sft_probe_sha256"] = self.sft_probe_sha256
         if norm in {"sft", "calibration"} and self.tested_code_config_sha256 is not None:
             payload["tested_code_config_sha256"] = self.tested_code_config_sha256
@@ -1353,17 +1354,14 @@ def planned_jobs(  # noqa: PLR0912
     return tuple(jobs)
 
 
-def sft_execution_policy(fp8: str, *, graph: bool = False) -> str:
-    """Version the executable training path independently of checkpoint storage dtype."""
-    if graph:
-        if fp8 != "off":
-            raise ValueError("Fixed CD2 SFT graph requires FP32")
-        return f"reference-ieee-fp32-strict-no-fusion-mb{STRICT_SFT_MICROBATCH_TOKENS}-gap2-adamw-graph-ckpt-v2"
-    if fp8 == "safe":
-        return "hopper-bf16-fp8safe-adamw-v2"
-    if fp8 != "off":
+def sft_execution_policy(fp8: str) -> str:
+    """Bind calibration, compilation and optimizer resumes to the same selected-action Hopper path."""
+    if fp8 not in SFT_FP8_MODES:
         raise ValueError(f"Unsupported SFT FP8 mode {fp8!r}")
-    return f"reference-ieee-fp32-strict-no-fusion-mb{STRICT_SFT_MICROBATCH_TOKENS}-gap2-adamw-v3"
+    return (
+        f"hopper-bf16-fp8{fp8}-mb{CUDA_MICROBATCH_TOKENS}-long{CUDA_LONG_MICROBATCH_TOKENS}"
+        "-selected-gap2-adamw-v4"
+    )
 
 
 def calibration_probes_for_mode(

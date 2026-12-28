@@ -31,7 +31,18 @@ from aro.train.posttrain_calibration import TRIAL_STEPS
 from aro.train.posttrain_config import B01_SFT_PROBE_SHA256, sft_execution_policy
 from aro.train.posttrain_observability import SFT_DOMAINS
 
-CAMPAIGN = "aro717-cd2-v10"
+SOURCE_ROOT = "posttrain/aro717-cd2-v10"
+SOURCE_MANIFEST = "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048"
+SOURCE = {
+    "attempt": "v10-train11",
+    "step": 3120,
+    "scored_tokens": 80_384_029,
+    "sha256": "6089d85229ae1177d40949d8670a67a9b52842ebdff8f55b6fad9dea43552585",
+    "resume_sha256": "cee2efde1c750584ef4adcd8b618ee256b8229cf216e0c6df20c3707b38d8863",
+    "pointer_sha256": "820e96c564e0b992e3b9bded7e238f51e26fb2a6d0bf528681be41ab00ad0076",
+    "lineage_sha256": "6c8177150648423ca88291c702c5a0fa5193354a83f7c71c9bfe1dfe8f0b0631",
+}
+CAMPAIGN = "aro717-cd2-v10-hopper"
 ROOT = f"posttrain/{CAMPAIGN}"
 BUILD_ID = "pt_cd2_v10"
 BUILD = f"posttrain/data/{BUILD_ID}"
@@ -41,12 +52,12 @@ BUCKET = 2048
 ROWS_PER_BATCH = 32
 LOCAL_ROWS = ROWS_PER_BATCH // WORLD_SIZE
 BATCH_POSITIONS = BUCKET * ROWS_PER_BATCH
-SAVE_STEPS = 120
+SAVE_STEPS = 600
 SAVE_SECONDS = 540
 SEED = 42
 PEAK_LR = 3.0e-5
 PROBE_SHA = B01_SFT_PROBE_SHA256
-EXECUTION = sft_execution_policy("off", graph=True)
+EXECUTION = sft_execution_policy("off")
 DEADLINE = datetime(2026, 12, 29, 17, 28, tzinfo=UTC).timestamp()
 SCHEMA = "aro-cd2-v10-sft-1"
 COMPLETION_SCHEMA = "aro-cd2-v10-sft-completion-1"
@@ -179,7 +190,7 @@ def pack_files(build: Path) -> dict[str, str]:
     found = {
         p.relative_to(build).as_posix(): sha256_file(p) for p in paths if p.is_file()
     }
-    if not _REQUIRED_FILES <= found.keys():
+    if not found.keys() >= _REQUIRED_FILES:
         fail(
             f"Missing required V10 release files {sorted(_REQUIRED_FILES - found.keys())}"
         )
@@ -343,10 +354,10 @@ RECIPE = {
     "probe_sha256": PROBE_SHA,
     "hardware": GPU,
     "execution": EXECUTION,
-    "precision": "float32",
+    "precision": "hopper_bf16_fp32_master",
     "sft_fp8": "off",
     "allow_tf32": False,
-    "microbatch_rows": 1,
+    "microbatch_rows": LOCAL_ROWS,
     "world_size": WORLD_SIZE,
     "sequence_length": BUCKET,
     "batch_positions": BATCH_POSITIONS,
@@ -367,11 +378,28 @@ def make_plan(build: Path, *, minimum_scored: int, maximum_scored: int) -> Recor
         fail("Verified SFT exposure is outside the caller's authorized token range")
     plan = {
         **RECIPE,
+        "continuation": SOURCE,
         "files": pack_files(build),
         "exposure": data,
         "runtime_sha256": runtime_sha256(),
     }
+    verify_continuation(plan)
     return {**plan, "lineage_sha256": stable_json_sha256(plan)}
+
+
+def verify_continuation(plan: Record) -> None:
+    data = plan["exposure"]
+    if (
+        plan.get("continuation") != SOURCE
+        or data["manifest_sha256"] != SOURCE_MANIFEST
+        or data["total_steps"] != 4260
+        or data["scored_tokens"] != 109_730_015
+        or sum(map(sum, data["update_domain_tokens"][: SOURCE["step"]]))
+        != SOURCE["scored_tokens"]
+    ):
+        fail(
+            "V10 continuation requires the settled step 3120 and the original one-pass schedule"
+        )
 
 
 def verify_plan(plan: Record, *, live_runtime: bool = True) -> str:
@@ -389,13 +417,15 @@ def verify_plan(plan: Record, *, live_runtime: bool = True) -> str:
         fail("Working training or controller source changed after the plan was frozen")
     digest(plan["runtime_sha256"])
     files = plan["files"]
-    if not isinstance(files, dict) or not _REQUIRED_FILES <= files.keys():
+    if not isinstance(files, dict) or not files.keys() >= _REQUIRED_FILES:
         fail("Frozen file roster is incomplete")
     for file, sha in files.items():
         relative_file(file)
         digest(sha)
     if files["manifest.json"] != plan["exposure"]["manifest_sha256"]:
         fail("Frozen manifest digests disagree")
+    if "continuation" in plan or files["manifest.json"] == SOURCE_MANIFEST:
+        verify_continuation(plan)
     return lineage
 
 
@@ -412,6 +442,7 @@ def checked_plan(root: Path, plan_sha: str) -> Record:
     path = root / ROOT / "plan.json"
     plan = read_json(path, expected_sha256=plan_sha)
     verify_plan(plan)
+    verify_continuation(plan)
     return plan
 
 

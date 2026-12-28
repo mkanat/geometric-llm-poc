@@ -223,17 +223,6 @@ def _telemetry(
     }
     total_steps = plan["exposure"]["total_steps"]
     journal = SftJournal(prefix, lineage, total_steps, 0, {}, "")
-    report = {
-        "operand_elements": {"torch.float32": 1},
-        "microbatch_shape": [1, 2048],
-        "gradient_buffers": 1,
-        "chunk_size": 2048,
-        "direct_vs_replay_exact": True,
-        "consecutive_replays": 2,
-        "zero_grad": "once_before_accumulation",
-        "checkpoint_compiled_layers": True,
-    }
-    journal.graph_reports = [report] * 4
     probe_home = prefix / "probes" / journal.segment_id
     atomic_write_json(probe_home / "panel.json", panel)
 
@@ -473,9 +462,11 @@ def test_durable_final_survives_lost_worker_response(
     evidence = _FixtureVolume(mount)
     result = control._settle_artifacts(state, local, plan, request, evidence)
     completion = contract.read_json(local / "completion.json")
-    assert result["status"] == "complete" and result["recovered_final"]
+    assert result["status"] == "complete"
+    assert result["recovered_final"]
     assert completion["schema"] == contract.COMPLETION_SCHEMA
-    assert completion["scored_tokens"] == 96 and completion["total_steps"] == 12
+    assert completion["scored_tokens"] == 96
+    assert completion["total_steps"] == 12
     assert completion["boundary_sha256"] == sha256_file(remote / "latest_boundary.json")
     assert completion["checkpoint_sha256"] == sha256_file(
         remote / "checkpoint_step_000012.pt"
@@ -599,6 +590,7 @@ def test_upload_claim_requires_reserved_request_and_refuses_reentry(
     tmp_path: Path, monkeypatch
 ) -> None:
     plan = _plan()
+    monkeypatch.setattr(contract, "verify_continuation", lambda p: None)
     run = tmp_path / "mounted"
     root = run / contract.ROOT
     plan_sha = atomic_write_json(root / "plan.json", plan)
@@ -774,3 +766,36 @@ def test_replay_reference_retains_remaining_calibration_checks_on_early_resume()
     discarded[0]["sha256"] = "b" * 64
     with pytest.raises(ValueError, match="differs from qualification"):
         receipts.replay_reference(calibration, discarded, 2)
+
+
+def test_transition_checks_and_rejects_fresh_attempts():
+    plan = {**_plan(4260), "continuation": contract.SOURCE}
+    req = _request(plan, "v10-restart", mode="calibrate", start=3120, end=3124)
+    req["resume"] = contract.SOURCE
+    receipts.verify_request(req, plan, _SHA)
+    for bad in (
+        dict(req, start_step=0, resume=None),
+        dict(req, start_step=3119),
+        dict(req, resume=None),
+    ):
+        with pytest.raises(ValueError, match="authorized optimizer"):
+            receipts.verify_request(bad, plan, _SHA)
+    production = _request(plan, "v10-restart")
+    with pytest.raises(ValueError, match="authorized optimizer"):
+        receipts.verify_request(production, plan, _SHA)
+    trace = [
+        dict(step=step, global_count=count, loss=loss, grad_norm=norm)
+        for step, count, loss, norm in receipts.PREVIOUS_TRACE
+    ]
+    assert receipts.compare_previous(trace)["max_absolute_loss_change"] == 0
+    trace[1]["grad_norm"] = 10
+    with pytest.raises(ValueError, match="diverged"):
+        receipts.compare_previous(trace)
+
+
+def test_publication_and_pilot_exposure_is_below_two_dollars():
+    total = 0
+    for mode in ("publish", "calibrate"):
+        _, timeout = control._mode_quote(mode, {}, 0, 0, None)
+        total += control._charge(timeout + receipts.DISPATCH_MARGIN, mode)
+    assert total <= 2_000_000

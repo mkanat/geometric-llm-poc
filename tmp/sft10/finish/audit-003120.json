@@ -1,0 +1,205 @@
+{
+  "charged": 79.047136,
+  "clipped": 0,
+  "discarded_steps": 14,
+  "discarded_tokens": 353440.0,
+  "domains": {
+    "chat": {
+      "nll": 0.7827844600418891,
+      "scored": 20095045
+    },
+    "code": {
+      "nll": 0.3501594751482124,
+      "scored": 19543266
+    },
+    "grounded": {
+      "nll": 0.08867577363114207,
+      "scored": 5133937
+    },
+    "math": {
+      "nll": 0.2570333449477566,
+      "scored": 30057126
+    },
+    "reasoning": {
+      "nll": null,
+      "scored": 0
+    },
+    "tools": {
+      "nll": 0.05543503406499295,
+      "scored": 5554655
+    }
+  },
+  "intervals": 86,
+  "maxgrad": 0.9515107478871915,
+  "maxsim": 1.5288591384887695e-05,
+  "nll": 0.38642266456653196,
+  "pending": 0.0,
+  "pending_replay": 14,
+  "positions": 204472320,
+  "probes": 14,
+  "reported": 72.795233,
+  "samples": 66,
+  "scored": 80384029,
+  "segments": [
+    {
+      "app": "ap-zbuTDECYoG6fCtpRghM6i4",
+      "attempt": "v10-train01",
+      "charge": 7.172433,
+      "checkpoint": "30cf9b321c100a3742e70416e542c9ac21fb33d8f922259eb91205b93ac68bf7",
+      "elapsed": 1367.0,
+      "end": 303,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "dbfc1c17b169dce9ee6b6a5fad7c06e8c7166bc4a317435b81b72922ddd363ea",
+      "nll_total": 0.7608196162139472,
+      "resume": "05b7f70b6e33e9ec32af71932add0cbb986729505d154c0d5dee311bb8165f63",
+      "scored_total": 7745318,
+      "start": 0
+    },
+    {
+      "app": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+      "attempt": "v10-train02",
+      "charge": 7.090518,
+      "checkpoint": "504cc1652710f7d610d39e56cbe33aad186d666e8481112c72832cb117b1bb58",
+      "elapsed": 1351.0,
+      "end": 600,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "7ccc7da76c7c2337bd4ddaba3f59f142f82be9090a96c4457fdee269ee87bb8f",
+      "nll_total": 0.5947115919907738,
+      "resume": "f69198d25a10bdd3871acc5e5775bbda3ea2cde4f55091d74a3011b9f317638e",
+      "scored_total": 15396587,
+      "start": 303
+    },
+    {
+      "app": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+      "attempt": "v10-train03",
+      "charge": 7.21339,
+      "checkpoint": "a8112c6b3279b0c415c476175f8f9a85dc4b461a9d5cb1b75c25a766dfc6aa10",
+      "elapsed": 1375.0,
+      "end": 891,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "74d4da97ae959d760094eb8a1610d579beb59be92c87aa2e1e11ceccbdb9a5e2",
+      "nll_total": 0.5273784221119254,
+      "resume": "9cf3a5c2957db697dfbc6e5f322c76c1885ef87ed164de53e8c8b808f29dd96f",
+      "scored_total": 22882667,
+      "start": 600
+    },
+    {
+      "app": "ap-Wy1EByEIhhieH94NWBKEoF",
+      "attempt": "v10-train04",
+      "charge": 7.525691,
+      "checkpoint": "526bae8e979cd7128da593096bbc442a591c4639c06936ec191a1b9720a1dc5d",
+      "elapsed": 1436.0,
+      "end": 1181,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "5f774e541f15f8233938e7051a466ea335962f682539e41b32c045a90ae6bae7",
+      "nll_total": 0.48816073005112726,
+      "resume": "297d9f6f234206836699974eb26ee0582575eab8f7e9a609dcb7bde2d8d078de",
+      "scored_total": 30366296,
+      "start": 891
+    },
+    {
+      "app": "ap-WSSkVXcn8tHnzhYULeli62",
+      "attempt": "v10-train05",
+      "charge": 6.967646,
+      "checkpoint": "17961e207dc658d96d73d2ada9c1b04ca403ed89bc5e70840488c16e26e73169",
+      "elapsed": 1327.0,
+      "end": 1472,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "b290c2895e4c89b2f9ae485ffa4e84474924769642a8f120c83bebe12197caf0",
+      "nll_total": 0.46199086786380866,
+      "resume": "4acb6aa1f1dc53749a4e45e495aa7773b2d3deca6a4f935a60cf4fdb22fcf18c",
+      "scored_total": 37906371,
+      "start": 1181
+    },
+    {
+      "app": "ap-dJ1m9nJytEdkpZchOwz2YO",
+      "attempt": "v10-train06",
+      "charge": 7.203151,
+      "checkpoint": "866f8d4f146ee6284e3007c979fad708b7274e4ee5fca74772ce711ff2159f1f",
+      "elapsed": 1373.0,
+      "end": 1771,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "f910ce819da603af816def9e2ebbffd6e6a230d134bda98c8c590b1fad0ab610",
+      "nll_total": 0.4404477067407731,
+      "resume": "d477607a49bbdbf4a6a03c50877528f6dbd06c365aade177ae6236bf6e2f40b0",
+      "scored_total": 45687077,
+      "start": 1472
+    },
+    {
+      "app": "ap-ImUl13BZb91GdUmRV1kQSV",
+      "attempt": "v10-train07",
+      "charge": 7.361861,
+      "checkpoint": "a368a42fa322e2d09a8c415a63281c8c83f66a90f9fd6f4d141b12f8dc4dc305",
+      "elapsed": 1404.0,
+      "end": 2062,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "93bbe19ff6a8ccb87eae462047b383db5f69da7d3ed8184df9ad9c2b3265d554",
+      "nll_total": 0.4234240545001549,
+      "resume": "fb9bf147c52a0d61dbdf72df0b24071c203025af6407a909d2f9c1583b4f1dbd",
+      "scored_total": 53150667,
+      "start": 1771
+    },
+    {
+      "app": "ap-kgphtif5GzLMi3GVVkgPtp",
+      "attempt": "v10-train08",
+      "charge": 7.735598,
+      "checkpoint": "08ca9ad465d0fd26cc54980f8e6eba8db35e1bad5163d34d0f667dddcbc21a91",
+      "elapsed": 1477.0,
+      "end": 2352,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "1d2a05f1b6979b7e2ebae0d7e24f68950ffdeb701e2256bdf3685681ab82e3f6",
+      "nll_total": 0.4105145815441008,
+      "resume": "139cbda6f47b19a0c17fab2f006377ffdb8ed0371f1e90c020482638d65cbf71",
+      "scored_total": 60642732,
+      "start": 2062
+    },
+    {
+      "app": "ap-bpkW2k8rzGU3XDokiIYkNS",
+      "attempt": "v10-train09",
+      "charge": 7.198031,
+      "checkpoint": "d819b25c314d750fda8e2a81b6d1b7c944a0f07c861015625c41790156e7a3a0",
+      "elapsed": 1372.0,
+      "end": 2643,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "dd1137173d1c8a3ec900aa5ead6bc254055d75efcbdcfb0a1b920957237ed941",
+      "nll_total": 0.4008153185300322,
+      "resume": "4c2064a8a2a1da3f77dbff421d8c5a97632a25f66db8813deabc75483dc900d9",
+      "scored_total": 68140053,
+      "start": 2352
+    },
+    {
+      "app": "ap-J14ec4XzAkdhr1SxK8YmnK",
+      "attempt": "v10-train10",
+      "charge": 7.208271,
+      "checkpoint": "8847d1f4351cf5439efec1e6c67440b245a67a0f986701a46e12daaf4aacdadd",
+      "elapsed": 1374.0,
+      "end": 2934,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "4926d4074889604e8fcd12698a5438f1989427c1740498b551b7890cd9828698",
+      "nll_total": 0.3912533566301916,
+      "resume": "be539b178462d126898beab94bba6838b42baa70d895fded816c8be639a80833",
+      "scored_total": 75592439,
+      "start": 2643
+    },
+    {
+      "app": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+      "attempt": "v10-train11",
+      "charge": 4.935133,
+      "checkpoint": "4ac731fc0badcd4ccd30fed17a9229dc6ecd165b74ea0775fdb2f07063b84bc0",
+      "elapsed": 930.0,
+      "end": 3120,
+      "final_lr": 3e-05,
+      "last_trajectory_sha256": "93f95402654e00b5af36967996088657cd0b25f7f4e05a212700ffe9b234615e",
+      "nll_total": 0.38642266456653196,
+      "resume": "cee2efde1c750584ef4adcd8b618ee256b8229cf216e0c6df20c3707b38d8863",
+      "scored_total": 80384029,
+      "start": 2934
+    }
+  ],
+  "steps": 3120,
+  "total": 4260,
+  "trace_sha": "30b2114213307babc9a3413bd9dcee41cb704dfa91f86df7ed0a331d2887d60a",
+  "warnings": {
+    "large_final_displacement": 14
+  }
+}

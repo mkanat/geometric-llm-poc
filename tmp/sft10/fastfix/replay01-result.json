@@ -1,0 +1,371 @@
+{
+  "app": "ap-ujVFBzFab9YisdLV6t7o8B",
+  "rows": [
+    {
+      "elapsed": 26.810547144000004,
+      "execution": "hopper-bf16-fp8off-mb16384-long8192-selected-gap2-adamw-v4",
+      "step": 3120,
+      "tag": "loaded",
+      "tokens": 80384029
+    },
+    {
+      "allocated": 49813675008,
+      "count": 6411.0,
+      "elapsed": 71.46010492799999,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22992305884370604,
+      "rate": 390.96507875206845,
+      "sec": 41.906556085000005,
+      "tag": "repeat0"
+    },
+    {
+      "allocated": 52730174464,
+      "changed": 586,
+      "count": 6411.0,
+      "elapsed": 73.433716663,
+      "gap": 0.0,
+      "grad_rel": 0.006529784295707941,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22980234643389544,
+      "rate": 35558.78455247595,
+      "sec": 0.46075815599999714,
+      "tag": "repeat1",
+      "top": [
+        [
+          "layers.3.attn.scalar_branch.res_alpha_s",
+          0.00037427525967359543,
+          0.003526417538523674
+        ],
+        [
+          "layers.4.geom_ffn.w2",
+          0.00035165916779078543,
+          0.02342623472213745
+        ],
+        [
+          "layers.19.geom_ffn.w2",
+          0.00032653097878210247,
+          0.04508662968873978
+        ],
+        [
+          "layers.8.geom_ffn.w1",
+          0.0002911569899879396,
+          0.030059710144996643
+        ],
+        [
+          "layers.11.geom_ffn.w1",
+          0.0002719458134379238,
+          0.0334809236228466
+        ]
+      ]
+    },
+    {
+      "allocated": 52730174464,
+      "changed": 586,
+      "count": 6411.0,
+      "elapsed": 74.401529607,
+      "gap": 0.0,
+      "grad_rel": 0.008291036821901798,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22993233535732346,
+      "rate": 36142.553129806845,
+      "sec": 0.4533160659999993,
+      "tag": "repeat2",
+      "top": [
+        [
+          "layers.16.geom_ffn.w2",
+          0.00046647663111798465,
+          0.03627999126911163
+        ],
+        [
+          "layers.3.attn.scalar_branch.res_alpha_s",
+          0.00037920940667390823,
+          0.0031521422788500786
+        ],
+        [
+          "layers.16.geom_ffn.w1",
+          0.00037915832945145667,
+          0.025714214891195297
+        ],
+        [
+          "layers.11.geom_ffn.w1",
+          0.00036802905378863215,
+          0.033529579639434814
+        ],
+        [
+          "layers.1.attn.scalar_branch.res_alpha_s",
+          0.0003292602486908436,
+          0.0014762976206839085
+        ]
+      ]
+    },
+    {
+      "allocated": 52730174464,
+      "changed": 586,
+      "count": 6411.0,
+      "elapsed": 75.52051047399999,
+      "gap": 0.0,
+      "grad_rel": 0.0074127446860075,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.2298919286173781,
+      "rate": 29329.26608876589,
+      "sec": 0.5586229110000005,
+      "tag": "repeat3",
+      "top": [
+        [
+          "layers.16.geom_ffn.w2",
+          0.00043136836029589176,
+          0.036673836410045624
+        ],
+        [
+          "layers.16.geom_ffn.w1",
+          0.00035653068334795535,
+          0.02593088336288929
+        ],
+        [
+          "layers.11.geom_ffn.w1",
+          0.00030424247961491346,
+          0.0335831493139267
+        ],
+        [
+          "layers.13.geom_ffn.w1",
+          0.0002743896620813757,
+          0.017869845032691956
+        ],
+        [
+          "layers.18.geom_ffn.w1",
+          0.0002659456804394722,
+          0.01967483200132847
+        ]
+      ]
+    },
+    {
+      "allocated": 52730174464,
+      "changed": 586,
+      "count": 6411.0,
+      "elapsed": 76.47725951,
+      "gap": 0.0,
+      "grad_rel": 0.004344187676906586,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22990737719413623,
+      "rate": 36570.03213495609,
+      "sec": 0.4480171069999983,
+      "tag": "repeat4",
+      "top": [
+        [
+          "layers.4.geom_ffn.w2",
+          0.00025003947666846216,
+          0.02337714470922947
+        ],
+        [
+          "layers.4.geom_ffn.w1",
+          0.00020336598390713334,
+          0.02511073276400566
+        ],
+        [
+          "layers.5.geom_ffn.scalar_branch.res_alpha_s",
+          0.00018920376896858215,
+          0.015337392687797546
+        ],
+        [
+          "init_s.weight",
+          0.0001859169133240357,
+          0.02273368462920189
+        ],
+        [
+          "layers.1.attn.scalar_branch.res_alpha_s",
+          0.0001761913299560547,
+          0.001816159812733531
+        ]
+      ]
+    },
+    {
+      "allocated": 52730174464,
+      "count": 24006.0,
+      "elapsed": 78.568779994,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.37406242413192275,
+      "norm": 0.11370356306366604,
+      "rate": 40949.60722002923,
+      "sec": 1.6004060709999948,
+      "tag": "full3121"
+    },
+    {
+      "allocated": 52730174464,
+      "count": 23076.0,
+      "elapsed": 80.210036421,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.442140465159622,
+      "norm": 0.1458162528750838,
+      "rate": 40057.34219292496,
+      "sec": 1.6360546260000035,
+      "tag": "full3122"
+    },
+    {
+      "allocated": 52730174464,
+      "count": 24630.0,
+      "elapsed": 81.84228764599999,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.4223825904638652,
+      "norm": 0.11586521705483492,
+      "rate": 40287.212168182974,
+      "sec": 1.626719657999999,
+      "tag": "full3123"
+    },
+    {
+      "allocated": 52730174464,
+      "count": 23256.0,
+      "elapsed": 83.466758316,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.31493974757186316,
+      "norm": 0.1180010638251645,
+      "rate": 40467.97413271992,
+      "sec": 1.619453441999994,
+      "tag": "full3124"
+    },
+    {
+      "elapsed": 83.466927949,
+      "tag": "done"
+    }
+  ],
+  "utc": 1798499498.6954093
+}

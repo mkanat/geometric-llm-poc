@@ -190,7 +190,7 @@ def test_lost_response_recovers_only_an_intact_intermediate_pair(tmp_path: Path,
 
 
 def _final_save(folder: Path, panel: str) -> dict[str, object]:
-    execution = sft_execution_policy("off", graph=True)
+    execution = sft_execution_policy("off")
     identities = {
         "lineage": "f" * 64, "input": "b" * 64, "parent": admission.BASE_SHA,
         "tokenizer": admission.TOK_SHA, "corpus": admission.CORPUS_SHA,
@@ -202,11 +202,6 @@ def _final_save(folder: Path, panel: str) -> dict[str, object]:
     journal = SftJournal(folder, {**identities, "execution": execution, "probe": panel}, 1, 0, dict(counters), "")
     journal.segment = dict(counters)
     journal.intervals = [{"first": 1, "last": 1, **counters}]
-    journal.graph_reports = [{
-        "operand_elements": {"torch.float32": 10}, "gradient_buffers": 1, "microbatch_shape": [1, 2048],
-        "chunk_size": 2048, "direct_vs_replay_exact": True, "consecutive_replays": 2,
-        "zero_grad": "once_before_accumulation", "checkpoint_compiled_layers": True,
-    } for _ in range(4)]
     probes = folder / "probes" / journal.segment_id
     _ = atomic_write_json(probes / "panel.json", {"tiny": True})
     for step in (0, 1):

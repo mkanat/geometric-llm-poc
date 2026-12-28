@@ -56,6 +56,7 @@ from aro.train.posttrain_config import (
     load_data_config,
     planned_jobs,
     resolve_long_extension_spec,
+    sft_execution_policy,
 )
 from aro.train.posttrain_state import BoundarySnapshot
 from aro.train.posttrain_worker import build_eval_panel_and_tasks
@@ -685,6 +686,7 @@ class _FakeExecutor:
                 f"posttrain/{self._cal_run_name}/calibration_receipt.json",
                 {
                     "gpu": plan.gpu,
+                    "sft_execution": sft_execution_policy(plan.sft_fp8),
                     "sft_fp8": plan.sft_fp8,
                     "max_seq_len": plan.max_seq_len,
                     "parent_sha256": parent_sha256 or ("a" * 64),
@@ -813,6 +815,7 @@ def test_calibration_prices_the_resolved_schedule_only_for_the_matching_recipe(t
     path = f"posttrain/{cfg.run_name}/calibration_receipt.json"
     receipt: dict[str, object] = {
         "gpu": spec.gpu,
+        "sft_execution": sft_execution_policy(spec.sft_fp8),
         "sft_fp8": spec.sft_fp8,
         "max_seq_len": spec.max_seq_len,
         "parent_sha256": spec.parent_sha256,
@@ -1976,6 +1979,7 @@ def test_calibration_receipt_repricing_and_single_field_invalidation(tmp_path: P
 
     valid_receipt: dict[str, object] = {
         "gpu": plan.gpu,
+        "sft_execution": sft_execution_policy(plan.sft_fp8),
         "sft_fp8": plan.sft_fp8,
         "max_seq_len": plan.max_seq_len,
         "parent_sha256": parent_sha,
@@ -2028,6 +2032,8 @@ def test_calibration_receipt_repricing_and_single_field_invalidation(tmp_path: P
         ("final_loss", -1.0),
         ("gpu", "H200"),
         ("sft_fp8", "safe"),
+        ("sft_execution", "reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-v3"),
+        ("sft_execution", None),
         ("max_seq_len", 8192),
         ("parent_sha256", "b" * 64),
         ("parent_sha256", ""),
@@ -2103,6 +2109,7 @@ def test_fresh_2k_campaign_is_admitted_and_completes_after_calibration(tmp_path:
                     "posttrain/lite_auto/calibration_receipt.json",
                     {
                         "gpu": plan.gpu,
+                        "sft_execution": sft_execution_policy(plan.sft_fp8),
                         "sft_fp8": plan.sft_fp8,
                         "max_seq_len": plan.max_seq_len,
                         "parent_sha256": parent_sha256 or ("a" * 64),

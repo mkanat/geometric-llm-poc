@@ -34,6 +34,7 @@ from aro.kernels import (
 from aro.layers import REF_SCALE_WEIGHT
 from aro.models.aro_lm import AROLanguageModel
 from aro.nn_utils import uncapped_ppl
+from aro.train.posttrain_execution import evaluation_numerics
 from aro.train.train_lm import (
     load_token_tensor,
     measure_sim_invariance_breakdown,
@@ -461,7 +462,8 @@ class ProbeSeries:
 
     def record(self, model: AROLanguageModel, step: int) -> dict[str, object]:
         """Persist the complete report before applying the fixed numerical eligibility gate."""
-        report = measure_probe(model, self.panel, self.parent, self.previous)
+        with evaluation_numerics(model.token_emb.device):
+            report = measure_probe(model, self.panel, self.parent, self.previous)
         report.update({"step": step, "previous_step": self.previous_step})
         path = self.root / f"probe_{step:06d}.json"
         if path.exists():

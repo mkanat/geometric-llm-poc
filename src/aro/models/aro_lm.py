@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from aro.inference import StaticInferenceSession
 
 
-def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object, preserve_rng_state: bool = True) -> T:
+def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object) -> T:
     """Run non-reentrant checkpoint preserving Python ContextVars (e.g., Hopper/FP8 mode) across autograd worker threads."""
     ctx = contextvars.copy_context()
     ckpt_fn = cast("Callable[..., T]", _ckpt_mod.checkpoint)
@@ -70,7 +70,7 @@ def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object, preserve_
     def _wrapped(*call_args: object) -> T:
         return ctx.run(fn, *call_args)
 
-    return ckpt_fn(_wrapped, *args, use_reentrant=False, preserve_rng_state=preserve_rng_state)
+    return ckpt_fn(_wrapped, *args, use_reentrant=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +469,11 @@ class AROLanguageModel(nn.Module):
         finally:
             self._capture_weights = None
 
+    @property
+    def compiled_backbone_active(self) -> bool:
+        """Whether the training forward will dispatch to compiled layers."""
+        return self._compiled_layer_fns is not None and self._use_compiled_regions()
+
     def compile_backbone_layers(self) -> None:
         """Compile backbone layers, readout, and vocab-loss regions independently."""
         self._compiled_layer_fns = [
@@ -495,7 +500,6 @@ class AROLanguageModel(nn.Module):
         *,
         emb_override: Tensor | None = None,
         checkpoint_layers: bool = False,
-        checkpoint_compiled_layers: bool = False,
     ) -> tuple[Tensor, EmergentSpatialFrame]:
         emb = self.token_emb if emb_override is None else emb_override
         starts = self._document_starts(token_ids)
@@ -504,11 +508,10 @@ class AROLanguageModel(nn.Module):
         s = self.encode_initial_scalars(x, frame)
         roles = frame_role_axes(frame, self.cfg.num_channels)
         use_compiled = self._use_compiled_regions()
-        use_ckpt_layers = (checkpoint_layers or checkpoint_compiled_layers) and torch.is_grad_enabled()
-        compile_layers = use_compiled and (not use_ckpt_layers or checkpoint_compiled_layers)
+        use_ckpt_layers = checkpoint_layers and torch.is_grad_enabled()
         layer_fns = (
             self._compiled_layer_fns
-            if compile_layers and self._compiled_layer_fns is not None
+            if use_compiled and not use_ckpt_layers and self._compiled_layer_fns is not None
             else [layer.forward for layer in self._typed_layers]
         )
         for idx, layer_fn in enumerate(layer_fns):
@@ -544,9 +547,6 @@ class AROLanguageModel(nn.Module):
                     roles,
                     packed,
                     starts,
-                    # Compiled CD2 layers have no dropout or other random
-                    # operations. Reading CUDA RNG state would break capture.
-                    preserve_rng_state=not checkpoint_compiled_layers,
                 )
             else:
                 x, s = layer_fn(
@@ -807,10 +807,9 @@ class AROLanguageModel(nn.Module):
         targets: Tensor,
         *,
         max_chunk_tokens: int = 2048,
-        checkpoint_compiled_layers: bool = False,
     ) -> Tensor:
         """Compute exact per-token NLL `(B, L)` chunking readout logits to `<= max_chunk_tokens` (`P0-9`)."""
-        pred_pts, frame = self._forward_points(token_ids, checkpoint_compiled_layers=checkpoint_compiled_layers)
+        pred_pts, frame = self._forward_points(token_ids)
         batch, seq_len = token_ids.shape
         t_chunk = max(1, max_chunk_tokens // max(1, batch))
         out_chunks: list[Tensor] = []

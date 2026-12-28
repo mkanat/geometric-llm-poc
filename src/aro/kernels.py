@@ -27,9 +27,9 @@ from aro._hopper_fp8 import FP8Mode as FP8Mode  # noqa: PLC0414
 from aro._hopper_fp8 import (
     can_use_fp8_gemm,
     fp8_rational_ffn,
-    hopper_fp8_safe_enabled,
 )
 from aro._hopper_fp8 import hopper_fp8_mode as hopper_fp8_mode  # noqa: PLC0414
+from aro._hopper_fp8 import hopper_fp8_safe_enabled as hopper_fp8_safe_enabled  # noqa: PLC0414
 from aro._triton_attn import (
     launch_tiled_flash_alg_attn_bwd,
     launch_tiled_flash_alg_attn_fwd,

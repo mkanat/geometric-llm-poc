@@ -65,8 +65,8 @@ RUNS = Path("/runs")
 DATA = Path("/data")
 TOKENIZER = DATA / "scaling_v5/sota_v5_21b/b01/tokenizer.json"
 PUBLIC_CACHE = RUNS / "public_eval_cache/v3_099a0fa13a42"
-TRAINING_DIR = Path("posttrain/aro717-cd2-v10/attempts")
-EVAL_DIR = Path("posttrain/aro717-cd2-v10/evaluations")
+TRAINING_DIR = Path("posttrain/aro717-cd2-v10-hopper/attempts")
+EVAL_DIR = Path("posttrain/aro717-cd2-v10-hopper/evaluations")
 V9_DIR = Path("posttrain/aro717-cd2-v9/attempts/trial-dev01")
 V9_CALIBRATION = V9_DIR.with_name("trial-evalcal02") / "calibration_receipt.json"
 RETENTION_DIR = Path("posttrain/eval_cache/retention")
@@ -142,7 +142,7 @@ def read_object(path: Path, expected_digest: object | None = None) -> Record:
 
 def build_panel(tokenizer_path: Path, public_cache: Path) -> tuple[Tokenizer, EvalPanel, RetentionInputs]:
     """Rebuild the exact V9 dev roster and replay the raw and public retention identity."""
-    require(runtime_identity() == RUNTIME_SHA, "ARO runtime differs from qualified V9 runtime")
+    require(runtime_identity() == RUNTIME_SHA, "Use the frozen V9 evaluation runtime from the clean source export")
     require(sha256_file(tokenizer_path) == TOK_SHA, "Wrong B01 tokenizer digest")
     tok = load_verified_tokenizer(tokenizer_path)
     panel, _, _, _ = build_eval_panel_and_tasks(
@@ -384,7 +384,7 @@ def validate_training_boundary(request: Record, receipt: Record, boundary: Recor
     inference = folder / f"checkpoint_step_{step:06d}.pt"
     resume = folder / f"resume_step_{step:06d}.pt"
     exact_identity = {
-        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10",
+        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10-hopper",
         "status": "complete", "attempt": attempt,
         "step": step, "total_steps": step, "checkpoint_relpath": str(inference),
         "checkpoint_sha256": request["checkpoint_sha256"], "resume_relpath": str(resume),
@@ -499,11 +499,7 @@ def chat_diagnostics(path: Path, candidate: StageEvalReport) -> Record:
 app = modal.App("aro-cd2-sft-v10-dev")
 runs_volume = modal.Volume.from_name(modal_train.RUNS_VOLUME_NAME, create_if_missing=False, version=2)
 data_volume = modal.Volume.from_name(modal_train.DATA_VOLUME_NAME, create_if_missing=False, version=2)
-image = modal_train.build_modal_image().env({
-    "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
-    "TORCHINDUCTOR_COMPILE_THREADS": "4",
-    "OMP_NUM_THREADS": "4",
-})
+image = modal_train.build_modal_image()
 
 
 class VolumeAssessment(Assessment):
@@ -517,6 +513,7 @@ class VolumeAssessment(Assessment):
 
 @app.function(
     image=image,
+    env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", "OMP_NUM_THREADS": "4", "TORCHINDUCTOR_COMPILE_THREADS": "4"},
     gpu="H100!",
     cpu=modal_train.DEFAULT_CPU_CORES,
     memory=int(modal_train.DEFAULT_MEMORY_GIB * 1024),
@@ -671,7 +668,7 @@ def evaluate(
         eval_attempt, training_attempt, checkpoint_sha256, training_receipt_sha256,
         timeout_seconds, app.app_id or "", now=time.time(),
     )
-    require(runtime_identity() == RUNTIME_SHA, "ARO runtime differs from qualified V9 runtime")
+    require(runtime_identity() == RUNTIME_SHA, "Use the frozen V9 evaluation runtime from the clean source export")
     dispatch = Path(__file__).resolve().parent / "dispatches" / request["eval_attempt"]
     dispatch.mkdir(parents=True, exist_ok=False)
     _ = atomic_write_json(dispatch / "request.json", request)

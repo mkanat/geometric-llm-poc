@@ -76,6 +76,36 @@ def test_fresh_comparison_resets_and_exact_reload(tmp_path: Path) -> None:
         expected.verify(params, opt)
 
 
+def test_resumed_controls_preserve_every_adam_moment_and_cursor(tmp_path: Path) -> None:
+    model = _model()
+    params = list(model.parameters())
+    opt = build_posttrain_optimizer(model, lr=3e-5)
+    _ = _update(model, opt)
+    before = calibration.ExactUpdate.capture(params, opt)
+    with pytest.raises(ValueError, match="optimizer cursor"):
+        _ = calibration.UpdateParity(params, opt, resume_step=2)
+    parity = calibration.UpdateParity(params, opt, resume_step=1)
+    trial = calibration.SftCalibration(10.0, start_step=1)
+    parity.eager_logp.append(_update(model, opt))
+    parity.finish_eager(clip=1.0)
+    before.verify(params, opt)
+    trial.errors, trial.expected = parity.compare([_update(model, opt)], clip=1.0)
+    before.verify(params, opt)
+    assert all(error == 0 for error in trial.errors.values())
+    _ = _update(model, opt)
+    trial.check_trajectory(params, opt)
+    for _ in range(3):
+        _ = _update(model, opt)
+    snap = BoundarySnapshot(
+        stage="sft", step=5, policy_version=5, data_cursor=5, consumed_tokens=5 * 65536,
+        scored_tokens=25, spend_usd=0.0, parent_sha256="parent", input_sha256="input", lineage_sha256="next",
+    )
+    saved = save_boundary(
+        tmp_path, model, opt, snap, runs_root=None, per_rank_rng_states={"0": capture_local_rng_state(torch.device("cpu"))},
+    )
+    trial.reload(saved.resume_path, model, opt, rank=0, lineage="next", parent="parent", inputs="input")
+
+
 @pytest.mark.parametrize("defect", ["gradient", "score", "delta", "shape"])
 def test_eager_parity_rejects_changed_signal(defect: str) -> None:
     model = _model()
@@ -112,7 +142,7 @@ def test_trial_uses_slowest_replica_per_warm_step(tmp_path: Path, monkeypatch: p
     for step in (0, 4):
         _ = (root / f"{step}.json").write_text('{"sim":{"max_error":0.000009}}')
     log: dict[str, object] = {
-        "segment_id": "segment", "graph_reports": [],
+        "segment_id": "segment", "lineage": {"execution": "hopper-bf16-test"},
         "probe_reports": [{"step": i, "elapsed_s": i + 1, "path": f"{i}.json"} for i in (0, 4)],
     }
 

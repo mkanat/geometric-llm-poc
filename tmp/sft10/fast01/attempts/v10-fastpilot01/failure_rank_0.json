@@ -1,0 +1,9 @@
+{
+  "attempt": "v10-fastpilot01",
+  "errno": null,
+  "message": "Control vs compiled SFT relative_gradient_error failed at 0.012235138651690366",
+  "rank": 0,
+  "request_sha256": "84847ae1756c9927ae74695d493c7d3fff641e18c583a1060d619a6caa547ab7",
+  "schema": "aro-cd2-v10-sft-1",
+  "type": "ValueError"
+}

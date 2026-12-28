@@ -46,7 +46,7 @@ def training_fixture(folder: Path) -> tuple[dev.Record, dev.Record, dev.Record, 
     milestone = dev.read_object(source)
     milestone.update(attempt=training_attempt, inference_sha256=SYNTHETIC_SHA)
     receipt = {
-        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10",
+        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10-hopper",
         "status": "complete", "attempt": training_attempt,
         "step": step, "total_steps": step, "attempt_start_step": milestone["start_step"],
         "checkpoint_relpath": boundary["infer_path"], "checkpoint_sha256": SYNTHETIC_SHA,

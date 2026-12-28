@@ -65,7 +65,7 @@ def training_fixture(folder: Path) -> tuple[dev.Record, dev.Record, dev.Record, 
         },
     }
     receipt_sha = dev.atomic_write_json(folder / "training_completion.json", receipt)
-    req = dev.make_request("synthetic-dev", training_attempt, SYNTHETIC_SHA, receipt_sha, 1000, "ap-test", now=1)
+    req = dev.make_request("synthetic-dev", training_attempt, SYNTHETIC_SHA, receipt_sha, 750, "ap-test", now=1)
     return req, receipt, boundary, milestone
 
 
@@ -167,11 +167,11 @@ def test_replay_rejects_changed_evidence(tmp_path: Path, frozen: Frozen) -> None
 
 def test_request_is_single_panel_bound() -> None:
     """Reject altered dispatches, unsafe identifiers and archived checkpoint digests."""
-    req = dev.make_request("test-dev", "test-train", SYNTHETIC_SHA, "2" * 64, 1000, "ap-test", now=1)
+    req = dev.make_request("test-dev", "test-train", SYNTHETIC_SHA, "2" * 64, 750, "ap-test", now=1)
     dev.validate_request(req)
     with pytest.raises(ValueError, match="request fields"):
         dev.validate_request({**req, "eval_panel": "locked"})
     with pytest.raises(ValueError, match="Attempt ID"):
-        dev.make_request("../escape", "test-train", SYNTHETIC_SHA, "2" * 64, 1000, "ap-test", now=1)
+        dev.make_request("../escape", "test-train", SYNTHETIC_SHA, "2" * 64, 750, "ap-test", now=1)
     with pytest.raises(ValueError, match="final V10 checkpoint"):
-        dev.make_request("test-dev", "test-train", dev.V5_SHA, "2" * 64, 1000, "ap-test", now=1)
+        dev.make_request("test-dev", "test-train", dev.V5_SHA, "2" * 64, 750, "ap-test", now=1)

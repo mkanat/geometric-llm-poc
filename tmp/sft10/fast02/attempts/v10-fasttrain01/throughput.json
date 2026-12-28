@@ -1,0 +1,35 @@
+{
+  "pilot": {
+    "attempt": "v10-replay04",
+    "sha256": "03de04db4375ec6c6a258d34e39d20a07440af35310fb50dc95b85586542dc47"
+  },
+  "rank_seconds": [
+    1.4187385510000041,
+    1.4187467870000035,
+    1.4187318749999918,
+    1.4187408539999922
+  ],
+  "trace": [
+    {
+      "sha256": "3c036bcab42bbcc1e0014cf4f7fcfba327cc1118b314df6872806c1650e00597",
+      "step": 3121
+    },
+    {
+      "sha256": "3481201cbb69542bd142bcde3901c7849e1bc8689dec0736c979470013888af6",
+      "step": 3122
+    },
+    {
+      "sha256": "cf05ae3547d202ddfdc905f41cac6b6a52284b8e4f72c1ad320fc1faf0182649",
+      "step": 3123
+    },
+    {
+      "sha256": "a2dd8ef45d8f915b501db12523344f209f618fd6223d5e735a979e5485b89b73",
+      "step": 3124
+    }
+  ],
+  "transition": {
+    "max_absolute_loss_change": 0.0001346329336492924,
+    "max_relative_norm_change": 0.00400086841952918
+  },
+  "warm_positions_s_per_gpu": 34644.6599565056
+}

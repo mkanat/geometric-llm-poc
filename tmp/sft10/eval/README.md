@@ -46,16 +46,17 @@ inference checkpoint.
 ```bash
 umask 077
 PYTHONPATH=tmp/sft10/finish/clean-src/src:. .venv/bin/modal run tmp/sft10/eval/v10_dev.py::evaluate \
-  --timeout-seconds 1650 \
+  --timeout-seconds 800 \
   --eval-attempt "${V10_EVAL_ATTEMPT}" \
   --training-attempt "${V10_TRAINING_ATTEMPT}" \
   --checkpoint-sha256 "${V10_INFER_SHA256}" \
   --training-receipt-sha256 "${V10_TRAIN_COMPLETION_SHA256}"
 ```
 
-The command allows 1,650 seconds from dispatch. The prior V9 run took
-1,262 seconds. Modal caps the
-container at 1,800 seconds. Verifier sandboxes have a 30-second lifetime.
+Allow 800 seconds from dispatch and a 900-second container limit. The
+previous job took 1,262 seconds for four models. Scoring the V9 and V5
+checkpoints individually took 284 and 281 seconds respectively. This run
+scores V10 once and verifies all four archived controls. Verifier sandboxes have a 30-second lifetime.
 Check provider teardown and the bill before settling the attempt. The worker
 reports estimated sandbox usage in its completion receipt.
 

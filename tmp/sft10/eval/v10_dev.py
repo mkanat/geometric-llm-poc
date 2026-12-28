@@ -101,8 +101,8 @@ PROTOCOL = {
     "world_size": 1,
 }
 PROTOCOL_SHA = stable_json_sha256(PROTOCOL)
-MAX_PROVIDER_SECONDS = 1800
-MAX_WORKER_SECONDS = 1650
+MAX_PROVIDER_SECONDS = 900
+MAX_WORKER_SECONDS = 800
 MIN_WORKER_SECONDS = 120
 
 
@@ -660,7 +660,7 @@ def evaluate(
     training_attempt: str,
     checkpoint_sha256: str,
     training_receipt_sha256: str,
-    timeout_seconds: int = 1500,
+    timeout_seconds: int = MAX_WORKER_SECONDS,
 ) -> None:
     """Submit one direct ephemeral assessment and save its local dispatch evidence."""
     os.umask(0o077)

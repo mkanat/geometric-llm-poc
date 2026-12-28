@@ -1,0 +1,36 @@
+{
+  "allocations": 1,
+  "app_elapsed_seconds": 1375.0,
+  "app_id": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+  "attempt": "v10-train03",
+  "authorized_microusd": 9373895,
+  "charged_microusd": 7213390,
+  "elapsed_bound_microusd": 7213390,
+  "forecast_microusd": 7299745,
+  "function_calls": {
+    "failed": 0,
+    "succeeded": 1,
+    "total": 1
+  },
+  "mode": "train",
+  "observed_provider_microusd": 6654993,
+  "observed_provider_usd": "6.65499299",
+  "preemption_events": 0,
+  "provider_evidence_sha256": "7a9e01ac127fe76f3b6140740c75b0c4e71a93b47134a809be946e7dd72d9302",
+  "recovery": {
+    "attempt": "v10-train03",
+    "observed_discarded_scored_tokens": 0,
+    "observed_discarded_steps": 0,
+    "pending_replay_steps": 0,
+    "resume_sha256": "9cf3a5c2957db697dfbc6e5f322c76c1885ef87ed164de53e8c8b808f29dd96f",
+    "sha256": "d4095c870154bac424c70ff53e67f33fef510f286af3a05a45bbf24689d63a8c",
+    "step": 891
+  },
+  "replacement_bound_seconds": 0.0,
+  "request_sha256": "350f7cd8f9ccf69a6ebbb934b4f5042712fb6d362972953e0485fddb1eadada4",
+  "schema": "aro-cd2-v10-sft-1",
+  "settled_unix": 1798486816.8112416,
+  "settlement_elapsed_seconds": 9.869567763060331,
+  "status": "partial",
+  "worker_failures": []
+}

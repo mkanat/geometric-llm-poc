@@ -1,0 +1,923 @@
+{
+  "attempts": {
+    "image_setup": {
+      "app": "ap-EwYlFhiQ24NbMgPj4Qx8vs",
+      "conservative": "0",
+      "metered": "0",
+      "phase": "pilot",
+      "rows": []
+    },
+    "replay01": {
+      "app": "ap-ujVFBzFab9YisdLV6t7o8B",
+      "conservative": "0.190217",
+      "metered": "0.12510266",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00499861",
+          "description": "aro-v10-replay01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00676345",
+          "description": "aro-v10-replay01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.11334060",
+          "description": "aro-v10-replay01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+          "resource": "H100"
+        }
+      ]
+    },
+    "replay02": {
+      "app": "ap-Uzh37sov76Ej8WllL6xlRS",
+      "conservative": "0.177062",
+      "metered": "0.11340210",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00453110",
+          "description": "aro-v10-replay02",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-Uzh37sov76Ej8WllL6xlRS",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00613088",
+          "description": "aro-v10-replay02",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-Uzh37sov76Ej8WllL6xlRS",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.10274012",
+          "description": "aro-v10-replay02",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-Uzh37sov76Ej8WllL6xlRS",
+          "resource": "H100"
+        }
+      ]
+    },
+    "replay03": {
+      "app": "ap-0IPpTj6EEFWDyguy6CrSiD",
+      "conservative": "0.070511",
+      "metered": "0.01023769",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00042042",
+          "description": "aro-v10-dq03",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-0IPpTj6EEFWDyguy6CrSiD",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00028443",
+          "description": "aro-v10-dq03",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-0IPpTj6EEFWDyguy6CrSiD",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.00953284",
+          "description": "aro-v10-dq03",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-0IPpTj6EEFWDyguy6CrSiD",
+          "resource": "H100"
+        }
+      ]
+    },
+    "replay04": {
+      "app": "ap-uYtF7v5ul1BFxx4ZkyGLO8",
+      "conservative": "0.219156",
+      "metered": "0.15425107",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00616327",
+          "description": "aro-v10-replay04",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-uYtF7v5ul1BFxx4ZkyGLO8",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00833930",
+          "description": "aro-v10-replay04",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-uYtF7v5ul1BFxx4ZkyGLO8",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.13974850",
+          "description": "aro-v10-replay04",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-uYtF7v5ul1BFxx4ZkyGLO8",
+          "resource": "H100"
+        }
+      ]
+    },
+    "v10-calibrate01": {
+      "app": "ap-OqVwUnT3YghY759WMgQGvT",
+      "conservative": "1.402553",
+      "metered": "1.14743540",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.04783672",
+          "description": "aro-v10-calibrate01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-OqVwUnT3YghY759WMgQGvT",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.03185799",
+          "description": "aro-v10-calibrate01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-OqVwUnT3YghY759WMgQGvT",
+          "resource": "Memory"
+        },
+        {
+          "cost": "1.06774058",
+          "description": "aro-v10-calibrate01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-OqVwUnT3YghY759WMgQGvT",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-calibrate01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-OqVwUnT3YghY759WMgQGvT",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-fastpilot01": {
+      "app": "ap-yPhpT98VEgilDSOxqzdpgP",
+      "conservative": "1.033936",
+      "metered": "0.77787342",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.03257245",
+          "description": "aro-v10-fastpilot01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-yPhpT98VEgilDSOxqzdpgP",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.02159314",
+          "description": "aro-v10-fastpilot01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-yPhpT98VEgilDSOxqzdpgP",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.72370770",
+          "description": "aro-v10-fastpilot01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-yPhpT98VEgilDSOxqzdpgP",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.3E-7",
+          "description": "aro-v10-fastpilot01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-yPhpT98VEgilDSOxqzdpgP",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-fastpub01": {
+      "app": "ap-TwdSxYUImMxL5R4D5BunkQ",
+      "conservative": "0.020023",
+      "metered": "0.00377168",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00224969",
+          "description": "aro-v10-fastpub01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-TwdSxYUImMxL5R4D5BunkQ",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00152199",
+          "description": "aro-v10-fastpub01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-TwdSxYUImMxL5R4D5BunkQ",
+          "resource": "Memory"
+        }
+      ]
+    },
+    "v10-fastpub02": {
+      "app": "ap-Qa7GryzT9cadofYl9858Gb",
+      "conservative": "0.018001",
+      "metered": "0.00307798",
+      "phase": "pilot",
+      "rows": [
+        {
+          "cost": "0.00183592",
+          "description": "aro-v10-fastpub02",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-Qa7GryzT9cadofYl9858Gb",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00124206",
+          "description": "aro-v10-fastpub02",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-Qa7GryzT9cadofYl9858Gb",
+          "resource": "Memory"
+        }
+      ]
+    },
+    "v10-fasttrain01": {
+      "app": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+      "conservative": "4.325891",
+      "metered": "4.00321178",
+      "phase": "training",
+      "rows": [
+        {
+          "cost": "0.16446257",
+          "description": "aro-v10-fasttrain01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.11121772",
+          "description": "aro-v10-fasttrain01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+          "resource": "Memory"
+        },
+        {
+          "cost": "3.72753141",
+          "description": "aro-v10-fasttrain01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-fasttrain01",
+          "environment": "main",
+          "interval_start": "2026-12-28T23:00:00",
+          "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-publish01": {
+      "app": "ap-P5IQiyFtgAjQIhietKERTu",
+      "conservative": "0.03286",
+      "metered": "0.00482635",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.00287877",
+          "description": "aro-v10-publish01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-P5IQiyFtgAjQIhietKERTu",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.00194758",
+          "description": "aro-v10-publish01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-P5IQiyFtgAjQIhietKERTu",
+          "resource": "Memory"
+        }
+      ]
+    },
+    "v10-train01": {
+      "app": "ap-zbuTDECYoG6fCtpRghM6i4",
+      "conservative": "7.172433",
+      "metered": "6.76848694",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.27828970",
+          "description": "aro-v10-train01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-zbuTDECYoG6fCtpRghM6i4",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.18803649",
+          "description": "aro-v10-train01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-zbuTDECYoG6fCtpRghM6i4",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.30216064",
+          "description": "aro-v10-train01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-zbuTDECYoG6fCtpRghM6i4",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-train01",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-zbuTDECYoG6fCtpRghM6i4",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train02": {
+      "app": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+      "conservative": "7.090518",
+      "metered": "6.85567028",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.07369712",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.04977770",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "Memory"
+        },
+        {
+          "cost": "1.66833066",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T18:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "Network Egress"
+        },
+        {
+          "cost": "0.20795346",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.14068733",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "Memory"
+        },
+        {
+          "cost": "4.71522390",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "H100"
+        },
+        {
+          "cost": "3E-8",
+          "description": "aro-v10-train02",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-f7Yet7KzQa5gY2d7sk2QKa",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train03": {
+      "app": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+      "conservative": "7.21339",
+      "metered": "6.95438381",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.28572971",
+          "description": "aro-v10-train03",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.19320682",
+          "description": "aro-v10-train03",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.47544717",
+          "description": "aro-v10-train03",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-train03",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Fv6FCMjDmKElGGv7cvc7iU",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train04": {
+      "app": "ap-Wy1EByEIhhieH94NWBKEoF",
+      "conservative": "7.525691",
+      "metered": "7.26451617",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.24362918",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.16469337",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "Memory"
+        },
+        {
+          "cost": "5.51980139",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T19:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "Network Egress"
+        },
+        {
+          "cost": "0.05488049",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.03712845",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "Memory"
+        },
+        {
+          "cost": "1.24438318",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "H100"
+        },
+        {
+          "cost": "3E-8",
+          "description": "aro-v10-train04",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-Wy1EByEIhhieH94NWBKEoF",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train05": {
+      "app": "ap-WSSkVXcn8tHnzhYULeli62",
+      "conservative": "6.967646",
+      "metered": "6.70164023",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.27521061",
+          "description": "aro-v10-train05",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-WSSkVXcn8tHnzhYULeli62",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.18618899",
+          "description": "aro-v10-train05",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-WSSkVXcn8tHnzhYULeli62",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.24024052",
+          "description": "aro-v10-train05",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-WSSkVXcn8tHnzhYULeli62",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-train05",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-WSSkVXcn8tHnzhYULeli62",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train06": {
+      "app": "ap-dJ1m9nJytEdkpZchOwz2YO",
+      "conservative": "7.203151",
+      "metered": "6.93046547",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.28460953",
+          "description": "aro-v10-train06",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-dJ1m9nJytEdkpZchOwz2YO",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.19254630",
+          "description": "aro-v10-train06",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-dJ1m9nJytEdkpZchOwz2YO",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.45330956",
+          "description": "aro-v10-train06",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-dJ1m9nJytEdkpZchOwz2YO",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-train06",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-dJ1m9nJytEdkpZchOwz2YO",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train07": {
+      "app": "ap-ImUl13BZb91GdUmRV1kQSV",
+      "conservative": "7.361861",
+      "metered": "7.08228816",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.11123502",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.07509334",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "Memory"
+        },
+        {
+          "cost": "2.51680036",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T20:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "Network Egress"
+        },
+        {
+          "cost": "0.17983525",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.12166444",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "Memory"
+        },
+        {
+          "cost": "4.07765964",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "H100"
+        },
+        {
+          "cost": "3E-8",
+          "description": "aro-v10-train07",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-ImUl13BZb91GdUmRV1kQSV",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train08": {
+      "app": "ap-kgphtif5GzLMi3GVVkgPtp",
+      "conservative": "7.735598",
+      "metered": "6.84142902",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.28109075",
+          "description": "aro-v10-train08",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-kgphtif5GzLMi3GVVkgPtp",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.19006865",
+          "description": "aro-v10-train08",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-kgphtif5GzLMi3GVVkgPtp",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.37026951",
+          "description": "aro-v10-train08",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-kgphtif5GzLMi3GVVkgPtp",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-train08",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-kgphtif5GzLMi3GVVkgPtp",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train09": {
+      "app": "ap-bpkW2k8rzGU3XDokiIYkNS",
+      "conservative": "7.198031",
+      "metered": "6.81244326",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.24470227",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.16554911",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "Memory"
+        },
+        {
+          "cost": "5.54848173",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "H100"
+        },
+        {
+          "cost": "8E-8",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T21:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "Network Egress"
+        },
+        {
+          "cost": "0.03505859",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.02371829",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "Memory"
+        },
+        {
+          "cost": "0.79493316",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "H100"
+        },
+        {
+          "cost": "3E-8",
+          "description": "aro-v10-train09",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-bpkW2k8rzGU3XDokiIYkNS",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train10": {
+      "app": "ap-J14ec4XzAkdhr1SxK8YmnK",
+      "conservative": "7.208271",
+      "metered": "6.89975240",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.28337722",
+          "description": "aro-v10-train10",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-J14ec4XzAkdhr1SxK8YmnK",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.19169217",
+          "description": "aro-v10-train10",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-J14ec4XzAkdhr1SxK8YmnK",
+          "resource": "Memory"
+        },
+        {
+          "cost": "6.42468290",
+          "description": "aro-v10-train10",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-J14ec4XzAkdhr1SxK8YmnK",
+          "resource": "H100"
+        },
+        {
+          "cost": "1.1E-7",
+          "description": "aro-v10-train10",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-J14ec4XzAkdhr1SxK8YmnK",
+          "resource": "Network Egress"
+        }
+      ]
+    },
+    "v10-train11": {
+      "app": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+      "conservative": "4.935133",
+      "metered": "4.67817177",
+      "phase": "before_stop",
+      "rows": [
+        {
+          "cost": "0.19224960",
+          "description": "aro-v10-train11",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+          "resource": "CPU"
+        },
+        {
+          "cost": "0.12996786",
+          "description": "aro-v10-train11",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+          "resource": "Memory"
+        },
+        {
+          "cost": "4.35595422",
+          "description": "aro-v10-train11",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+          "resource": "H100"
+        },
+        {
+          "cost": "9E-8",
+          "description": "aro-v10-train11",
+          "environment": "main",
+          "interval_start": "2026-12-28T22:00:00",
+          "object_id": "ap-Ehz9yO8Olm1RFbpH0yweMX",
+          "resource": "Network Egress"
+        }
+      ]
+    }
+  },
+  "missing": [],
+  "phases": {
+    "after_stop": {
+      "conservative": "6.054797",
+      "metered": "5.19092838"
+    },
+    "before_stop": {
+      "conservative": "79.047136",
+      "metered": "74.94150926"
+    },
+    "pilot": {
+      "conservative": "1.728906",
+      "metered": "1.18771660"
+    },
+    "total": {
+      "conservative": "85.101933",
+      "metered": "80.13243764"
+    },
+    "training": {
+      "conservative": "4.325891",
+      "metered": "4.00321178"
+    }
+  },
+  "utc": "2026-12-28T23:38:53.526616+00:00"
+}

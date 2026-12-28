@@ -1,0 +1,116 @@
+{
+  "billing": [
+    {
+      "cost": "0.15983761",
+      "description": "aro-v10-fasttrain01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+      "resource": "CPU"
+    },
+    {
+      "cost": "3.62266308",
+      "description": "aro-v10-fasttrain01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+      "resource": "H100"
+    },
+    {
+      "cost": "0.10808878",
+      "description": "aro-v10-fasttrain01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+      "resource": "Memory"
+    },
+    {
+      "cost": "8E-8",
+      "description": "aro-v10-fasttrain01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+      "resource": "Network Egress"
+    }
+  ],
+  "logs": "2026-12-28 18:25:14-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 dispatch claimed v10-fasttrain01 0567403b6b5ed1bc2d27674da8fdf711cbf596a49825c0e94fed58d504a7adc8\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/local/include/python3.15/Python.h:14,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:9:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/local/include/python3.15/pyconfig.h:2067: warning: \"_POSIX_C_SOURCE\" redefined\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR  2067 | #define _POSIX_C_SOURCE 202405L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/local/include/python3.15/Python.h:14,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:9:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/local/include/python3.15/pyconfig.h:2067: warning: \"_POSIX_C_SOURCE\" redefined\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR  2067 | #define _POSIX_C_SOURCE 202405L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/local/include/python3.15/Python.h:14,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:9:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/local/include/python3.15/pyconfig.h:2067: warning: \"_POSIX_C_SOURCE\" redefined\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR  2067 | #define _POSIX_C_SOURCE 202405L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/include/x86_64-linux-gnu/bits/libc-header-start.h:33,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/include/stdlib.h:26,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/include/cuda.h:56,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:1:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/include/features.h:290: note: this is the location of the previous definition\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR   290 | # define _POSIX_C_SOURCE        200809L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/include/x86_64-linux-gnu/bits/libc-header-start.h:33,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/include/stdlib.h:26,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/include/cuda.h:56,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:1:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/include/features.h:290: note: this is the location of the previous definition\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR   290 | # define _POSIX_C_SOURCE        200809L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/include/x86_64-linux-gnu/bits/libc-header-start.h:33,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/include/stdlib.h:26,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/include/cuda.h:56,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:1:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/include/features.h:290: note: this is the location of the previous definition\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR   290 | # define _POSIX_C_SOURCE        200809L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/local/include/python3.15/Python.h:14,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:9:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/local/include/python3.15/pyconfig.h:2067: warning: \"_POSIX_C_SOURCE\" redefined\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR  2067 | #define _POSIX_C_SOURCE 202405L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR In file included from /usr/include/x86_64-linux-gnu/bits/libc-header-start.h:33,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/include/stdlib.h:26,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/include/cuda.h:56,\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR                  from /usr/local/lib/python3.15/site-packages/triton/backends/nvidia/driver.c:1:\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR /usr/include/features.h:290: note: this is the location of the previous definition\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR   290 | # define _POSIX_C_SOURCE        200809L\n2026-12-28 18:26:30-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR       | \n2026-12-28 18:27:03-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 distributed throughput {\"rank_seconds\": [1.4187385510000041, 1.4187467870000035, 1.4187318749999918, 1.4187408539999922], \"warm_positions_s_per_gpu\": 34644.6599565056, \"transition\": {\"max_absolute_loss_change\": 0.0001346329336492924, \"max_relative_norm_change\": 0.00400086841952918}, \"pilot\": {\"attempt\": \"v10-replay04\", \"sha256\": \"03de04db4375ec6c6a258d34e39d20a07440af35310fb50dc95b85586542dc47\"}, \"trace\": [{\"step\": 3121, \"sha256\": \"3c036bcab42bbcc1e0014cf4f7fcfba327cc1118b314df6872806c1650e00597\"}, {\"step\": 3122, \"sha256\": \"3481201cbb69542bd142bcde3901c7849e1bc8689dec0736c979470013888af6\"}, {\"step\": 3123, \"sha256\": \"cf05ae3547d202ddfdc905f41cac6b6a52284b8e4f72c1ad320fc1faf0182649\"}, {\"step\": 3124, \"sha256\": \"a2dd8ef45d8f915b501db12523344f209f618fd6223d5e735a979e5485b89b73\"}]}\n2026-12-28 18:28:20-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 durable step 3195: 209387520 packed positions, 82288241 scored targets\n2026-12-28 18:31:56-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 durable step 3600: 235929600 packed positions, 92699301 scored targets\n2026-12-28 18:37:10-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 durable step 4200: 275251200 packed positions, 108172079 scored targets\n2026-12-28 18:38:13-05:00 fu-KnHnMzPuyK4ZJAS1ISu8Ex ta-01MAZFH7TBPJ1QN85TZ4ZZZ9ZR V10 durable step 4260: 279183360 packed positions, 109730015 scored targets\n2026-12-28 18:38:14-05:00 Stopping app - local entrypoint completed.\n",
+  "stats": {
+    "app_id": "ap-CxTGQ5KohAtYmeIeGsfSyi",
+    "deployment_count": null,
+    "functions": {
+      "by_name": {
+        "train_segment": {
+          "counts": {
+            "calls": {
+              "failed": 0,
+              "succeeded": 1,
+              "total": 1
+            },
+            "containers": {
+              "errors": 0,
+              "total": 1
+            }
+          },
+          "object_id": "fu-QRFmuhoSPAD9lBhtLhMqny"
+        },
+        "verify_publication": {
+          "counts": {
+            "calls": {
+              "failed": 0,
+              "succeeded": 0,
+              "total": 0
+            },
+            "containers": {
+              "errors": 0,
+              "total": 0
+            }
+          },
+          "object_id": "fu-y6np5Ml66yVPItOXBDlPRE"
+        }
+      },
+      "total": {
+        "calls": {
+          "failed": 0,
+          "succeeded": 1,
+          "total": 1
+        },
+        "containers": {
+          "errors": 0,
+          "total": 1
+        }
+      }
+    },
+    "lifecycle": {
+      "created_at": "2026-12-28 18:24:49-05:00",
+      "created_by": "avatraxiom",
+      "deployed_at": null,
+      "deployed_by": null,
+      "state": "stopped",
+      "stopped_at": "2026-12-28 18:38:20-05:00",
+      "stopped_by": null,
+      "version": null
+    },
+    "sandboxes": {
+      "finished": 0,
+      "live": 0,
+      "total": 0
+    },
+    "servers": {
+      "by_name": {},
+      "total": {
+        "containers": {
+          "errors": 0,
+          "total": 0
+        },
+        "requests": {
+          "failed": 0,
+          "ok": 0,
+          "total": 0
+        }
+      }
+    },
+    "since": "2026-12-28T23:22:48+00:00",
+    "until": "2026-12-28T23:38:22+00:00"
+  },
+  "teardown": []
+}

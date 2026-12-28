@@ -1,0 +1,18 @@
+{
+  "files": {
+    "COMPLETE.json": "5e8444fca0f61184f808b1c64f7e6958aa94d7fa10240099e1de00a733e3690c",
+    "build_receipt.json": "db921a405f994a54490bb929bdcd43fdd2681e597c91005ce2b5110dad06a95a",
+    "eval_exclusions.json": "423d0e2066c04c083101a9f64c51cd685a96c703b495af9de23394d4530f95bf",
+    "manifest.json": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+    "selection_receipt.json": "bbb7b6a16a38693da8725f1ea16e713e713b878387500e8f00c30d40de704a41",
+    "sft_L2048/ids.bin": "ec93765478cd2218cc879246aa319978fd02bee2a9c962b41f5568456c69c0cf",
+    "sft_L2048/mask.bin": "33b596de32fd4d533f6cdc771da5473fbbe2a1589a204fea1e1babbd9131a895",
+    "sft_L2048/meta.jsonl": "c5a1ce29cdddf91f9737a8a3711b1285d6a66019e425e642d29205ce4779be7c"
+  },
+  "plan": "b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12",
+  "records": 1128534,
+  "scored": 109730015,
+  "steps": 4260,
+  "verified": true,
+  "windows": 136320
+}

@@ -1,0 +1,27 @@
+{
+  "allocations": 1,
+  "app_elapsed_seconds": 228.0,
+  "app_id": "ap-P5IQiyFtgAjQIhietKERTu",
+  "attempt": "v10-publish01",
+  "authorized_microusd": 91766,
+  "charged_microusd": 32860,
+  "elapsed_bound_microusd": 32860,
+  "forecast_microusd": 62752,
+  "function_calls": {
+    "failed": 0,
+    "succeeded": 1,
+    "total": 1
+  },
+  "mode": "publish",
+  "observed_provider_microusd": 0,
+  "observed_provider_usd": "0",
+  "preemption_events": 0,
+  "provider_evidence_sha256": "6d16d6b03d13efe0c82e1f80fef6c4087cdc9fbea365822e5ff41117c7f89f90",
+  "publication_sha256": "a17fb3823cb469cb4c2f8ba7c48fbd04e0e0a47904cc017138cf5597d85189c1",
+  "replacement_bound_seconds": 0.0,
+  "request_sha256": "cbbb278ee09914c78fd0cd2d9321a18a9fb05393a837744fb18e9b95d76a36f5",
+  "schema": "aro-cd2-v10-sft-1",
+  "settled_unix": 1798482336.6907039,
+  "settlement_elapsed_seconds": 4.589129426982254,
+  "status": "published"
+}

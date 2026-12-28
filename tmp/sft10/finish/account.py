@@ -17,19 +17,22 @@ from aro.train.posttrain_worker import SANDBOX_USD_PER_HOUR
 from tmp.sft10.finish.audit import HERE, ROOT, STATE, audit
 from tmp.sft10.train import contract, control
 
-EVAL_SHA = "c4d67299a25b1dea6d4481f8b4d8900071365f99fc9b716435a6dea01db02079"
+EVAL_SHA = "b957dcf0ff75a50c7b3ccbda1d15d1edcfefed247dbc5bf1efb066e2c6cb8cfe"
 EVAL = ROOT / "eval"
-RESERVE = 10_000_000
+RESERVE = 2_550_000
 
 
 def budget():
     assert sha256_file(EVAL / "v10_dev.py") == EVAL_SHA
     # One remote function and at most two 30 s verifier containers per logical call.
-    gpu = h100_cost(1800 + 90, 1)
+    from tmp.sft10.eval.v10_dev import MAX_PROVIDER_SECONDS
+
+    assert MAX_PROVIDER_SECONDS == 900
+    gpu = h100_cost(MAX_PROVIDER_SECONDS + 90, 1)
     cpu = to_micros(642 * 2 * SANDBOX_OUTER_TTL_SECONDS * SANDBOX_USD_PER_HOUR / 3600)
     return dict(
         evaluator=EVAL_SHA,
-        worker_limit_seconds=1800,
+        worker_limit_seconds=MAX_PROVIDER_SECONDS,
         gpu_microusd=gpu,
         verifiers_microusd=cpu,
         reserved_microusd=math.ceil(1.2 * (gpu + cpu)),
@@ -45,7 +48,9 @@ def authorize(attempt):
     current = audit()
     assert current["steps"] == 4260 and current["pending"] == 0
     assert current["charged"] <= 8.1
-    training_charge = sum(s["charged_microusd"] for q, s in control.history(STATE) if q["mode"]=="train")
+    training_charge = sum(
+        s["charged_microusd"] for q, s in control.history(STATE) if q["mode"] == "train"
+    )
     assert training_charge <= 8_000_000
     charge = 0
     for path in prior_evals():
@@ -53,7 +58,7 @@ def authorize(attempt):
         charge += settled["charged_microusd"]
     amount = budget()
     assert charge + amount["reserved_microusd"] <= RESERVE
-    assert time.time() + 1890 < contract.DEADLINE
+    assert time.time() + amount["worker_limit_seconds"] + 90 < contract.DEADLINE
     assert not (EVAL / "dispatches" / attempt).exists()
     final = current["segments"][-1]["attempt"]
     done = contract.read_json(STATE / "attempts" / final / "settlement.json")

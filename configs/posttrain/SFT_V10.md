@@ -1,13 +1,14 @@
 # CD2 v10 private SFT
 
-**Private continuation from step 3,120.** The original run stopped for
-cost on 2026-12-28. The user authorized finishing on the optimized Hopper
-path after a cheap throughput check. See the [stop and restart
-record](../../src/aro/EXPERIMENT_LEDGER.md#cd2-v10-stopped-by-user-for-cost-2026-12-28-2242-utc).
+**SFT completed on 2026-12-28.** The final checkpoint contains 4,260
+optimizer updates on 109,730,015 supervised tokens. The first 3,120
+updates ran in strict FP32. The user stopped the run over cost, then
+authorized finishing on the optimized Hopper path after a cheap pilot.
+See the [training results](#training-results) and [run ledger](../../src/aro/EXPERIMENT_LEDGER.md#v10-sft-complete-2026-12-28-2338-utc).
 V5 remains the configured preference parent.
 
-Train one pass on 109,730,015 scored tokens from cooled CD2 at step 160,000.
-Compare only the final cooled v10 checkpoint with v5 on the same development
+The model started from cooled CD2 at pretraining step 160,000. Compare
+only the final cooled v10 checkpoint with v5 on the same development
 panel. Keep preference training, RL and public release separate.
 
 ## Why run v10
@@ -145,7 +146,60 @@ the preferred research checkpoint. Keep the locked panel untouched.
 | Original training plan | `a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633` |
 | Continuation plan | `b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12` |
 | Development panel | `5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac` |
-| Development driver | `c4d67299a25b1dea6d4481f8b4d8900071365f99fc9b716435a6dea01db02079` |
+| Development driver | `b957dcf0ff75a50c7b3ccbda1d15d1edcfefed247dbc5bf1efb066e2c6cb8cfe` |
+
+## Training results
+
+The [continuation](https://modal.com/apps/avatraxiom/main/ap-CxTGQ5KohAtYmeIeGsfSyi)
+processed 29,345,986 supervised tokens in 811 seconds on four 80 GB H100s,
+including startup, numerical probes, saves and teardown. The 14 steps
+past the stopped checkpoint were recomputed with the same target counts,
+positions and learning rates. Their 353,440 targets count once. The largest
+loss difference across those batches was 0.000135 and the largest relative
+change in gradient norm was 1.13%.
+
+| Segment | Supervised tokens | Warm positions/s per H100 | Overall positions/s per H100 | Overall targets/s per H100 | SFT cost per million targets |
+|---|---:|---:|---:|---:|---:|
+| v5 | 100,675,063 | 32,912 | ~22,236 | ~8,604 | $0.149 |
+| v10 before stop | 80,384,029 | 4,267 | 3,457 | 1,359 | $0.918 |
+| v10 continuation | 29,345,986 | 34,645 | 23,031 | 9,046 | $0.136 |
+
+The v5 rates use its calibration and recorded spend at the campaign rate.
+Overall v10 rates divide committed output by elapsed app time across all
+four GPUs, including the interrupted app. Warm v10 continuation rates
+include four-rank communication and logging on steps 3,122–3,124. Those
+steps averaged 12,504 supervised targets/s per H100. The combined
+execution changes improved end-to-end throughput by 6.66×. Precision,
+kernel selection, microbatching, readout and restart overhead all changed.
+
+The full audit covers 4,260 updates, 112 intervals, 92 sampled diagnostics
+and 18 probes. The maximum pre-clip gradient norm was 0.95151. There were
+zero skipped or clipped updates. Maximum Sim(N) error was 1.529e-5. All
+probes qualified. The existing warning about final-layer displacement
+persisted. On the 192-token probe the value was 7.163 on the cooled
+parent, 8.078 before the transition and 8.064 at completion. The learning
+rate ended at 3e-6. The mean of the last 50 batch losses was 0.299048.
+
+| Training NLL | Per supervised token |
+|---|---:|
+| Chat | 0.752460 |
+| Python | 0.328936 |
+| Grounding | 0.071602 |
+| Math | 0.235914 |
+| Tools | 0.044210 |
+| Overall | 0.363598 |
+
+The final checkpoint pair is in private volume `aro-runs` under
+`posttrain/aro717-cd2-v10-hopper2/attempts/v10-fasttrain01/`.
+The worker hashed both files. A local CPU reload verified the inference
+digest, model identity, data lineage and all 717,923,913 parameters.
+
+| Artifact | SHA-256 |
+|---|---|
+| `checkpoint_step_004260.pt` | `cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0` |
+| `resume_step_004260.pt` | `998b3c2c5a3ce04571ec315172d5e20c8dfb4515bc6dfb4b55c123861c2b70f7` |
+| `completion.json` | `7d5a6e69a819afd0f891170aeb2c9802a499f713e45baac9ffedbe5212b15b8f` |
+| Combined optimizer trace | `872caf096c7af744bd9938f7f4c904b8d192025c2d49df0fec3bd2ff1456c2d9` |
 
 ## Independent review and recovery
 

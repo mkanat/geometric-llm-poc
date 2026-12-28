@@ -1,0 +1,20 @@
+{
+  "frame": "2eb76c4abb13c62b2456dc35487c38811b4afc857d56d2bfcdb4a9b65f2299f4",
+  "parameters": 717923913,
+  "remote": "aro-runs/posttrain/aro717-cd2-v10-hopper2/attempts/v10-fasttrain01/checkpoint_step_004260.pt",
+  "sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "size": 2871898192,
+  "summary": {
+    "corpus_manifest_hash": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+    "input_sha256": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+    "lineage_sha256": "da8643213a0399c38bfdb042dabc05898fbf893d9f0eef3d16224c4ba75a612f",
+    "parent_sha256": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200",
+    "policy_version": 4260,
+    "spend_usd": 69.766239,
+    "stage": "sft",
+    "step": 4260,
+    "tokenizer_hash": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+    "tokens_seen": 279183360
+  },
+  "verified": true
+}

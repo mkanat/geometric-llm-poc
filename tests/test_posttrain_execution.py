@@ -10,6 +10,8 @@ import torch
 
 from aro.kernels import (
     fast_hopper_enabled,
+    flash_alg_attn_mode,
+    geom_block_fusion_mode,
     get_flash_alg_attn,
     get_geom_block_fusion,
     hopper_fp8_safe_enabled,
@@ -18,6 +20,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
 from aro.train.posttrain_config import sft_execution_policy
 from aro.train.posttrain_execution import (
+    check_sft_execution,
     evaluation_numerics,
     microbatch_rows,
     training_numerics,
@@ -114,6 +117,35 @@ def test_training_and_probe_scopes_restore_each_other(*, fp8: bool, monkeypatch:
         assert hopper_fp8_safe_enabled() is fp8
     assert os.environ["TORCHINDUCTOR_NUMERICS"] == "strict"
     assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "0"
+
+
+def test_cuda_sft_guard_rejects_slow_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise worker admission on a CPU builder, including FP8-off production."""
+    model = _model()
+    bad_masters = _model().bfloat16()
+    gpu = torch.device("cuda")
+    policy = sft_execution_policy("off")
+    # The guard only reads the embedding device to select its CUDA checks.
+    monkeypatch.setattr(torch.nn.Parameter, "device", gpu)
+    with training_numerics(gpu, fp8=False):
+        with pytest.raises(ValueError, match="compiled fast Hopper"):
+            check_sft_execution(model, policy)
+        monkeypatch.setattr(AROLanguageModel, "compiled_backbone_active", True)
+        check_sft_execution(model, policy)
+        with pytest.raises(ValueError, match="compiled fast Hopper"):
+            check_sft_execution(model, sft_execution_policy("safe"))
+        with flash_alg_attn_mode(enabled=False), pytest.raises(ValueError, match="compiled fast Hopper"):
+            check_sft_execution(model, policy)
+        with geom_block_fusion_mode(enabled=False), pytest.raises(ValueError, match="compiled fast Hopper"):
+            check_sft_execution(model, policy)
+        with evaluation_numerics(gpu), pytest.raises(ValueError, match="compiled fast Hopper"):
+            check_sft_execution(model, policy)
+        check_sft_execution(model, policy)
+        with pytest.raises(ValueError, match="FP32 master"):
+            check_sft_execution(bad_masters, policy)
+        model.cfg = replace(model.cfg, readout_gap_version=1)
+        with pytest.raises(ValueError, match="readout v2"):
+            check_sft_execution(model, policy)
 
 
 def test_reject_unqualified_legacy_rank_receipts() -> None:

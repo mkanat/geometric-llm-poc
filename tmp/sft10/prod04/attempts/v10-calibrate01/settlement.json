@@ -1,0 +1,27 @@
+{
+  "allocations": 1,
+  "app_elapsed_seconds": 240.0,
+  "app_id": "ap-OqVwUnT3YghY759WMgQGvT",
+  "attempt": "v10-calibrate01",
+  "authorized_microusd": 4771303,
+  "charged_microusd": 1402553,
+  "elapsed_bound_microusd": 1402553,
+  "forecast_microusd": 1699495,
+  "function_calls": {
+    "failed": 0,
+    "succeeded": 1,
+    "total": 1
+  },
+  "mode": "calibrate",
+  "observed_provider_microusd": 881239,
+  "observed_provider_usd": "0.88123855",
+  "preemption_events": 0,
+  "provider_evidence_sha256": "b242d67d485bf50370e8a40dd32f33b90bc057e603b10642ac142962d6d955ae",
+  "qualification_sha256": "8eccc447d5f91f222578b8b5c60286e1590b4fb40d69df3836ee8f0d32e75940",
+  "replacement_bound_seconds": 0.0,
+  "request_sha256": "1ef9c1fb752041feabb2c6d3fb6c1f7e6ac094d9f0bcd9b87c82332446a03b9f",
+  "schema": "aro-cd2-v10-sft-1",
+  "settled_unix": 1798482615.6988277,
+  "settlement_elapsed_seconds": 9.16105530411005,
+  "status": "qualified"
+}

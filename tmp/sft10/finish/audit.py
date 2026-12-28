@@ -32,20 +32,32 @@ def audit(state=STATE):
         gates["scored_tokens"] == exp["scored_tokens"] == 109730015
         and exp["total_steps"] == 4260
     )
-    prior = contract.read_json(HERE / "audit-003120.json", expected_sha256="0e2f664e51ddf2f7772774627312917c9d6c82f78865e50c90a02ee7eb9e91f0")
+    prior = contract.read_json(
+        HERE / "audit-003120.json",
+        expected_sha256="0e2f664e51ddf2f7772774627312917c9d6c82f78865e50c90a02ee7eb9e91f0",
+    )
     cursor = plan["continuation"]
     progress = cursor["step"]
     assert progress == prior["steps"] and not prior["pending"]
     source_path = ROOT / "prod04" / "attempts" / cursor["attempt"]
-    source = contract.read_json(source_path / "recovery.json", expected_sha256=cursor["sha256"])
-    source_ptr = contract.read_json(source_path / "latest_boundary.json", expected_sha256=cursor["pointer_sha256"])
-    assert source_ptr == source["pointer"] and source_ptr["resume_sha256"] == cursor["resume_sha256"]
+    source = contract.read_json(
+        source_path / "recovery.json", expected_sha256=cursor["sha256"]
+    )
+    source_ptr = contract.read_json(
+        source_path / "latest_boundary.json", expected_sha256=cursor["pointer_sha256"]
+    )
+    assert (
+        source_ptr == source["pointer"]
+        and source_ptr["resume_sha256"] == cursor["resume_sha256"]
+    )
     assert source_ptr["snapshot"]["input_sha256"] == exp["manifest_sha256"]
     counts = source_ptr["snapshot"]["sft_counters"]
     cumulative = Counter({d: counts[d + "_tokens"] for d in exp["domain_order"]})
     losses = Counter({d: counts[d + "_nll_sum"] for d in exp["domain_order"]})
     assert cumulative.total() == prior["scored"] == cursor["scored_tokens"]
-    assert math.isclose(losses.total() / cumulative.total(), prior["nll"], rel_tol=1e-10)
+    assert math.isclose(
+        losses.total() / cumulative.total(), prior["nll"], rel_tol=1e-10
+    )
     maxgrad, maxsim, clipped = prior["maxgrad"], prior["maxsim"], prior["clipped"]
     intervals, samples, probes = prior["intervals"], prior["samples"], prior["probes"]
     lost, lost_tokens = prior["discarded_steps"], prior["discarded_tokens"]
@@ -141,7 +153,9 @@ def audit(state=STATE):
         assert [r["step"] for r in committed] == list(range(progress + 1, end + 1))
         if q["resume"] == contract.SOURCE:
             throughput = contract.read_json(loc / "throughput.json")
-            assert throughput == receipts.throughput_record(qual, committed[:4], throughput["rank_seconds"])
+            assert throughput == receipts.throughput_record(
+                qual, committed[:4], throughput["rank_seconds"]
+            )
         receipts.assert_replay(committed, [r for r in replay if r["step"] <= end])
         replay = receipts.replay_reference(
             qual["first_four_updates"], [] if final else info["discarded_updates"], end

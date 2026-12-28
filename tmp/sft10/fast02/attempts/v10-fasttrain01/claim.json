@@ -1,0 +1,8 @@
+{
+  "attempt": "v10-fasttrain01",
+  "function_call_id": "fc-01MAZFH6HA1HW7CG4AW7H4XJ38",
+  "input_id": "in-01MAZFH6HCK1ACENVT7APBRNHB:1798500293165-0",
+  "request_sha256": "0567403b6b5ed1bc2d27674da8fdf711cbf596a49825c0e94fed58d504a7adc8",
+  "schema": "aro-cd2-v10-sft-1",
+  "timestamp_unix": 1798500313.26011
+}

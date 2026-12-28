@@ -1,0 +1,469 @@
+"""Reconcile V10 requests, optimizer logs and durable checkpoint receipts."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+from aro.data.benchmark_registry import stable_json_sha256
+from aro.data.scaling_corpus import sha256_file
+from aro.train.posttrain_calibration import TRIAL_STEPS, rank_summary
+from aro.train.posttrain_observability import SFT_DOMAINS, validate_sft_receipts
+from aro.train.posttrain_runner import make_posttrain_wsd
+from aro.train.train_lm import wsd_lr
+from tmp.sft10.train.contract import (
+    BATCH_POSITIONS,
+    CAMPAIGN,
+    COMPLETION_SCHEMA,
+    DEADLINE,
+    PEAK_LR,
+    PROBE_SHA,
+    SCHEMA,
+    Record,
+    attempt_id,
+    attempt_relpath,
+    count,
+    digest,
+    fail,
+    integer,
+    number,
+    read_json,
+)
+
+CHECKPOINT_HEADROOM = 90
+DISPATCH_MARGIN = 30
+MAX_REMOTE_SECONDS = 1800
+STRICT_NUMERICS = {
+    "master_dtype": "torch.float32",
+    "float32_matmul_precision": "highest",
+    "matmul_tf32": False,
+    "cudnn_tf32": False,
+    "autocast_cuda": False,
+    "deterministic_algorithms": True,
+    "torchinductor_numerics": "strict",
+    "triton_default_fp_fusion": "0",
+    "cublas_workspace_config": ":4096:8",
+    "readout_gap_version": 2,
+}
+
+
+def verify_request(
+    request: Record,
+    plan: Record,
+    plan_file_sha: str,
+    *,
+    current_time: float | None = None,
+) -> None:
+    attempt = attempt_id(request["attempt"])
+    start = integer(request["start_step"], "start step")
+    end = integer(request["end_step"], "end step")
+    timeout = integer(request["timeout_seconds"], "timeout", minimum=1)
+    integer(request["authorized_microusd"], "authorized microdollars", minimum=1)
+    digest(request["authorization_sha256"])
+    hard_stop = number(request["hard_stop_unix"], "hard stop", minimum=1.0)
+    mode = request["mode"]
+    if (
+        request["schema"] != SCHEMA
+        or request["lineage_sha256"] != plan["lineage_sha256"]
+        or request["plan_file_sha256"] != digest(plan_file_sha)
+        or request["attempt_relpath"] != attempt_relpath(attempt)
+        or hard_stop > DEADLINE
+        or timeout > MAX_REMOTE_SECONDS
+        or mode not in {"publish", "calibrate", "train"}
+    ):
+        fail("Request does not match the frozen V10 plan")
+    if current_time is not None and current_time + CHECKPOINT_HEADROOM >= hard_stop:
+        fail("V10 request is past its latest safe start")
+    resume, qualification = request["resume"], request["qualification"]
+    if mode == "publish":
+        if (
+            start
+            or end
+            or resume is not None
+            or qualification is not None
+            or request["publication_sha256"] is not None
+        ):
+            fail("Publication request contains optimizer state")
+        return
+    digest(request["publication_sha256"])
+    if mode == "calibrate":
+        if (
+            start
+            or end != TRIAL_STEPS
+            or resume is not None
+            or qualification is not None
+        ):
+            fail("Calibration must start fresh and run exactly four disposable updates")
+        return
+    if not 0 <= start < end <= plan["exposure"]["total_steps"] or (start == 0) != (
+        resume is None
+    ):
+        fail("Invalid production segment range or recovery request")
+    if not isinstance(qualification, dict):
+        fail("Production requires a qualified fresh four-H100 calibration")
+    attempt_id(qualification["attempt"])
+    digest(qualification["sha256"])
+    if resume is not None:
+        if not isinstance(resume, dict) or resume["attempt"] in {
+            attempt,
+            qualification["attempt"],
+        }:
+            fail("Invalid optimizer predecessor")
+        attempt_id(resume["attempt"])
+        digest(resume["sha256"])
+        if resume["step"] != start:
+            fail("Optimizer recovery step disagrees with dispatch")
+
+
+def step_rows(path: Path, *, tolerate_torn_tail: bool = False) -> list[Record]:
+    with path.open("rb") as stream:
+        records = []
+        for line in stream:
+            if not line.endswith(b"\n") and tolerate_torn_tail:
+                break
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                fail("SFT step telemetry line is not an object")
+            records.append(record)
+        return records
+
+
+def step_sha256(row: Record) -> str:
+    """Compare replayed optimization while omitting segment and instrument timings."""
+    return stable_json_sha256(
+        {
+            **{
+                key: value
+                for key, value in row.items()
+                if key not in {"segment_id", "metrics"}
+            },
+            "metrics": {
+                key: value
+                for key, value in row["metrics"].items()
+                if not key.endswith("_seconds")
+            },
+        }
+    )
+
+
+def replay_rows(rows: list[Record], start: int, end: int) -> list[Record]:
+    return [
+        {"step": row["step"], "sha256": step_sha256(row)}
+        for row in rows
+        if start < row["step"] <= end
+    ]
+
+
+def assert_replay(rows: list[Record], expected: list[Record]) -> None:
+    if expected:
+        steps = [integer(e["step"], "replay step", minimum=1) for e in expected]
+        if steps != list(range(steps[0], steps[-1] + 1)):
+            fail("The frozen replay trace has gaps or duplicates")
+        if replay_rows(rows, steps[0] - 1, steps[-1]) != expected:
+            fail(
+                f"Bitwise V10 step telemetry replay diverged on updates {steps[0]}–{steps[-1]}"
+            )
+
+
+def replay_reference(
+    qualified: list[Record], discarded: list[Record], start: int
+) -> list[Record]:
+    """Keep qualification checks if a planned segment ends within the first four updates."""
+    expected: dict[int, Record] = {}
+    for row in (*qualified, *discarded):
+        step = integer(row["step"], "verified replay step", minimum=1)
+        digest(row["sha256"])
+        if step <= start:
+            continue
+        if step in expected and expected[step] != row:
+            fail(f"Discarded optimizer step {step} already differs from qualification")
+        expected[step] = row
+    return [expected[step] for step in sorted(expected)]
+
+
+def _expected_domain(plan: Record, first: int, last: int) -> dict[str, int]:
+    values = plan["exposure"]["update_domain_tokens"][first:last]
+    return {
+        domain: sum(row[i] for row in values) for i, domain in enumerate(SFT_DOMAINS)
+    }
+
+
+def _audit_intervals(rows: list[Record], log: Record) -> None:
+    by_step = {row["step"]: row for row in rows}
+    for interval in log["intervals"]:
+        first = count(interval["first"], "interval first update")
+        last = count(interval["last"], "interval last update")
+        records = [by_step[step] for step in range(first, last + 1)]
+        if (
+            len(records) != interval["steps"]
+            or sum(r["global_count"] for r in records) != interval["tokens"]
+            or sum(r["metrics"]["consumed_tokens"] for r in records)
+            != interval["positions"]
+            or sum(r["metrics"]["clip_coefficient"] < 1.0 for r in records)
+            != interval["clips"]
+        ):
+            fail("SFT interval counters do not match their individual updates")
+        for domain in SFT_DOMAINS:
+            for suffix in ("tokens", "nll_sum"):
+                key = f"{domain}_{suffix}"
+                actual = sum(r["metrics"][key] for r in records)
+                if not math.isclose(
+                    interval[key], actual, rel_tol=1e-11, abs_tol=1e-10
+                ):
+                    fail(f"SFT interval {key} disagrees with the step journal")
+    expected_samples = [
+        row["step"] for row in rows if "update_diagnostic_seconds" in row["metrics"]
+    ]
+    if log["sampled_updates"] != expected_samples:
+        fail("SFT sampled update receipts are incomplete")
+
+
+def audit_steps(
+    rows: list[Record], plan: Record, log: Record, start: int, end: int
+) -> None:
+    """Reconcile each committed denominator, cursor, schedule and loss reduction."""
+    prefixes = plan["exposure"]["update_domain_tokens"]
+    schedule = make_posttrain_wsd(PEAK_LR, len(prefixes))
+    committed = rows[: end - start]
+    cumulative = sum(_expected_domain(plan, 0, start).values())
+    if [row["step"] for row in committed] != list(range(start + 1, end + 1)):
+        fail(
+            "SFT updates are missing, duplicated or out of order at the committed boundary"
+        )
+    for step, row in enumerate(committed, start=start + 1):
+        expected = prefixes[step - 1]
+        metrics = row["metrics"]
+        n = sum(expected)
+        cumulative += n
+        if (
+            row["stage"] != "sft"
+            or row["segment_id"] != log["segment_id"]
+            or row["stepped"] is not True
+            or row["skipped_reason"] is not None
+            or row["lr"] != wsd_lr(step - 1, schedule)
+            or row["global_count"] != n
+            or metrics["scored_tokens"] != n
+            or row["scored_tokens"] != cumulative
+            or row["consumed_tokens"] != step * BATCH_POSITIONS
+            or metrics["consumed_tokens"] != BATCH_POSITIONS
+            or not 0.0 < number(metrics["clip_coefficient"], "clip coefficient") <= 1.0
+        ):
+            fail(f"V10 optimizer update {step} disagrees with the frozen mask or WSD")
+        nll = number(row["loss"], "NLL")
+        number(row["grad_norm"], "grad norm")
+        for domain, domain_n in zip(SFT_DOMAINS, expected, strict=True):
+            if metrics[f"{domain}_tokens"] != domain_n:
+                fail(
+                    f"V10 optimizer update {step} disagrees with the {domain} mask count"
+                )
+        domain_sum = sum(
+            number(metrics[f"{domain}_nll_sum"], "domain NLL") for domain in SFT_DOMAINS
+        )
+        if not math.isclose(domain_sum, nll * n, rel_tol=2e-6, abs_tol=1e-8):
+            fail(f"V10 optimizer update {step} has an inconsistent loss numerator")
+    _audit_intervals(committed, log)
+
+
+def _probe_transforms(folder: Path, log: Record) -> None:
+    probe_root = folder / "probes" / log["segment_id"]
+    for entry in log["probe_reports"]:
+        sim = read_json(probe_root / entry["path"])["sim"]
+        transforms = sim["transform_sha256"]
+        if set(transforms) != {"rotation", "reflection", "translation"}:
+            fail("V10 Sim(N) transform byte hashes are incomplete")
+        for identity in transforms.values():
+            digest(identity)
+        if sim["scale_multiplier"] != 50.0:
+            fail("V10 Sim(N) scale differed from the qualifying evaluator")
+
+
+@dataclass(frozen=True, slots=True)
+class Boundary:
+    """Verified custodian's receipt for one immutable optimizer/inference pair."""
+
+    pointer: Record
+    step: int
+    milestone_sha256: str
+    meta_sha256: str
+    pointer_sha256: str
+    audit_sha256: str
+
+
+def validate_boundary(
+    folder: Path,
+    plan: Record,
+    request: Record,
+    step: int,
+    *,
+    resume_sha256: str,
+    infer_sha256: str,
+    final: bool,
+    require_latest: bool = False,
+) -> Boundary:
+    attempt = attempt_id(request["attempt"])
+    start = request["start_step"]
+    if folder.name != attempt or not start < step <= request["end_step"]:
+        fail("Checkpoint is outside the requested attempt range")
+    resume_name = f"resume_step_{step:06d}.pt"
+    infer_name = f"checkpoint_step_{step:06d}.pt"
+    resume = folder / resume_name
+    meta_path = resume.with_suffix(".meta.json")
+    meta = read_json(meta_path)
+    log = validate_sft_receipts(
+        resume, digest(resume_sha256), digest(infer_sha256), final=final
+    )
+    snapshot = meta["snapshot"]
+    prefix = attempt_relpath(attempt)
+    pointer = {
+        "resume_path": f"{prefix}/{resume_name}",
+        "infer_path": f"{prefix}/{infer_name}",
+        "path_base": "runs_root",
+        "snapshot": snapshot,
+        "resume_sha256": resume_sha256,
+        "infer_sha256": infer_sha256,
+    }
+    lineage = {
+        "parent": plan["parent_sha256"],
+        "input": plan["exposure"]["manifest_sha256"],
+        "tokenizer": plan["tokenizer_sha256"],
+        "corpus": plan["corpus_sha256"],
+        "lineage": plan["lineage_sha256"],
+        "execution": plan["execution"],
+        "probe": PROBE_SHA,
+    }
+    predecessor = (
+        "" if request["resume"] is None else request["resume"]["resume_sha256"]
+    )
+    if (
+        log["lineage"] != lineage
+        or log["predecessor"] != predecessor
+        or log["start_step"] != start
+        or log["scheduled_steps"] != plan["exposure"]["total_steps"]
+        or log["failure"]
+    ):
+        fail("Checkpoint telemetry does not belong to the authorized one-pass lineage")
+    domain_totals = _expected_domain(plan, 0, step)
+    cumulative = log["cumulative"]
+    if (
+        cumulative["positions"] != step * BATCH_POSITIONS
+        or cumulative["tokens"] != sum(domain_totals.values())
+        or any(
+            cumulative[f"{domain}_tokens"] != n for domain, n in domain_totals.items()
+        )
+    ):
+        fail("Checkpoint counters do not match the exact scheduled prefix")
+    _probe_transforms(folder, log)
+    rows = step_rows(folder / "telemetry.jsonl", tolerate_torn_tail=not final)
+    audit_steps(rows, plan, log, start, step)
+    actual_pointer = folder / "latest_boundary.json"
+    if actual_pointer.is_file() and read_json(actual_pointer) == pointer:
+        pointer_sha = sha256_file(actual_pointer)
+    elif require_latest:
+        fail("The latest pointer does not identify the verified terminal pair")
+    else:
+        pointer_sha = ""
+    milestone = folder / "milestones" / f"{step:06d}_{log['segment_id']}.json"
+    return Boundary(
+        pointer=pointer,
+        step=step,
+        milestone_sha256=sha256_file(milestone),
+        meta_sha256=sha256_file(meta_path),
+        pointer_sha256=pointer_sha,
+        audit_sha256=stable_json_sha256(replay_rows(rows, start, step)),
+    )
+
+
+def completion(plan: Record, request: Record, boundary: Boundary) -> Record:
+    """Make a deterministic assessment handoff from the verified terminal pair."""
+    step = boundary.step
+    if (
+        request["mode"] != "train"
+        or step != plan["exposure"]["total_steps"]
+        or not boundary.pointer_sha256
+    ):
+        fail("Only the new full one-pass production checkpoint can be assessed")
+    pointer, data = boundary.pointer, plan["exposure"]
+    snap = pointer["snapshot"]
+    return {
+        "schema": COMPLETION_SCHEMA,
+        "status": "complete",
+        "campaign": CAMPAIGN,
+        "attempt": request["attempt"],
+        "attempt_start_step": request["start_step"],
+        "step": step,
+        "total_steps": data["total_steps"],
+        "checkpoint_relpath": pointer["infer_path"],
+        "checkpoint_sha256": pointer["infer_sha256"],
+        "resume_relpath": pointer["resume_path"],
+        "resume_sha256": pointer["resume_sha256"],
+        "telemetry_sha256": boundary.milestone_sha256,
+        "boundary_sha256": boundary.pointer_sha256,
+        "parent_sha256": plan["parent_sha256"],
+        "manifest_sha256": data["manifest_sha256"],
+        "tokenizer_sha256": plan["tokenizer_sha256"],
+        "corpus_sha256": plan["corpus_sha256"],
+        "sft_probe_sha256": PROBE_SHA,
+        "lineage_sha256": plan["lineage_sha256"],
+        "eval_exclusions_sha256": data["manifest_exclusion_sha256"],
+        "consumed_positions": snap["consumed_tokens"],
+        "scored_tokens": snap["scored_tokens"],
+        "clipped_steps": count(snap["sft_counters"]["clips"], "clipped steps"),
+        "skipped_steps": snap["scheduled_steps"] - snap["executed_steps"],
+        "domain_scored_tokens": data["domain_scored_tokens"],
+        "request_sha256": stable_json_sha256(request),
+    }
+
+
+def qualification_result(
+    plan: Record,
+    request: Record,
+    boundary: Boundary,
+    result: Record,
+    rows: list[Record],
+) -> Record:
+    if (
+        request["mode"] != "calibrate"
+        or boundary.step != TRIAL_STEPS
+        or result["request_sha256"] != stable_json_sha256(request)
+        or result["attempt"] != request["attempt"]
+        or result["lineage_sha256"] != plan["lineage_sha256"]
+        or result["qualified"] is not True
+        or result["skipped_steps"] != 0
+        or result["stopped_early_reason"] is not None
+    ):
+        fail("Cannot qualify from an incomplete or mismatched disposable attempt")
+    ranks = rank_summary(result["rank_measurements"])
+    for key, value in ranks.items():
+        if result[key] != value:
+            fail(f"Qualification timing disagrees with rank receipts for {key}")
+    numerics = result["numerics_by_rank"]
+    if len(numerics) != result["rank_count"] or any(
+        any(evidence.get(key) != expected for key, expected in STRICT_NUMERICS.items())
+        for evidence in numerics
+    ):
+        fail("Incomplete strict IEEE FP32 rank attestations")
+    if not 0.0 <= number(result["sim_max"], "qualification Sim(N)") <= 1e-4:
+        fail("Disposable qualification did not pass five-transform Sim(N) checks")
+    evidence = replay_rows(rows, 0, TRIAL_STEPS)
+    if [e["step"] for e in evidence] != list(range(1, TRIAL_STEPS + 1)):
+        fail("First four optimizer updates are unavailable for replay")
+    return {
+        "schema": SCHEMA,
+        "qualified": True,
+        "attempt": request["attempt"],
+        "request_sha256": stable_json_sha256(request),
+        "plan_file_sha256": request["plan_file_sha256"],
+        "lineage_sha256": plan["lineage_sha256"],
+        "checkpoint_evidence_sha256": boundary.audit_sha256,
+        "scored_tokens": boundary.pointer["snapshot"]["scored_tokens"],
+        "packed_positions": TRIAL_STEPS * BATCH_POSITIONS,
+        "first_four_updates": evidence,
+        "numerics_by_rank": numerics,
+        "probe_s": number(result["probe_s"], "probe elapsed", minimum=0.001),
+        "readback_s": number(
+            result["readback_s"], "checkpoint readback", minimum=0.001
+        ),
+        **ranks,
+    }

@@ -1,0 +1,15 @@
+{
+  "boundary_summary_sha256": "40533c68b596e708ae6e03a392a38c0f55d02e1c80403698ab037b4b8454bbcf",
+  "build_receipt_sha256": "db921a405f994a54490bb929bdcd43fdd2681e597c91005ce2b5110dad06a95a",
+  "eval_exclusions_sha256": "423d0e2066c04c083101a9f64c51cd685a96c703b495af9de23394d4530f95bf",
+  "manifest_sha256": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+  "ordered_packed_wire_sha256": "44e28a13584fa851bbc81a022de0eb45afc1683a5416160a7f6118cd41b5d634",
+  "packed_gate_code_sha256": "44c780d83c81c0d3d511d11dcba7f5f15e23943309d26be6cfe0fe8ee55eaf00",
+  "packed_gate_status": "clean",
+  "packed_rows": 1128534,
+  "packed_schedule_matches_sql": true,
+  "packed_windows": 136320,
+  "scored_tokens": 109730015,
+  "selection_identity_sha256": "1749effad88f781cbad455598c64bce575795a6dbda48b2628eada41920e37e0",
+  "selection_sqlite_sha256": "8daab3c4bc1227bf420ec1377824a1c2277cb428609e927e5c3529f004b9e797"
+}

@@ -1,0 +1,475 @@
+{
+  "by_version_attr_in_idx_order": {
+    "broad": {
+      "rows": 22782,
+      "scores": 2185508
+    },
+    "chat2": {
+      "repeated_target_rows": 15,
+      "repeated_target_scores": 172,
+      "rows": 32824,
+      "scores": 1700011
+    },
+    "codetail": {
+      "repeated_target_rows": 6,
+      "repeated_target_scores": 352,
+      "rows": 13,
+      "scores": 926
+    },
+    "dialogue": {
+      "rows": 12316,
+      "scores": 2440013
+    },
+    "edits": {
+      "rows": 20082,
+      "scores": 1560207
+    },
+    "evidence2": {
+      "repeated_target_rows": 47,
+      "repeated_target_scores": 1676,
+      "rows": 4866,
+      "scores": 201109
+    },
+    "ext1": {
+      "rows": 16386,
+      "scores": 2800103
+    },
+    "ext2": {
+      "rows": 3373,
+      "scores": 1116448
+    },
+    "ext3": {
+      "rows": 14022,
+      "scores": 2000052
+    },
+    "extp": {
+      "rows": 22801,
+      "scores": 2291032
+    },
+    "fxact": {
+      "rows": 8228,
+      "scores": 2212398
+    },
+    "fxchat": {
+      "rows": 33891,
+      "scores": 5113651
+    },
+    "fxcode": {
+      "repeated_target_rows": 9,
+      "repeated_target_scores": 1116,
+      "rows": 12847,
+      "scores": 1352808
+    },
+    "fxmath": {
+      "repeated_target_rows": 3,
+      "repeated_target_scores": 652,
+      "rows": 10829,
+      "scores": 2111061
+    },
+    "ground": {
+      "rows": 11692,
+      "scores": 1559507
+    },
+    "ground3": {
+      "repeated_target_rows": 5652,
+      "repeated_target_scores": 156476,
+      "rows": 35238,
+      "scores": 1200004
+    },
+    "lists": {
+      "rows": 14560,
+      "scores": 873102
+    },
+    "mathex": {
+      "repeated_target_rows": 6723,
+      "repeated_target_scores": 57814,
+      "rows": 78597,
+      "scores": 2775328
+    },
+    "pytool": {
+      "repeated_target_rows": 6,
+      "repeated_target_scores": 438,
+      "rows": 3226,
+      "scores": 345358
+    },
+    "tools3": {
+      "repeated_target_rows": 84,
+      "repeated_target_scores": 4039,
+      "rows": 5797,
+      "scores": 800116
+    },
+    "v8": {
+      "repeated_target_rows": 14288,
+      "repeated_target_scores": 1075248,
+      "rows": 486177,
+      "scores": 51590279
+    },
+    "v9": {
+      "repeated_target_rows": 4416,
+      "repeated_target_scores": 405347,
+      "rows": 176726,
+      "scores": 16761312
+    },
+    "warehouse": {
+      "rows": 7811,
+      "scores": 2399764
+    },
+    "wordnew": {
+      "repeated_target_rows": 3845,
+      "repeated_target_scores": 41524,
+      "rows": 53014,
+      "scores": 2689910
+    },
+    "written": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 43,
+      "rows": 40436,
+      "scores": 1650008
+    }
+  },
+  "exact_distinct_targets": 1093439,
+  "totals": {
+    "repeated_target_rows": 35095,
+    "repeated_target_scores": 1744897,
+    "rows": 1128534,
+    "scores": 109730015
+  },
+  "within_cell": {
+    "broad/local_code_broad": {
+      "rows": 11229,
+      "scores": 1104744
+    },
+    "broad/local_code_contract": {
+      "rows": 11553,
+      "scores": 1080764
+    },
+    "chat2/local_v10_chat_verified": {
+      "repeated_target_rows": 2,
+      "repeated_target_scores": 30,
+      "rows": 32824,
+      "scores": 1700011
+    },
+    "codetail/opencodeinstruct": {
+      "rows": 13,
+      "scores": 926
+    },
+    "dialogue/dolci_wildchat": {
+      "rows": 11777,
+      "scores": 2297757
+    },
+    "dialogue/oasst2": {
+      "rows": 4,
+      "scores": 1032
+    },
+    "dialogue/wildchat_4_8m": {
+      "rows": 535,
+      "scores": 141224
+    },
+    "edits/local_v10_dialogue": {
+      "rows": 20082,
+      "scores": 1560207
+    },
+    "evidence2/squad_evidence": {
+      "rows": 2809,
+      "scores": 118735
+    },
+    "evidence2/synth_apigen": {
+      "repeated_target_rows": 3,
+      "repeated_target_scores": 81,
+      "rows": 2057,
+      "scores": 82374
+    },
+    "ext1/local_math": {
+      "rows": 16386,
+      "scores": 2800103
+    },
+    "ext2/local_math": {
+      "rows": 3373,
+      "scores": 1116448
+    },
+    "ext3/local_math": {
+      "rows": 14022,
+      "scores": 2000052
+    },
+    "extp/local_math_prim": {
+      "rows": 22801,
+      "scores": 2291032
+    },
+    "fxact/local_python_tool": {
+      "rows": 915,
+      "scores": 91170
+    },
+    "fxact/local_tools": {
+      "rows": 7313,
+      "scores": 2121228
+    },
+    "fxchat/local_if": {
+      "rows": 33891,
+      "scores": 5113651
+    },
+    "fxcode/local_code_broad": {
+      "rows": 3986,
+      "scores": 405786
+    },
+    "fxcode/local_code_contract": {
+      "rows": 8861,
+      "scores": 947022
+    },
+    "fxmath/local_math": {
+      "rows": 2410,
+      "scores": 504680
+    },
+    "fxmath/local_math_word": {
+      "rows": 8419,
+      "scores": 1606381
+    },
+    "ground/local_v10_grounding_verified": {
+      "rows": 11692,
+      "scores": 1559507
+    },
+    "ground3/local_v10_grounding": {
+      "repeated_target_rows": 5652,
+      "repeated_target_scores": 156476,
+      "rows": 35238,
+      "scores": 1200004
+    },
+    "lists/local_v10_lists": {
+      "rows": 14560,
+      "scores": 873102
+    },
+    "mathex/local_v10_math_exact": {
+      "repeated_target_rows": 6723,
+      "repeated_target_scores": 57814,
+      "rows": 78597,
+      "scores": 2775328
+    },
+    "pytool/local_v10_python_tools": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 79,
+      "rows": 3226,
+      "scores": 345358
+    },
+    "tools3/local_v10_tools": {
+      "repeated_target_rows": 84,
+      "repeated_target_scores": 4039,
+      "rows": 5797,
+      "scores": 800116
+    },
+    "v8/hotpotqa": {
+      "repeated_target_rows": 208,
+      "repeated_target_scores": 5022,
+      "rows": 6860,
+      "scores": 196046
+    },
+    "v8/local_chat": {
+      "repeated_target_rows": 5,
+      "repeated_target_scores": 50,
+      "rows": 31557,
+      "scores": 1275314
+    },
+    "v8/local_code": {
+      "rows": 9316,
+      "scores": 335793
+    },
+    "v8/local_code_broad": {
+      "repeated_target_rows": 11,
+      "repeated_target_scores": 833,
+      "rows": 12471,
+      "scores": 1090705
+    },
+    "v8/local_code_contract": {
+      "rows": 6011,
+      "scores": 585580
+    },
+    "v8/local_grounded": {
+      "rows": 25469,
+      "scores": 3188145
+    },
+    "v8/local_math": {
+      "rows": 33671,
+      "scores": 5458579
+    },
+    "v8/local_math_prim": {
+      "repeated_target_rows": 2,
+      "repeated_target_scores": 105,
+      "rows": 42677,
+      "scores": 3362539
+    },
+    "v8/local_math_word": {
+      "rows": 32733,
+      "scores": 4423901
+    },
+    "v8/local_python_tool": {
+      "repeated_target_rows": 6,
+      "repeated_target_scores": 465,
+      "rows": 6842,
+      "scores": 738307
+    },
+    "v8/opencodeinstruct": {
+      "repeated_target_rows": 10654,
+      "repeated_target_scores": 804558,
+      "rows": 161005,
+      "scores": 16278460
+    },
+    "v8/openmathinstruct2": {
+      "repeated_target_rows": 6,
+      "repeated_target_scores": 665,
+      "rows": 56441,
+      "scores": 7189257
+    },
+    "v8/smoltalk2_magpie": {
+      "rows": 2328,
+      "scores": 1829323
+    },
+    "v8/smoltalk2_rewrite": {
+      "rows": 20204,
+      "scores": 2651159
+    },
+    "v8/smoltalk2_summarize": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 13,
+      "rows": 14312,
+      "scores": 450733
+    },
+    "v8/smoltalk_constraints": {
+      "repeated_target_rows": 129,
+      "repeated_target_scores": 1759,
+      "rows": 19583,
+      "scores": 2318100
+    },
+    "v8/synth_apigen": {
+      "rows": 4697,
+      "scores": 218338
+    },
+    "v9/helpsteer2": {
+      "rows": 1006,
+      "scores": 254708
+    },
+    "v9/hotpotqa": {
+      "repeated_target_rows": 35,
+      "repeated_target_scores": 899,
+      "rows": 6949,
+      "scores": 201050
+    },
+    "v9/local_chat": {
+      "rows": 8342,
+      "scores": 335596
+    },
+    "v9/local_code": {
+      "rows": 1852,
+      "scores": 66781
+    },
+    "v9/local_code_broad": {
+      "rows": 3340,
+      "scores": 303035
+    },
+    "v9/local_code_contract": {
+      "rows": 2909,
+      "scores": 301398
+    },
+    "v9/local_format_chat": {
+      "rows": 3856,
+      "scores": 167717
+    },
+    "v9/local_grounded": {
+      "rows": 5112,
+      "scores": 638309
+    },
+    "v9/local_if": {
+      "rows": 10108,
+      "scores": 839547
+    },
+    "v9/local_math": {
+      "rows": 7812,
+      "scores": 1175331
+    },
+    "v9/local_math_prim": {
+      "rows": 8643,
+      "scores": 670567
+    },
+    "v9/local_math_word": {
+      "rows": 8334,
+      "scores": 1174103
+    },
+    "v9/local_python_tool": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 79,
+      "rows": 1571,
+      "scores": 167948
+    },
+    "v9/local_tools": {
+      "rows": 1739,
+      "scores": 503855
+    },
+    "v9/no_robots": {
+      "rows": 3608,
+      "scores": 600557
+    },
+    "v9/opencodeinstruct": {
+      "repeated_target_rows": 4345,
+      "repeated_target_scores": 402445,
+      "rows": 41071,
+      "scores": 4180421
+    },
+    "v9/openmathinstruct2": {
+      "repeated_target_rows": 3,
+      "repeated_target_scores": 335,
+      "rows": 13580,
+      "scores": 1817645
+    },
+    "v9/smoltalk2_hermes": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 103,
+      "rows": 197,
+      "scores": 24682
+    },
+    "v9/smoltalk2_openhermes": {
+      "rows": 474,
+      "scores": 93631
+    },
+    "v9/smoltalk2_rewrite": {
+      "rows": 11281,
+      "scores": 1403600
+    },
+    "v9/smoltalk2_summarize": {
+      "rows": 14636,
+      "scores": 334011
+    },
+    "v9/squad_evidence": {
+      "repeated_target_rows": 28,
+      "repeated_target_scores": 1349,
+      "rows": 15153,
+      "scores": 671392
+    },
+    "v9/synth_apigen": {
+      "repeated_target_rows": 3,
+      "repeated_target_scores": 137,
+      "rows": 2803,
+      "scores": 142467
+    },
+    "v9/tulu3_oasst1": {
+      "rows": 361,
+      "scores": 95392
+    },
+    "v9/tulu3_wildchat": {
+      "rows": 1989,
+      "scores": 597569
+    },
+    "warehouse/local_v10_warehouse": {
+      "rows": 7811,
+      "scores": 2399764
+    },
+    "wordnew/local_v10_math_word": {
+      "repeated_target_rows": 3139,
+      "repeated_target_scores": 35770,
+      "rows": 53014,
+      "scores": 2689910
+    },
+    "written/local_v10_fictional_format": {
+      "repeated_target_rows": 1,
+      "repeated_target_scores": 43,
+      "rows": 40436,
+      "scores": 1650008
+    }
+  }
+}

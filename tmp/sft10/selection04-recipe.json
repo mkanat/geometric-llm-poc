@@ -1,0 +1,71 @@
+{
+  "order": [
+    "v9",
+    "codetail",
+    "fxcode",
+    "fxmath",
+    "fxact",
+    "fxchat",
+    "dialogue",
+    "v8",
+    "ext1",
+    "ext2",
+    "ext3",
+    "extp",
+    "warehouse",
+    "pytool",
+    "ground",
+    "ground3",
+    "tools3",
+    "chat2",
+    "mathex",
+    "wordnew",
+    "broad",
+    "evidence2",
+    "written",
+    "edits",
+    "lists"
+  ],
+  "drop_lists": [
+    "boundary/historical4/drops.tsv",
+    "fixlocal/drops.tsv",
+    "chat/drops.tsv",
+    "math/drops.tsv",
+    "code/drops.tsv",
+    "code/body_duplicates.tsv",
+    "extras/drops.tsv",
+    "review/prebuild/drops.tsv",
+    "boundary/candidates02/scan/drops.tsv",
+    "safety-cut.tsv",
+    "review/prebuild/targeted_drops.tsv",
+    "code/extra/drops.tsv",
+    "review/prebuild/sibling_drops.tsv",
+    "blind/drops.tsv",
+    "final-cut.tsv",
+    "review/full01/drops.tsv",
+    "review/full01/sibling-drops.tsv",
+    "review/full01/recut/drops.tsv"
+  ],
+  "excluded_sources": [
+    "v8/smoltalk2_system_think",
+    "v8/smoltalk2_persona_if",
+    "v8/smoltalk2_systemchats_nothink",
+    "fxchat/local_format_chat",
+    "v8/smoltalk2_hermes"
+  ],
+  "max_score": {
+    "v8/smoltalk2_magpie": 1030,
+    "v8/smoltalk_constraints": 380
+  },
+  "fraction": {
+    "v8/hotpotqa": 0.18,
+    "v8/synth_apigen": 0.4,
+    "mathex/local_v10_math_exact": 0.58,
+    "wordnew/local_v10_math_word": 0.64,
+    "broad/local_code_broad": 0.74,
+    "broad/local_code_contract": 0.72,
+    "evidence2/hotpotqa": 0,
+    "ground/local_v10_grounding_verified": 0.78
+  },
+  "eligible": "blind/a03-ids.zlib"
+}

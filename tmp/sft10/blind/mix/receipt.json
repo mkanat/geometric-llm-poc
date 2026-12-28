@@ -1,0 +1,41 @@
+{
+  "candidate": {
+    "rows": 1149144,
+    "scored": 112413621,
+    "sha256": "618c292fcf082daab32f5ee36534b7ce99d22b34f497fd9229771a748bdc1f39",
+    "table": "selected",
+    "where": ""
+  },
+  "draw": "d71c63bd2f6b7ffc7d471ab08ffff8cf978e187ac4e4aa158d0e83c94df5cbe0",
+  "forms": {
+    "r01": "f7e134a29a810981496fd8fc7cbdea80d97d121936385f88dda52d24dee7141d",
+    "r02": "e00bbbabb8742fd101c08227125b13e37df04dd6228798bbb4e57ac6a71a36e2",
+    "r03": "41d8aa01741c69b0344860193416d776df2431d9dd7e25d6c0b9695ce3486ef3",
+    "r04": "5ac317f321536e8fdfb1fcc850fd6ca26e697205fb52e538b148397142f43a81",
+    "r05": "1f36e3523ca7caf064672503afd8a31efdec5ac33cd91afbd674d5df87b841d3",
+    "r06": "c8082f0f512620db5dc8998f9cad32fbb54c32f7aed1dfa9ecad684f8f5a3f84",
+    "r07": "2324e754d051ed731a70509b11da5697d3fbe895ea7595402c9484477aab7d1e",
+    "r08": "c8321489fe32638e316a61c681fb1eb214d9959ae5069e6ac07931c94d213c69",
+    "r09": "f9026539812e5ed3f983548c7c68b1434d3145645cee16ae8525f9c8fb47b7da",
+    "r10": "bc72012bf6881ff1f01eadc753c2112f28cc97f5d767a14fe327b74478ea7b07",
+    "r11": "4a60a755ac9d1099d573eba6230d4b169bcb57d73b580c4ef125f8ec02c76b1b",
+    "r12": "7a82a4dc7158c0aeaa5d1fa54fa67ab78928234424e9885c003259c0e586bedc",
+    "r13": "793d5e4e9edf5b487ce7e366a69634ad9886f39f8151800aa5916249eb45c883",
+    "r14": "a458d8b5cbbe001f1de5df2fa3b9bdd6ff6ff78c78061b99ee06b63d60d5ed21",
+    "r15": "7b90e50455d6967efab209c3072da1f66d7748f20c963a268491ac1bcef6a79f",
+    "r16": "b81a8315d85c7c0a45cf82dcc2bb7cd0a6b097afb3d79c431e43c67dd17f6eec"
+  },
+  "guide": "892ccb127ea476d34954f9aff5f7e97e78630f27adaf29f8a7521e7ae7bf98f5",
+  "incumbent": {
+    "rows": 773417,
+    "scored": 100675063,
+    "sha256": "11447ac46b034d236ecfbe31f4a7ed55c50131aee2154a8de3111f07b8c9dc8c",
+    "table": "records",
+    "where": "where idx between 1018876 and 1792292"
+  },
+  "key": "3bc758c74fc4cab6b8e52f6e68dc4069dcd23448ff5d7ecca989b7f112619b6a",
+  "plan": "fc92bac9b2339110d918ec9a361ceb5dd74dad9face7853c5a8e3e153b3d16de",
+  "repeated_wires": 0,
+  "reviewers": 16,
+  "seed": 6731071
+}

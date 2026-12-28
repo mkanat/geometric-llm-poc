@@ -1,0 +1,1706 @@
+{
+  "by_domain": {
+    "candidate/rows/chat": {
+      "f": 1,
+      "fail_pct": 4.55,
+      "n": 22,
+      "p": 21,
+      "risk_pct": 4.55,
+      "u": 0
+    },
+    "candidate/rows/code": {
+      "f": 3,
+      "fail_pct": 21.43,
+      "n": 14,
+      "p": 11,
+      "risk_pct": 21.43,
+      "u": 0
+    },
+    "candidate/rows/grounded": {
+      "f": 1,
+      "fail_pct": 33.33,
+      "n": 3,
+      "p": 2,
+      "risk_pct": 33.33,
+      "u": 0
+    },
+    "candidate/rows/math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 22,
+      "p": 22,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/rows/tools": {
+      "f": 1,
+      "fail_pct": 33.33,
+      "n": 3,
+      "p": 2,
+      "risk_pct": 33.33,
+      "u": 0
+    },
+    "candidate/scored/chat": {
+      "f": 11,
+      "fail_pct": 13.92,
+      "n": 79,
+      "p": 68,
+      "risk_pct": 13.92,
+      "u": 0
+    },
+    "candidate/scored/code": {
+      "f": 19,
+      "fail_pct": 33.93,
+      "n": 56,
+      "p": 37,
+      "risk_pct": 33.93,
+      "u": 0
+    },
+    "candidate/scored/grounded": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 16,
+      "p": 16,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/scored/math": {
+      "f": 5,
+      "fail_pct": 5.68,
+      "n": 88,
+      "p": 83,
+      "risk_pct": 5.68,
+      "u": 0
+    },
+    "candidate/scored/tools": {
+      "f": 1,
+      "fail_pct": 5.88,
+      "n": 17,
+      "p": 16,
+      "risk_pct": 5.88,
+      "u": 0
+    },
+    "incumbent/rows/chat": {
+      "f": 7,
+      "fail_pct": 63.64,
+      "n": 11,
+      "p": 4,
+      "risk_pct": 63.64,
+      "u": 0
+    },
+    "incumbent/rows/code": {
+      "f": 9,
+      "fail_pct": 36.0,
+      "n": 25,
+      "p": 15,
+      "risk_pct": 40.0,
+      "u": 1
+    },
+    "incumbent/rows/grounded": {
+      "f": 1,
+      "fail_pct": 11.11,
+      "n": 9,
+      "p": 8,
+      "risk_pct": 11.11,
+      "u": 0
+    },
+    "incumbent/rows/math": {
+      "f": 1,
+      "fail_pct": 6.25,
+      "n": 16,
+      "p": 15,
+      "risk_pct": 6.25,
+      "u": 0
+    },
+    "incumbent/rows/tools": {
+      "f": 1,
+      "fail_pct": 33.33,
+      "n": 3,
+      "p": 2,
+      "risk_pct": 33.33,
+      "u": 0
+    },
+    "incumbent/scored/chat": {
+      "f": 42,
+      "fail_pct": 56.0,
+      "n": 75,
+      "p": 32,
+      "risk_pct": 57.33,
+      "u": 1
+    },
+    "incumbent/scored/code": {
+      "f": 33,
+      "fail_pct": 39.76,
+      "n": 83,
+      "p": 49,
+      "risk_pct": 40.96,
+      "u": 1
+    },
+    "incumbent/scored/grounded": {
+      "f": 1,
+      "fail_pct": 7.14,
+      "n": 14,
+      "p": 13,
+      "risk_pct": 7.14,
+      "u": 0
+    },
+    "incumbent/scored/math": {
+      "f": 6,
+      "fail_pct": 8.7,
+      "n": 69,
+      "p": 63,
+      "risk_pct": 8.7,
+      "u": 0
+    },
+    "incumbent/scored/reasoning": {
+      "f": 2,
+      "fail_pct": 66.67,
+      "n": 3,
+      "p": 1,
+      "risk_pct": 66.67,
+      "u": 0
+    },
+    "incumbent/scored/tools": {
+      "f": 1,
+      "fail_pct": 8.33,
+      "n": 12,
+      "p": 11,
+      "risk_pct": 8.33,
+      "u": 0
+    }
+  },
+  "by_source": {
+    "candidate/broad/local_code_broad": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/broad/local_code_contract": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/chat2/local_v10_chat_verified": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 5,
+      "p": 5,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/dialogue/dolci_wildchat": {
+      "f": 4,
+      "fail_pct": 57.14,
+      "n": 7,
+      "p": 3,
+      "risk_pct": 57.14,
+      "u": 0
+    },
+    "candidate/dialogue/wildchat_4_8m": {
+      "f": 1,
+      "fail_pct": 100.0,
+      "n": 1,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "candidate/edits/local_v10_dialogue": {
+      "f": 1,
+      "fail_pct": 11.11,
+      "n": 9,
+      "p": 8,
+      "risk_pct": 11.11,
+      "u": 0
+    },
+    "candidate/evidence2/synth_apigen": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/ext1/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 6,
+      "p": 6,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/ext2/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/ext3/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 6,
+      "p": 6,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/extp/local_math_prim": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 7,
+      "p": 7,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxact/local_tools": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 8,
+      "p": 8,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxchat/local_if": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 16,
+      "p": 16,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxcode/local_code_broad": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxcode/local_code_contract": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxmath/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/fxmath/local_math_word": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/ground/local_v10_grounding_verified": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 5,
+      "p": 5,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/ground3/local_v10_grounding": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/lists/local_v10_lists": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/mathex/local_v10_math_exact": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 9,
+      "p": 9,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/pytool/local_v10_python_tools": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/tools3/local_v10_tools": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/hotpotqa": {
+      "f": 1,
+      "fail_pct": 33.33,
+      "n": 3,
+      "p": 2,
+      "risk_pct": 33.33,
+      "u": 0
+    },
+    "candidate/v8/local_chat": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 7,
+      "p": 7,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_code": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_code_broad": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_grounded": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 6,
+      "p": 6,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 11,
+      "p": 11,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_math_prim": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 7,
+      "p": 7,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_math_word": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 9,
+      "p": 9,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/local_python_tool": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/opencodeinstruct": {
+      "f": 22,
+      "fail_pct": 47.83,
+      "n": 46,
+      "p": 24,
+      "risk_pct": 47.83,
+      "u": 0
+    },
+    "candidate/v8/openmathinstruct2": {
+      "f": 5,
+      "fail_pct": 19.23,
+      "n": 26,
+      "p": 21,
+      "risk_pct": 19.23,
+      "u": 0
+    },
+    "candidate/v8/smoltalk2_magpie": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "candidate/v8/smoltalk2_rewrite": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 12,
+      "p": 12,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v8/smoltalk2_summarize": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "candidate/v8/smoltalk_constraints": {
+      "f": 1,
+      "fail_pct": 14.29,
+      "n": 7,
+      "p": 6,
+      "risk_pct": 14.29,
+      "u": 0
+    },
+    "candidate/v8/synth_apigen": {
+      "f": 1,
+      "fail_pct": 100.0,
+      "n": 1,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "candidate/v9/helpsteer2": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_chat": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 5,
+      "p": 5,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_code_broad": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_code_contract": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_format_chat": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_grounded": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_if": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 5,
+      "p": 5,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_math_prim": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/local_math_word": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/no_robots": {
+      "f": 1,
+      "fail_pct": 100.0,
+      "n": 1,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "candidate/v9/opencodeinstruct": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 10,
+      "p": 10,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/openmathinstruct2": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/smoltalk2_rewrite": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 5,
+      "p": 5,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/squad_evidence": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 3,
+      "p": 3,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/v9/synth_apigen": {
+      "f": 1,
+      "fail_pct": 100.0,
+      "n": 1,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "candidate/v9/tulu3_wildchat": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/warehouse/local_v10_warehouse": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 6,
+      "p": 6,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/wordnew/local_v10_math_word": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 12,
+      "p": 12,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "candidate/written/local_v10_fictional_format": {
+      "f": 1,
+      "fail_pct": 14.29,
+      "n": 7,
+      "p": 6,
+      "risk_pct": 14.29,
+      "u": 0
+    },
+    "incumbent/v5/codefeedback": {
+      "f": 4,
+      "fail_pct": 100.0,
+      "n": 4,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "incumbent/v5/hotpotqa": {
+      "f": 1,
+      "fail_pct": 14.29,
+      "n": 7,
+      "p": 6,
+      "risk_pct": 14.29,
+      "u": 0
+    },
+    "incumbent/v5/local_chat": {
+      "f": 4,
+      "fail_pct": 50.0,
+      "n": 8,
+      "p": 4,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "incumbent/v5/local_code": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_code_broad": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 9,
+      "p": 9,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_code_contract": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_format_chat": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "incumbent/v5/local_grounded": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 12,
+      "p": 12,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_if": {
+      "f": 13,
+      "fail_pct": 92.86,
+      "n": 14,
+      "p": 1,
+      "risk_pct": 92.86,
+      "u": 0
+    },
+    "incumbent/v5/local_math": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 23,
+      "p": 23,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_math_prim": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 16,
+      "p": 16,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_math_word": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 19,
+      "p": 19,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_python_tool": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 1,
+      "p": 1,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/local_tools": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 10,
+      "p": 10,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "incumbent/v5/magicoder_oss": {
+      "f": 13,
+      "fail_pct": 100.0,
+      "n": 13,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "incumbent/v5/opencodeinstruct": {
+      "f": 25,
+      "fail_pct": 33.78,
+      "n": 74,
+      "p": 47,
+      "risk_pct": 36.49,
+      "u": 2
+    },
+    "incumbent/v5/openmathinstruct2": {
+      "f": 7,
+      "fail_pct": 25.93,
+      "n": 27,
+      "p": 20,
+      "risk_pct": 25.93,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_hermes": {
+      "f": 1,
+      "fail_pct": 33.33,
+      "n": 3,
+      "p": 2,
+      "risk_pct": 33.33,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_magpie": {
+      "f": 14,
+      "fail_pct": 51.85,
+      "n": 27,
+      "p": 13,
+      "risk_pct": 51.85,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_persona_if": {
+      "f": 7,
+      "fail_pct": 46.67,
+      "n": 15,
+      "p": 8,
+      "risk_pct": 46.67,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_rewrite": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_summarize": {
+      "f": 4,
+      "fail_pct": 100.0,
+      "n": 4,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_system_think": {
+      "f": 2,
+      "fail_pct": 66.67,
+      "n": 3,
+      "p": 1,
+      "risk_pct": 66.67,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk2_systemchats_nothink": {
+      "f": 4,
+      "fail_pct": 57.14,
+      "n": 7,
+      "p": 2,
+      "risk_pct": 71.43,
+      "u": 1
+    },
+    "incumbent/v5/smoltalk2_table_gpt": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "incumbent/v5/smoltalk_constraints": {
+      "f": 1,
+      "fail_pct": 14.29,
+      "n": 7,
+      "p": 6,
+      "risk_pct": 14.29,
+      "u": 0
+    },
+    "incumbent/v5/synth_apigen": {
+      "f": 1,
+      "fail_pct": 100.0,
+      "n": 1,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    }
+  },
+  "candidate_excluded_rows": 55,
+  "candidate_excluded_scores": 10391,
+  "drop_list": "b414f913a4754303ae3de34380c4bdb7245cbd3d74b5c337501e4edeb3298f83",
+  "flags": "c5fbae37a1d15c5faf85aafb2445b4ce391d7c5a015153ad3627ce0694c81513",
+  "paired_reader": {
+    "r01/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r01/candidate/scored": {
+      "f": 2,
+      "fail_pct": 12.5,
+      "n": 16,
+      "p": 14,
+      "risk_pct": 12.5,
+      "u": 0
+    },
+    "r01/check/fail": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r01/check/pass": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r01/incumbent/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r01/incumbent/scored": {
+      "f": 5,
+      "fail_pct": 31.25,
+      "n": 16,
+      "p": 10,
+      "risk_pct": 37.5,
+      "u": 1
+    },
+    "r02/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r02/candidate/scored": {
+      "f": 2,
+      "fail_pct": 12.5,
+      "n": 16,
+      "p": 14,
+      "risk_pct": 12.5,
+      "u": 0
+    },
+    "r02/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r02/check/pass": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r02/incumbent/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r02/incumbent/scored": {
+      "f": 5,
+      "fail_pct": 31.25,
+      "n": 16,
+      "p": 11,
+      "risk_pct": 31.25,
+      "u": 0
+    },
+    "r03/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r03/candidate/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r03/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r03/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r03/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r03/incumbent/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r04/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r04/candidate/scored": {
+      "f": 1,
+      "fail_pct": 6.25,
+      "n": 16,
+      "p": 15,
+      "risk_pct": 6.25,
+      "u": 0
+    },
+    "r04/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r04/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r04/incumbent/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r04/incumbent/scored": {
+      "f": 5,
+      "fail_pct": 31.25,
+      "n": 16,
+      "p": 11,
+      "risk_pct": 31.25,
+      "u": 0
+    },
+    "r05/candidate/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r05/candidate/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r05/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r05/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r05/incumbent/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r05/incumbent/scored": {
+      "f": 6,
+      "fail_pct": 37.5,
+      "n": 16,
+      "p": 10,
+      "risk_pct": 37.5,
+      "u": 0
+    },
+    "r06/candidate/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r06/candidate/scored": {
+      "f": 3,
+      "fail_pct": 18.75,
+      "n": 16,
+      "p": 13,
+      "risk_pct": 18.75,
+      "u": 0
+    },
+    "r06/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r06/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r06/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r06/incumbent/scored": {
+      "f": 7,
+      "fail_pct": 43.75,
+      "n": 16,
+      "p": 9,
+      "risk_pct": 43.75,
+      "u": 0
+    },
+    "r07/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r07/candidate/scored": {
+      "f": 2,
+      "fail_pct": 12.5,
+      "n": 16,
+      "p": 14,
+      "risk_pct": 12.5,
+      "u": 0
+    },
+    "r07/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r07/check/pass": {
+      "f": 1,
+      "fail_pct": 50.0,
+      "n": 2,
+      "p": 1,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r07/incumbent/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r07/incumbent/scored": {
+      "f": 6,
+      "fail_pct": 37.5,
+      "n": 16,
+      "p": 10,
+      "risk_pct": 37.5,
+      "u": 0
+    },
+    "r08/candidate/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r08/candidate/scored": {
+      "f": 1,
+      "fail_pct": 6.25,
+      "n": 16,
+      "p": 15,
+      "risk_pct": 6.25,
+      "u": 0
+    },
+    "r08/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r08/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r08/incumbent/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 1
+    },
+    "r08/incumbent/scored": {
+      "f": 8,
+      "fail_pct": 50.0,
+      "n": 16,
+      "p": 8,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r09/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r09/candidate/scored": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 16,
+      "p": 16,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r09/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r09/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r09/incumbent/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r09/incumbent/scored": {
+      "f": 5,
+      "fail_pct": 31.25,
+      "n": 16,
+      "p": 11,
+      "risk_pct": 31.25,
+      "u": 0
+    },
+    "r10/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r10/candidate/scored": {
+      "f": 2,
+      "fail_pct": 12.5,
+      "n": 16,
+      "p": 14,
+      "risk_pct": 12.5,
+      "u": 0
+    },
+    "r10/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r10/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r10/incumbent/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r10/incumbent/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r11/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r11/candidate/scored": {
+      "f": 3,
+      "fail_pct": 18.75,
+      "n": 16,
+      "p": 13,
+      "risk_pct": 18.75,
+      "u": 0
+    },
+    "r11/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r11/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r11/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r11/incumbent/scored": {
+      "f": 5,
+      "fail_pct": 31.25,
+      "n": 16,
+      "p": 11,
+      "risk_pct": 31.25,
+      "u": 0
+    },
+    "r12/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r12/candidate/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r12/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r12/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r12/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r12/incumbent/scored": {
+      "f": 6,
+      "fail_pct": 37.5,
+      "n": 16,
+      "p": 10,
+      "risk_pct": 37.5,
+      "u": 0
+    },
+    "r13/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r13/candidate/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r13/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r13/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r13/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r13/incumbent/scored": {
+      "f": 3,
+      "fail_pct": 18.75,
+      "n": 16,
+      "p": 13,
+      "risk_pct": 18.75,
+      "u": 0
+    },
+    "r14/candidate/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r14/candidate/scored": {
+      "f": 3,
+      "fail_pct": 18.75,
+      "n": 16,
+      "p": 13,
+      "risk_pct": 18.75,
+      "u": 0
+    },
+    "r14/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r14/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r14/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r14/incumbent/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r15/candidate/rows": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 4,
+      "p": 4,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r15/candidate/scored": {
+      "f": 1,
+      "fail_pct": 6.25,
+      "n": 16,
+      "p": 15,
+      "risk_pct": 6.25,
+      "u": 0
+    },
+    "r15/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r15/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r15/incumbent/rows": {
+      "f": 2,
+      "fail_pct": 50.0,
+      "n": 4,
+      "p": 2,
+      "risk_pct": 50.0,
+      "u": 0
+    },
+    "r15/incumbent/scored": {
+      "f": 8,
+      "fail_pct": 50.0,
+      "n": 16,
+      "p": 7,
+      "risk_pct": 56.25,
+      "u": 1
+    },
+    "r16/candidate/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r16/candidate/scored": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 16,
+      "p": 16,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r16/check/fail": {
+      "f": 2,
+      "fail_pct": 100.0,
+      "n": 2,
+      "p": 0,
+      "risk_pct": 100.0,
+      "u": 0
+    },
+    "r16/check/pass": {
+      "f": 0,
+      "fail_pct": 0.0,
+      "n": 2,
+      "p": 2,
+      "risk_pct": 0.0,
+      "u": 0
+    },
+    "r16/incumbent/rows": {
+      "f": 1,
+      "fail_pct": 25.0,
+      "n": 4,
+      "p": 3,
+      "risk_pct": 25.0,
+      "u": 0
+    },
+    "r16/incumbent/scored": {
+      "f": 4,
+      "fail_pct": 25.0,
+      "n": 16,
+      "p": 12,
+      "risk_pct": 25.0,
+      "u": 0
+    }
+  },
+  "rates": {
+    "candidate/rows": {
+      "f": 6,
+      "fail_pct": 9.38,
+      "n": 64,
+      "p": 58,
+      "risk_pct": 9.38,
+      "u": 0
+    },
+    "candidate/scored": {
+      "f": 36,
+      "fail_pct": 14.06,
+      "n": 256,
+      "p": 220,
+      "risk_pct": 14.06,
+      "u": 0
+    },
+    "check/fail": {
+      "f": 31,
+      "fail_pct": 96.88,
+      "n": 32,
+      "p": 1,
+      "risk_pct": 96.88,
+      "u": 0
+    },
+    "check/pass": {
+      "f": 3,
+      "fail_pct": 9.38,
+      "n": 32,
+      "p": 29,
+      "risk_pct": 9.38,
+      "u": 0
+    },
+    "incumbent/rows": {
+      "f": 19,
+      "fail_pct": 29.69,
+      "n": 64,
+      "p": 44,
+      "risk_pct": 31.25,
+      "u": 1
+    },
+    "incumbent/scored": {
+      "f": 85,
+      "fail_pct": 33.2,
+      "n": 256,
+      "p": 169,
+      "risk_pct": 33.98,
+      "u": 2
+    }
+  },
+  "receipt": "c8a5e118dd22e7d2b933cac6931084352c7a720cd815bc05e1e02a74f62d88f3",
+  "script": "eca8c1ea765e8a644cc957ea73a3ce34b8491b0c73a5132cca444de6e0906a7e",
+  "votes": {
+    "r01": "da9da82e3bcd163df9a9db85bad3cad87941db5fda85341674a25f729463e73c",
+    "r02": "919453c9d424cc7ced0b10136b624227205b817963b2caf722fc53c9cc4523a9",
+    "r03": "c5dde97ccf6deef18ab3e73f5985ab2cb23a176a7028dffa98edd718ef2c6aff",
+    "r04": "2c99929dc3d9807313534bd76336ecd1f8a82066dd1f1a4f8f648d49b72ebdc3",
+    "r05": "ea300116241b86b006bf6a30c0ffa527a6568322b16df3736fe2bd3fbb5cf59d",
+    "r06": "b5b0d501cb1fa468b29e1f531c54844a90e9e4d62ba2ea6edd9a06a3fba41619",
+    "r07": "25a7a727a4800e6344dbda00a1f478b5e94baa347c7f836a8e72a694877e149b",
+    "r08": "9d0a966350f5f8abe3e0f08d9cf3ba90df210afba446d5136fc7970b784cfa5a",
+    "r09": "8333c146410fcbf885313d1b0d8f24764a2b95d2fcb2b3dc1c7622729b887bc9",
+    "r10": "89f2dbea36b9050a1aabb109a8deef654e56aaf226407fb684c2913ca3ee43a4",
+    "r11": "18572bd01cbb51298da03333a2c5a40a8674d6338409317d8e547ffbe6b92ca0",
+    "r12": "bd9d1abb216304f33dc2c113d49acbe987946826f9bedce59340687db51480df",
+    "r13": "2933e2f66b938dfc866137b5ba6759f93f34351258dfd7eda11d77650060b00a",
+    "r14": "2197578df872cb6402598cedba3b6d42b1211ddd246bebbe00c8e7a713b4894f",
+    "r15": "252b17962984577d4c450be15328612297dff79e7634785125dd7bc89ee2dab9",
+    "r16": "3344a2ed4909d62a341471b81d450b7a9836b8c16dfc2e91a94e5d2e13c48cb1"
+  }
+}

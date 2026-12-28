@@ -1,0 +1,22 @@
+{
+  "panel_sha256": "5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac",
+  "per_model_cases": 1152,
+  "retention_inputs_sha256": "bc2e218831d305bb6e5dc84cf712d87fad482243a8c74baed2e85aed31461bc2",
+  "v9_vs_v5_primary": {
+    "child_mean": 0.5815972222222222,
+    "ci95_high": -0.25984759849399797,
+    "ci95_low": -0.3653594641342892,
+    "delta": -0.3116319444444444,
+    "metric": "sft_core",
+    "n_cases": 352,
+    "n_groups": 320,
+    "n_resamples": 10000,
+    "parent_mean": 0.8932291666666666
+  },
+  "validated_controls": [
+    "cooled_cd2",
+    "v4",
+    "v5",
+    "v9"
+  ]
+}

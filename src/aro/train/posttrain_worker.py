@@ -117,6 +117,7 @@ from aro.train.posttrain_config import (
     validate_v5_c8_parent_contract,
 )
 from aro.train.posttrain_eval import (
+    CD2_DECODE_ROWS,
     DomainMetrics,
     EvalCase,
     EvalCaseResult,
@@ -3331,6 +3332,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 stop_deadline_unix=stop_deadline_unix,
                 panel_sha256=panel_sha,
                 use_compile=dev.type == "cuda",
+                graph_decode=assessment is not None,
             )
             validate_eval_roster(panel, rep)
         else:
@@ -3345,6 +3347,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 stop_deadline_unix=stop_deadline_unix,
                 panel_sha256=panel_sha,
                 use_compile=dev.type == "cuda",
+                graph_decode=assessment is not None,
             )
             rep = _merge_sharded_eval_reports(
                 panel,
@@ -3607,7 +3610,7 @@ def _campaign_eval_scope(
     _ = model.eval()
     tag = posttrain_compile_workload_tag(
         "eval_cd2_" + str(payload["approval_sha256"]), asdict(model.cfg), dtype=str(model.token_emb.dtype),
-        fp8=False, bucket_lens=[512, 1024], microbatch_tokens=32,
+        fp8=False, bucket_lens=[512, 1024], microbatch_tokens=CD2_DECODE_ROWS,
     )
     with _train_numerics(dev, fp8=False, strict=True), portable_compile_cache_scope_for_tag(
         tag, use_compile=True, output_root=output_root, dev=dev,

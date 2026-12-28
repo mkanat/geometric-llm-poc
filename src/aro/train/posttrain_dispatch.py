@@ -203,7 +203,8 @@ class History:
         request: Record = {
             "campaign_job": job, "campaign_attempt": attempt, "attempt_relpath": relative,
             "approval_sha256": approval, "campaign_target": inputs["target"],
-            "build_relpath": f"posttrain/data/{inputs['build_id']}", "tested_code_config_sha256": inputs["data_config_sha256"],
+            "build_relpath": admission.publication_path(str(inputs["build_id"]), approval),
+            "tested_code_config_sha256": inputs["data_config_sha256"],
             "seed": 42, "expected_max_seq_len": 2048, "expected_corpus_manifest_hash": admission.CORPUS_SHA,
             "tokenizer_path": admission.TOKENIZER, "sft_probe_sha256": B01_SFT_PROBE_SHA256,
             "enforce_c8_contract": True, "allow_fixture": False, "resume_from": None,

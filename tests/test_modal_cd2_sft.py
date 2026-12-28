@@ -92,6 +92,25 @@ def test_publish_settle_and_refuse_overwriting(tmp_path: Path) -> None:
         assert len(CampaignLedger.read(ledger).attempts) == 1
 
 
+def test_repeated_review_can_publish_without_mutating_old_artifacts(tmp_path: Path) -> None:
+    remote = _Remote()
+    build = tmp_path / admission.PRIVATE_TRIAL
+    path = build / "admission/approval.json"
+    with patch.object(control, "_RUNS", remote):
+        for revision in (1, 2):
+            digest = atomic_write_json(path, {"revision": revision})
+            review = Review({"build_id": build.name}, digest)
+            request, _ = control._prepare_publication(  # pyright: ignore[reportPrivateUsage]
+                build, review, CampaignLedger(), f"publish-{revision}",
+            )
+            for _ in range(2):
+                control._upload_release(build, request)  # pyright: ignore[reportPrivateUsage]
+            key = f"{CAMPAIGN_DIR}/releases/{digest}/{build.name}/admission/approval.json"
+            assert remote.files[key] == path.read_bytes()
+    assert len(remote.files) == 2
+    assert {json.loads(s)["revision"] for s in remote.files.values()} == {1, 2}
+
+
 def test_upload_and_dispatch_failures_have_different_costs(tmp_path: Path) -> None:
     ledger = tmp_path / CAMPAIGN_DIR / "ledger.json"
     _ = CampaignLedger().save(ledger)

@@ -35,6 +35,7 @@ from aro.train.posttrain_campaign import (
     quote_production,
 )
 from aro.train.posttrain_config import B01_SFT_PROBE_SHA256, sft_execution_policy
+from aro.train.posttrain_eval import CD2_DECODE_ROWS
 from aro.train.posttrain_observability import quarter_steps, validate_sft_receipts
 from aro.train.posttrain_review import (
     verify_fresh_ballots,
@@ -357,6 +358,24 @@ def inference_rates(evaluation: dict[str, object], approval: str) -> InferenceRa
     """Validate and price the first probe before any SFT trial can be authorized."""
     _check_trial(evaluation, "eval", approval)
     _expect(evaluation, {"greedy_parity": True, "sandbox_qualified": True, "readout_gap_version": 2})
+    check = evaluation.get("decoder_check")
+    measurements = evaluation.get("decode_measurements")
+    if not isinstance(check, dict) or not isinstance(measurements, dict) or not measurements:
+        raise ValueError("Missing decoder qualification or timings")
+    _expect(cast("dict[str, object]", check), {
+        "rows": CD2_DECODE_ROWS, "steps": 8, "graph_exact": True, "graph_replays": 4,
+        "top_choice_changes": 0, "full_prefix_comparisons": 2,
+    })
+    for kind, key, cap in (
+        ("chain", "eval_tok_per_s", 1024), ("single", "short_tok_per_s", 512), ("sample", "sample_tok_per_s", 1024),
+    ):
+        timing = cast("dict[str, object]", measurements).get(kind)
+        if not isinstance(timing, dict) or not timing:
+            raise ValueError(f"Missing decoder timing for {kind}")
+        record = cast("dict[str, object]", timing)
+        _expect(record, {"batch": CD2_DECODE_ROWS, "cap": cap})
+        if _positive(evaluation, key) != _positive(record, "positions_per_s"):
+            raise ValueError(f"Decoder timing disagrees with {key}")
     return InferenceRates(
         decode_tokens_per_s=_positive(evaluation, "eval_tok_per_s"),
         choice_examples_per_s=_positive(evaluation, "choice_examples_per_s"),
@@ -405,6 +424,15 @@ def attempt_path(attempt: str) -> str:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,95}", attempt):
         raise ValueError("Invalid campaign attempt ID")
     return f"{CAMPAIGN_DIR}/attempts/{attempt}"
+
+
+def publication_path(build_id: str, approval: object) -> str:
+    """Keep each reviewed trial runtime immutable even when the packed data are identical."""
+    if not re.fullmatch(r"pt_cd2_v9_[a-zA-Z0-9_-]+", build_id):
+        raise ValueError("Invalid CD2 publication ID")
+    if build_id == PRIVATE_TRIAL:
+        return f"{CAMPAIGN_DIR}/releases/{_sha(approval)}/{build_id}"
+    return f"posttrain/data/{build_id}"
 
 
 def validate_ticket(
@@ -586,7 +614,7 @@ def validate_recipe(payload: Mapping[str, object], release: Mapping[str, object]
     if payload.get("allow_fixture") or not payload.get("enforce_c8_contract", True):
         raise ValueError("CD2 requires the production contract")
     _expect(payload, {
-        "build_relpath": f"posttrain/data/{release['build_id']}", "seed": 42,
+        "build_relpath": publication_path(str(release["build_id"]), payload.get("approval_sha256")), "seed": 42,
         "tested_code_config_sha256": release["data_config_sha256"], "expected_max_seq_len": 2048,
         "expected_corpus_manifest_hash": CORPUS_SHA, "tokenizer_path": TOKENIZER,
         "sft_probe_sha256": B01_SFT_PROBE_SHA256,

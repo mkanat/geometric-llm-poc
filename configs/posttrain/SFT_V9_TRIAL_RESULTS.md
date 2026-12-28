@@ -108,6 +108,9 @@ evidence and transfer panel. The approval digest is
 | Earlier CPU work | 15 settled attempts | $1.384169 | $1.384169 |
 | `trial-publish01` | Approved data and matched controls verified from the volume | $0.002610 | $1.386779 |
 | `trial-evalcal01` | Numerical checks passed. Full evaluation exceeds the phase limit | $0.224993 | $1.611772 |
+| `trial-decode-diag01` | Read-only comparison of direct and captured decoding | $0.109513 | $1.721285 |
+| `trial-decode-diag02` | Read-only comparison at 32, 64 and 96 rows | $0.121028 | $1.842313 |
+| `trial-decode-diag03` | Action parity and long prompts on the integrated decoder | $0.109658 | $1.951971 |
 
 ### First measured cost
 
@@ -122,3 +125,28 @@ was $18.596427 before reserves and $26.231044 including all dispatch
 liabilities and headroom, against the $15 evaluation cap. The controller
 refused the optimizer trial. Keep these receipts. A faster decoder must
 earn independent approval and new measured rates before use.
+
+The original implementation is preserved on local branch
+`recovery/aro-sft-v9-evalcal01`. Later uploads of this same corpus
+use `posttrain/aro717-cd2-v9/releases/APPROVAL/pt_cd2_v9_trial_01` so
+each reviewed implementation retains its original evidence and costs.
+
+Two read-only diagnostics on the cooled parent tested replay of a
+single compiled step with fixed cache addresses and variable token and
+position inputs. At capacity 1,358 the second test reached 2,420, 3,385
+and 3,459 positions/s for 32, 64 and 96 rows. At each shape the direct and
+captured versions agreed exactly on the recorded probability vectors and
+greedy choices. The 64-row setting saved 15.8 GiB over 96 rows. These
+measurements exclude prefill and fixed costs and cannot qualify a run.
+
+The integrated decoder reproduced all greedy and seeded actions, log
+probabilities and stops on full and partial probe batches. At 64 rows and
+a 2,032-token prefix, a separate greedy comparison matched exactly. The
+80 GB H100 allocated 71.16 GiB and reserved 78.01 GiB. A 1,024-token
+prefix test at the same capacity verified six graph replays with forced
+tokens. That case did not compare returned actions.
+
+The independently rechecked [transfer protocol](SFT_V9_TRANSFER.md)
+has digest `105ed6fed0c3b0c97a473579c0f50a6c94f2af393a9de99049f87399765cc9aa`.
+It binds the decoder, graph setting and 64-row limit. All prompt, target,
+wire, scoring and exclusion files retain their original identities.

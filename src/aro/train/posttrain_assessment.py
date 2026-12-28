@@ -16,6 +16,7 @@ from aro.data.benchmark_registry import (
 )
 from aro.data.scaling_corpus import atomic_write_json
 from aro.inference import StaticInferenceSession, compile_decode_layers
+from aro.train.posttrain_eval import CD2_DECODE_ROWS
 from aro.train.posttrain_eval_calibration import qualify_decoder
 from aro.train.posttrain_probes import measure_probe
 from aro.train.posttrain_public_eval import (
@@ -104,8 +105,8 @@ class Assessment:
         if not report["qualified"]:
             raise ValueError("Assessment probe failed")
         if check_decode:
-            session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model))
-            prompts = [self.panel.ids[:32 + i] for i in range(32)]
+            session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model), graph_decode=True)
+            prompts = [self.panel.ids[:32 + i] for i in range(CD2_DECODE_ROWS)]
             report["decode"] = qualify_decoder(model, session, prompts, budget=1024, steps=8)
             self.probes[checkpoint] = atomic_write_json(file, report)
         self.progress({"qualified": checkpoint, "probe_sha256": self.probes[checkpoint]})
@@ -135,7 +136,7 @@ def public_confirmation(  # noqa: PLR0913
 
     scores, hashes, predictions = evaluate_posttrain_public_suite(
         model, tok, cache_dir=cache, sandbox_backend=backend, max_examples=0,
-        max_new_tokens=512, batch_size=32, use_compile=True, save_predictions=True,
+        max_new_tokens=512, batch_size=CD2_DECODE_ROWS, use_compile=True, graph_decode=True, save_predictions=True,
         repeat_code=True, progress_fn=_progress,
     )
     if (
@@ -158,7 +159,7 @@ def public_confirmation(  # noqa: PLR0913
         "tokenizer": assessment.payload["tokenizer_path"], "tokenizer_sha256": tokenizer_sha,
         "posttrain_registry_sha256": posttrain_benchmark_registry_sha256(),
         "cache_dir": str(cache), "task_shas": hashes, "protocol": public_release_protocol(),
-        "sandbox_qualified": True, "batch_size": 32, "max_examples": 0, "max_new_tokens": 512,
+        "sandbox_qualified": True, "batch_size": CD2_DECODE_ROWS, "max_examples": 0, "max_new_tokens": 512,
         "results": scores, "elapsed_s": time.monotonic() - start,
         "predictions_sha256": hashlib.sha256(archive).hexdigest(),
     }

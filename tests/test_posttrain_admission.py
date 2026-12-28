@@ -724,10 +724,25 @@ def test_calibration_requires_both_workloads_and_every_measured_rate() -> None:
         "long_documents_per_s": 4, "raw_positions_per_s": 5000, "sandbox_call_s": 1.2,
         "short_tok_per_s": 1500, "sample_tok_per_s": 750, "wiki_documents_per_s": 8,
         "sandbox_qualified": True, "greedy_parity": True, "readout_gap_version": 2,
+        "decoder_check": {
+            "rows": 64, "steps": 8, "graph_exact": True, "graph_replays": 4,
+            "top_choice_changes": 0, "full_prefix_comparisons": 2,
+        },
+        "decode_measurements": {
+            "chain": {"batch": 64, "cap": 1024, "positions_per_s": 600},
+            "single": {"batch": 64, "cap": 512, "positions_per_s": 1500},
+            "sample": {"batch": 64, "cap": 1024, "positions_per_s": 750},
+        },
     }
     rates = admission.calibration_rates(sft, evaluation, "a" * 64)
     assert rates.decode_tokens_per_s == 600
     assert rates.positions_per_gpu_s == 3000
+    for field, bad_timing in (
+        ("decoder_check", None), ("decoder_check", {"rows": 32}),
+        ("decode_measurements", {"chain": {"batch": 32}}), ("sample_tok_per_s", 8100),
+    ):
+        with pytest.raises(ValueError, match=r"decoder qualification|mismatch|timing disagrees"):
+            _ = admission.inference_rates({**evaluation, field: bad_timing}, "a" * 64)
     with pytest.raises(ValueError, match="unqualified"):
         _ = admission.calibration_rates({**sft, "steps_completed": 2, "consumed_tokens": 131072}, evaluation, "a" * 64)
     with pytest.raises(ValueError, match="short_sft_pos_per_s"):

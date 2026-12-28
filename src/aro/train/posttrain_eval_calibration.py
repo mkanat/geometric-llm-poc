@@ -8,8 +8,16 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from aro.inference import StaticInferenceSession, compile_decode_layers
-from aro.train.posttrain_eval import score_preference_case, score_raw_windows
+from aro.inference import (
+    DECODE_GRAPH_WARMUP,
+    StaticInferenceSession,
+    compile_decode_layers,
+)
+from aro.train.posttrain_eval import (
+    CD2_DECODE_ROWS,
+    score_preference_case,
+    score_raw_windows,
+)
 from aro.train.posttrain_retention import public_case_counts
 from aro.train.public_eval import score_long_context
 
@@ -54,11 +62,29 @@ def _greedy_path(session: StaticInferenceSession, ids: Tensor, cap: int, steps: 
     return path
 
 
+def _check_replay(
+    session: StaticInferenceSession, ids: Tensor, cap: int, direct: list[Tensor],
+) -> int:
+    if not session.graph_decode:
+        return 0
+    probs, state = session.prefill(ids, max_capacity=cap)
+    step = session.action_stepper(state)
+    for i, expected in enumerate(direct):
+        if i:
+            selected = probs.argmax(dim=1, keepdim=True)
+            probs = session.probs_from_points(step(selected)).squeeze(1)
+        if not torch.equal(probs, expected):
+            raise ValueError(f"CUDA graph replay changed probabilities at step {i}")
+    if not 0 < state.graph_replays == len(direct) - 1 - DECODE_GRAPH_WARMUP:
+        raise ValueError("Decoder qualification did not exercise graph replay")
+    return state.graph_replays
+
+
 @torch.inference_mode()
 def qualify_decoder(
     model: AROLanguageModel, session: StaticInferenceSession, prompts: Sequence[Sequence[int]], *, budget: int, steps: int,
 ) -> dict[str, object]:
-    """Compare full-prefix, eager incremental and candidate incremental greedy predictions."""
+    """Compare full-prefix, eager and compiled predictions and require exact graph replay."""
     if model.training or steps <= 0 or steps > budget or not prompts or min(map(len, prompts)) <= 0:
         raise ValueError("Invalid incremental qualification request")
     width = max(map(len, prompts))
@@ -68,6 +94,7 @@ def qualify_decoder(
     ids = torch.tensor(padded, device=model.token_emb.device, dtype=torch.long)
     direct = _greedy_path(StaticInferenceSession(model), ids, width + budget, steps)
     actual = _greedy_path(session, ids, width + budget, steps)
+    replays = _check_replay(session, ids, width + budget, actual)
     errors: list[float] = []
     for i, (want, got) in enumerate(zip(direct, actual, strict=True)):
         pairs = [(want, got)]
@@ -82,6 +109,7 @@ def qualify_decoder(
             ids = torch.cat((ids, want.argmax(dim=1, keepdim=True)), dim=1)
     return {
         "steps": steps, "rows": len(prompts), "width": width, "capacity": width + budget,
+        "graph_replays": replays, "graph_exact": replays > 0,
         "max_probability_error": max(errors), "top_choice_changes": 0, "full_prefix_comparisons": 2,
     }
 
@@ -116,8 +144,8 @@ def dev_timings(  # noqa: PLR0914
     if dev.type != "cuda" or model.cfg.readout_gap_version != 2 or not torch.are_deterministic_algorithms_enabled():
         raise ValueError("Evaluation calibration requires the reviewed GPU numerical policy")
     _ = model.eval()
-    prompts = _prefixes(panel, 4)
-    session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model))
+    prompts = _prefixes(panel, CD2_DECODE_ROWS // len(_DOMAINS))
+    session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model), graph_decode=True)
     parity = qualify_decoder(model, session, prompts, budget=1024, steps=8)
     startup = _tick(dev, stop) - start
     long_decode = decode_measurement(session, prompts, cap=1024, sampled=False, stop=stop)

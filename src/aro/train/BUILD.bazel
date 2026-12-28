@@ -58,6 +58,7 @@ py_library(
         ":posttrain_calibration",
         ":posttrain_campaign",
         ":posttrain_config",
+        ":posttrain_eval",
         ":posttrain_judgments",
         ":posttrain_observability",
         ":posttrain_review",
@@ -75,6 +76,7 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":posttrain_eval",
         ":posttrain_eval_calibration",
         ":posttrain_probes",
         ":posttrain_public_eval",

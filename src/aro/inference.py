@@ -47,6 +47,9 @@ if TYPE_CHECKING:
     from aro.nn_utils import TypedRMSNorm
 
 
+DECODE_GRAPH_WARMUP = 4
+
+
 class _AROModelConfigProto(Protocol):
     @property
     def max_seq_len(self) -> int: ...
@@ -61,6 +64,8 @@ class _AROModelConfigProto(Protocol):
 
 
 class _AROModelProto(Protocol):
+    @property
+    def training(self) -> bool: ...
     @property
     def cfg(self) -> _AROModelConfigProto: ...
     @property
@@ -150,6 +155,7 @@ class IncrementalDecodeState:
     prev_eod: Tensor
     session_id: int = 0
     param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...] = ()
+    graph_replays: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +384,7 @@ class StaticInferenceSession:
     """Immutable eval-mode inference session with selected-row readout and exact `O(t)` decoding."""
 
     model: _AROModelProto
+    graph_decode: bool
     work_dtype: torch.dtype
     model_dtype: torch.dtype
     emb: Tensor
@@ -413,6 +420,7 @@ class StaticInferenceSession:
         self,
         model: _AROModelProto,
         *,
+        graph_decode: bool = False,
         compiled_decode_layers: Sequence[
             Callable[
                 [
@@ -434,6 +442,14 @@ class StaticInferenceSession:
             raise RuntimeError(
                 "StaticInferenceSession requires strict reference mode; exit fast_hopper_mode() first"
             )
+        if graph_decode:
+            strict = torch.are_deterministic_algorithms_enabled() and torch.get_float32_matmul_precision() == "highest"
+            if (
+                model.training or model.token_emb.device.type != "cuda" or model.token_emb.dtype != torch.float32
+                or not compiled_decode_layers or not strict
+            ):
+                raise ValueError("Graph decoding requires deterministic compiled CUDA FP32 evaluation")
+        self.graph_decode = graph_decode
         self.model = model
         self._param_versions = model.param_versions()
         self.eod_token_id = model.cfg.eod_token_id
@@ -891,6 +907,59 @@ class StaticInferenceSession:
         state.cur_len += 1
         return pred_t
 
+    def _capture_action_step(
+        self, ids: Tensor, position: Tensor, state: IncrementalDecodeState
+    ) -> Callable[[], Tensor]:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = self._decode_step_core(ids, position, state)
+
+        def replay() -> Tensor:
+            graph.replay()
+            # The graph owns one output slot. Later replays must not overwrite a caller's result.
+            return output.clone()
+
+        return replay
+
+    @torch.inference_mode()
+    def action_stepper(self, state: IncrementalDecodeState) -> Callable[[Tensor], Tensor]:
+        """Bind one action batch to its cache. Sampling, positions and stopping stay outside capture."""
+        self.verify_state_fresh(state)
+        if not self.graph_decode:
+            @torch.inference_mode()
+            def direct(tokens: Tensor) -> Tensor:
+                if state.cur_len >= state.capacity:
+                    raise ValueError("Action batch exceeds decode state capacity")
+                return self._decode_step_unchecked(tokens, state)
+
+            return direct
+        ids = torch.empty((state.doc_start.shape[0], 1), device=self.emb.device, dtype=torch.long)
+        position = torch.empty(1, device=self.emb.device, dtype=torch.long)
+        capture_at = state.cur_len + DECODE_GRAPH_WARMUP
+        replay: Callable[[], Tensor] | None = None
+
+        @torch.inference_mode()
+        def advance(tokens: Tensor) -> Tensor:
+            nonlocal replay
+            if state.cur_len >= state.capacity:
+                raise ValueError("Action batch exceeds decode state capacity")
+            if tokens.shape != ids.shape or tokens.dtype != ids.dtype or tokens.device != ids.device:
+                raise ValueError("Incompatible token input for captured action batch")
+            _ = ids.copy_(tokens)
+            _ = position.copy_(state.pos_range[state.cur_len : state.cur_len + 1])
+            if state.cur_len < capture_at:
+                points = self._decode_step_core(ids, position, state)
+            else:
+                if replay is None:
+                    replay = self._capture_action_step(ids, position, state)
+                # Capture records operations only. Replay the first captured step exactly once too.
+                points = replay()
+                state.graph_replays += 1
+            state.cur_len += 1
+            return points
+
+        return advance
+
     @torch.inference_mode()
     def decode_step_points(self, next_token_id: Tensor, state: IncrementalDecodeState) -> Tensor:
         """Advance growing-prefix `state` by one token `(B, 1)` returning predicted point `(B, 1, C, N)`."""
@@ -1184,6 +1253,7 @@ class StaticInferenceSession:
         else:
             pts, state = pts_p, state_p
 
+        next_step = self.action_stepper(state)
         dev = self.emb.device
         row_limits = (
             torch.tensor(
@@ -1284,7 +1354,7 @@ class StaticInferenceSession:
             if (step + 1) % max(1, check_every) == 0 and bool(finished_t.all().item()):
                 break
             if step + 1 < eff_max_new:
-                pts = self._decode_step_unchecked(step_toks_1d.unsqueeze(1), state)
+                pts = next_step(step_toks_1d.unsqueeze(1))
 
         # Single bulk host transfer after decoding barrier.
         ids_cpu = ids_buf[:, :steps_executed].cpu()

@@ -27,7 +27,7 @@ from aro.data.chat_format import (
 from aro.data.scaling_corpus import atomic_write_json, sha256_file, token_id_byte_table
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.train import posttrain_transfer as protocol
-from aro.train.posttrain_eval import EvalCase, score_preference_case
+from aro.train.posttrain_eval import CD2_DECODE_ROWS, EvalCase, score_preference_case
 from aro.train.posttrain_rollouts import chunk_by_capacity
 from aro.train.posttrain_sandbox import (
     SandboxInfraError,
@@ -78,7 +78,6 @@ if TYPE_CHECKING:
         number: NotRequired[int]
 
 _MAX_CONTEXT = 2048
-_ROWS = 32
 _MIN_CHECKS = 5
 _FILES = ("inventory.json", "tasks.jsonl", "wire.jsonl", "held.jsonl", "scorer.json")
 type Record = dict[str, object]
@@ -93,7 +92,9 @@ def transfer_protocol(panel_dir: Path) -> Record:
             "posttrain_transfer.py", "posttrain_transfer_run.py", "posttrain_judgments.py",
             "posttrain_sandbox.py", "posttrain_child.py",
         )},
-        "context": _MAX_CONTEXT, "rows": _ROWS, "greedy": True, "readiness_temperature": 1.0,
+        "decoder_sha256": sha256_file(Path(__file__).parent.parent / "inference.py"),
+        "graph_decode": True, "context": _MAX_CONTEXT, "rows": CD2_DECODE_ROWS,
+        "greedy": True, "readiness_temperature": 1.0,
         "samples": protocol.READINESS_SAMPLES, "top_k": 0, "seed": 42,
         "single_cap": protocol.SINGLE_LIMIT, "tool_cap": protocol.CHAIN_LIMIT,
         "judge": "independent-blind", "decision": "two-concordant-votes", "rank": "mean_complete_final_including_stop",
@@ -282,7 +283,7 @@ def generate(  # noqa: PLR0913
             groups.setdefault((tr.prompt(), tr.budget(), tr.seed()), []).append(tr)
         chunks = chunk_by_capacity(
             sorted(groups, key=lambda k: (k[1], len(k[0]))), prompt_len_fn=lambda k: len(k[0]),
-            budget_fn=operator.itemgetter(1), rows_per_item=1, max_seq_len=_MAX_CONTEXT, max_rows=_ROWS,
+            budget_fn=operator.itemgetter(1), rows_per_item=1, max_seq_len=_MAX_CONTEXT, max_rows=CD2_DECODE_ROWS,
         )
         active = list[Trajectory]()
         for block in chunks:
@@ -392,7 +393,7 @@ def run_panel(  # noqa: PLR0913
     items = _subset(load_panel(directory, tok), which)
     _before(stop)
     qualify_sandbox_backend(backend)
-    session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model))
+    session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model), graph_decode=True)
     batches: list[str] = []
 
     def _save(records: list[Record]) -> None:

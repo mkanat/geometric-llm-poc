@@ -981,6 +981,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0913
     max_new_tokens: int = 512,
     batch_size: int = 32,
     use_compile: bool | None = None,
+    graph_decode: bool = False,
     save_predictions: bool = False,
     repeat_code: bool = False,
     progress_fn: Callable[[str], None] | None = None,
@@ -991,7 +992,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0913
     max_seq_len = model.cfg.max_seq_len
     do_compile = (dev.type == "cuda") if use_compile is None else use_compile
     compiled = compile_decode_layers(model) if do_compile else None
-    session = StaticInferenceSession(model, compiled_decode_layers=compiled)
+    session = StaticInferenceSession(model, compiled_decode_layers=compiled, graph_decode=graph_decode)
 
     results: dict[str, JsonObject] = {}
     task_shas: dict[str, str] = {}

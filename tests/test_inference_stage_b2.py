@@ -19,10 +19,60 @@ from aro.train.train_lm import measure_sim_invariance_breakdown
 from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from aro.inference import ActionBatch
+    from aro.inference import ActionBatch, IncrementalDecodeState
+
+
+def test_graph_stepper_batch_lifetime_and_eod(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise capture scheduling and variable token/position inputs with a CPU stand-in."""
+    seed_all(71)
+    model = AROLanguageModel(_make_stage_b2_static_configs()["subspace_eod"]).eval()
+    with pytest.raises(ValueError, match="compiled CUDA FP32"):
+        _ = StaticInferenceSession(model, graph_decode=True)
+    direct = StaticInferenceSession(model)
+    session = StaticInferenceSession(model)
+    captures: list[int] = []
+
+    def record(ids: torch.Tensor, position: torch.Tensor, state: IncrementalDecodeState) -> Callable[[], torch.Tensor]:
+        captures.append(state.cur_len)
+
+        def replay() -> torch.Tensor:
+            assert position.item() == state.cur_len
+            return session._decode_step_core(ids, position, state)  # pyright: ignore[reportPrivateUsage]
+
+        return replay
+
+    monkeypatch.setattr(session, "_capture_action_step", record)
+    monkeypatch.setattr(session, "graph_decode", True)
+    prefix = torch.tensor([[0, 5], [6, 4]])
+    _, state = session.prefill(prefix, max_capacity=10)
+    _, reference = direct.prefill(prefix, max_capacity=10)
+    with pytest.raises(RuntimeError, match="different or stale"):
+        _ = session.action_stepper(reference)
+    step = session.action_stepper(state)
+    with pytest.raises(ValueError, match="token input"):
+        _ = step(torch.tensor([3, 4]))
+    for i in range(8):
+        tokens = torch.tensor([[0 if i == 5 else 3], [i + 1]])
+        assert torch.equal(step(tokens), direct.decode_step_points(tokens, reference))
+    assert captures == [6]
+    assert state.graph_replays == 4
+    assert state.cur_len == 10
+    assert torch.equal(state.doc_start, torch.tensor([8, 0]))
+    with pytest.raises(ValueError, match="capacity"):
+        _ = step(torch.tensor([[4], [5]]))
+
+    def sample(active: StaticInferenceSession, temp: float) -> ActionBatch:
+        return active.sample_actions(
+            [[0, 7, 3], [1]], group_size=2, max_new_tokens=10, temperature=temp,
+            seeds=[2, 3, 4, 5], check_every=8, max_new_tokens_per_prompt=[3, 10],
+        )
+
+    for temp in (0.0, 1.0):
+        assert sample(session, temp) == sample(direct, temp)
+    assert captures == [6, 7, 7]
 
 
 def _make_stage_b2_static_configs() -> dict[str, AROLMConfig]:

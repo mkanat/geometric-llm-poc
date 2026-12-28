@@ -48,6 +48,15 @@ def _settle(directory: Path, dispatch: Dispatch) -> CampaignLedger:
             "sample_tok_per_s": 4000, "sandbox_call_s": 0.75, "raw_positions_per_s": 30000,
             "choice_examples_per_s": 300, "wiki_documents_per_s": 10, "long_documents_per_s": 10,
             "ranking_cases_per_s": 60,
+            "decoder_check": {
+                "rows": 64, "steps": 8, "graph_exact": True, "graph_replays": 4,
+                "top_choice_changes": 0, "full_prefix_comparisons": 2,
+            },
+            "decode_measurements": {
+                "chain": {"batch": 64, "cap": 1024, "positions_per_s": 5000},
+                "single": {"batch": 64, "cap": 512, "positions_per_s": 5000},
+                "sample": {"batch": 64, "cap": 1024, "positions_per_s": 4000},
+            },
         })
     else:
         records = [{
@@ -68,6 +77,22 @@ def _settle(directory: Path, dispatch: Dispatch) -> CampaignLedger:
         "calibration_receipt_sha256": atomic_write_json(root / "calibration_receipt.json", trial),
     })
     return dispatch.pending.settle(attempt, cost, digest)
+
+
+def test_private_build_path_binds_the_admission(tmp_path: Path) -> None:
+    identity = {**_draft().identity, "build_id": admission.PRIVATE_TRIAL}
+    approvals = ["a" * 64, "b" * 64]
+    for key in approvals:
+        hist = History.read(tmp_path, CampaignLedger(), Review(identity, key))
+        dispatch = hist.prepare("calibrate-eval", "example", 50.0)
+        assert dispatch.request["build_relpath"] == admission.publication_path(admission.PRIVATE_TRIAL, key)
+        for wrong in ("posttrain/data/" + admission.PRIVATE_TRIAL, "elsewhere", str(dispatch.request["build_relpath"]).replace(key, "0" * 64)):
+            with pytest.raises(ValueError, match="build_relpath"):
+                admission.validate_recipe({**dispatch.request, "build_relpath": wrong}, identity, 1)
+    with pytest.raises(ValueError, match="SHA-256"):
+        _ = admission.publication_path(admission.PRIVATE_TRIAL, "missing")
+    with pytest.raises(ValueError, match="publication ID"):
+        _ = admission.publication_path("pt_cd2_v9_../../a", approvals[0])
 
 
 def test_one_stage_never_qualifies_a_training_job(tmp_path: Path) -> None:

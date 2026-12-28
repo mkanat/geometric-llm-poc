@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from aro.train.public_eval import LongContextScores
 
 _EVAL_POOL_WORKERS = 8
+CD2_DECODE_ROWS = 64
 
 type EvalDomain = Literal[
     "math",
@@ -523,7 +524,7 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913
         else:
             serial_cases.append((c_idx, case))
 
-    eval_batch_size = 32 if dev.type == "cuda" else 8
+    eval_batch_size = CD2_DECODE_ROWS if session.graph_decode else (32 if dev.type == "cuda" else 8)
     for (m_tok, im_end_id), grp in kv_groups.items():
         for off in range(0, len(grp), eval_batch_size):
             if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
@@ -602,6 +603,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     stop_deadline_unix: float | None = None,
     panel_sha256: str | None = None,
     use_compile: bool = False,
+    graph_decode: bool = False,
 ) -> StageEvalReport:
     """Evaluate `model` on `panel` using strict FP32: generative, preference-likelihood, and multi-turn tools."""
     was_training = model.training
@@ -622,7 +624,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         pool = ThreadPoolExecutor(max_workers=_EVAL_POOL_WORKERS)
         try:
             compiled_decode = compile_decode_layers(model) if use_compile else None
-            session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode)
+            session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode, graph_decode=graph_decode)
             results_by_idx, truncated = _evaluate_cases_in_pool(
                 model,
                 session,

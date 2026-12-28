@@ -135,7 +135,7 @@ def verify_publication(build_id: str, expected: Record, approval: str) -> Record
     _RUNS.reload()
     _DATA.reload()
     base = Path(mt.REMOTE_RUNS_MOUNT)
-    folder = base / "posttrain" / "data" / build_id
+    folder = base / admission.publication_path(build_id, approval)
     review = Review.verified(folder)
     if review.identity != expected or review.approval_sha256 != approval:
         raise ValueError("Publication differs from approved local release")
@@ -174,7 +174,7 @@ def _prepare_publication(
 
 
 def _upload_release(build: Path, request: Record) -> None:
-    prefix = "posttrain/data/" + build.name
+    prefix = admission.publication_path(build.name, request["approval_sha256"])
     files = cast("dict[str, str]", request["files"])
     try:
         entries = _RUNS.listdir(prefix, recursive=True)

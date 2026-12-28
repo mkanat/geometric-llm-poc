@@ -47,6 +47,7 @@ class _Options(argparse.Namespace):
     inputs_only: bool = False
     with_order: bool = False
     generated_only: bool = False
+    trial: bool = False
 
 
 class Shard(TypedDict):
@@ -103,6 +104,16 @@ class Manifest(Preview):
     config_sha256: str
     screen_sha256: str
     batch_seed: int
+
+
+class Trial(Preview):
+    """An audited subset of the original imports plus a new generator draw order."""
+
+    parent_sha256: str
+    slots_sha256: str
+    config_sha256: str
+    ordered_sha256: str
+    sources: dict[str, Source]
 
 
 class Pick(NamedTuple):
@@ -375,6 +386,63 @@ def recover_generated(bundle: Path, output: Path) -> None:
         _ = checked(stage / "ordered.jsonl", rendered["order_sha256"])
 
 
+def _subset_imports(trial: Path, spec: Trial, original: Path, stage: Path) -> None:
+    """Index the historical streams only after their hashes and screen have been checked."""
+    config = checked(trial / "data.json", spec["config_sha256"])
+    settings = cast("dict[str, dict[str, str]]", json.loads(config.read_bytes()))
+    if settings["curated_sft_sha256"] != {
+        name: src["sha256"] for name, src in spec["sources"].items()
+    }:
+        raise ValueError("Trial import inventory mismatch")
+    _ = shutil.copyfile(config, stage / "data.json")
+    order = checked(trial / "slots.tsv.gz", spec["slots_sha256"])
+    slots: dict[str, list[int]] = defaultdict(list)
+    with gzip.open(order, "rt", encoding="ascii") as rows:
+        for line in rows:
+            name, slot = line.rstrip("\n").split("\t")
+            slots[name].append(int(slot))
+    if slots.keys() != spec["sources"].keys():
+        raise ValueError("Trial slots do not match the selected sources")
+    for name, indices in slots.items():
+        source = spec["sources"][name]
+        if len(indices) != source["rows"] or indices != sorted(set(indices)) or indices[0] < 0:
+            raise ValueError("Invalid trial slot selection")
+        wanted = set(indices)
+        filename = f"{name}.jsonl"
+        with (original / filename).open("rb") as raw, (stage / filename).open("xb") as out:
+            for i, record in enumerate(raw):
+                if i in wanted:
+                    wanted.remove(i)
+                    _ = out.write(record)
+        if wanted:
+            raise ValueError("Trial slot outside the screened population")
+        _ = checked(stage / filename, source["sha256"])
+
+
+def recover_trial(bundle: Path, mirror: Path, output: Path, *, fetch: bool = False) -> None:
+    """Recreate the private comparison inputs without running reviewers or any source programs."""
+    trial = bundle / "trial"
+    spec = cast("Trial", json.loads((trial / "manifest.json").read_bytes()))
+    parent = checked(bundle / "manifest.json", spec["parent_sha256"])
+    meta = cast("Manifest", json.loads(parent.read_bytes()))
+    if (
+        meta["schema"] != 2 or spec["tokenizer_sha256"] != meta["tokenizer_sha256"]
+        or not spec["sources"] or not spec["sources"].keys() <= meta["sources"].keys()
+    ):
+        raise ValueError("Incompatible trial parent, tokenizer or source set")
+    order = checked(trial / "order.tsv.gz", spec["order_sha256"])
+    with _publish(output) as stage:
+        with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
+            restore_imports(bundle, mirror, Path(tmp), meta, fetch=fetch)
+            _subset_imports(trial, spec, Path(tmp), stage)
+        tok = _tokenizer(bundle, stage, spec["tokenizer_sha256"])
+        result = replay(stage, order, tok, set(spec["sources"]), with_order=True)
+        if result != (spec["preview_rows"], spec["preview_scored"], spec["wire_sha256"]):
+            raise ValueError("Trial row count, token IDs or loss masks changed")
+        _ = checked(stage / "train.jsonl", spec["preview_sha256"])
+        _ = checked(stage / "ordered.jsonl", spec["ordered_sha256"])
+
+
 def recover(  # noqa: PLR0913
     bundle: Path,
     mirror: Path,
@@ -415,6 +483,10 @@ def main() -> None:
     _ = parser.add_argument("--bundle", type=Path, default=_Options.bundle)
     _ = parser.add_argument("--mirror", type=Path)
     _ = parser.add_argument(
+        "--trial", action="store_true",
+        help="Reconstruct the private two-pass trial inputs and original training record order",
+    )
+    _ = parser.add_argument(
         "--generated-only", action="store_true",
         help="Restore the repaired template diagnostic and order without any imported sources",
     )
@@ -432,12 +504,17 @@ def main() -> None:
     )
     args = parser.parse_args(namespace=_Options())
     if args.generated_only:
-        if args.fetch or args.inputs_only or args.with_order or args.mirror:
+        if args.fetch or args.inputs_only or args.with_order or args.mirror or args.trial:
             parser.error("Use --generated-only with just --out and optionally --bundle")
         recover_generated(args.bundle, args.out)
         return
     if args.mirror is None:
         parser.error("--mirror is required to recover imported examples")
+    if args.trial:
+        if args.inputs_only:
+            parser.error("--trial requires full preview verification")
+        recover_trial(args.bundle, args.mirror, args.out, fetch=args.fetch)
+        return
     recover(
         args.bundle,
         args.mirror,

@@ -20,6 +20,7 @@ from tools.recover_sft import (
     checked,
     recover,
     recover_generated,
+    recover_trial,
     selections,
 )
 
@@ -198,6 +199,40 @@ def test_recover_inputs_only(tmp_path: Path) -> None:
         "opencodeinstruct.jsonl",
         "data.json",
     }
+
+
+def test_private_subset_recovery(tmp_path: Path) -> None:
+    meta = _sample(tmp_path)
+    bundle, mirror = tmp_path / "bundle", tmp_path / "mirror"
+    trial = bundle / "trial"
+    trial.mkdir()
+    audits = meta.get("audits")
+    assert audits
+    _ = _put(trial / "order.tsv.gz", (bundle / "order.tsv.gz").read_bytes())
+    record = _line({
+        "prompt": "Salut", "response": "Enchanté", "helpfulness": 4, "correctness": 4, "coherence": 4,
+    })
+    config = _line({"curated_sft_sha256": {"helpsteer2": _sha(record)}})
+    spec: dict[str, object] = {
+        **meta,
+        "parent_sha256": _put(bundle / "manifest.json", _line(meta)),
+        "config_sha256": _put(trial / "data.json", config),
+        "slots_sha256": _put(trial / "slots.tsv.gz", gzip.compress(b"helpsteer2\t0\n")),
+        "sources": {"helpsteer2": {"rows": 1, "sha256": _sha(record)}},
+        "ordered_sha256": audits[0]["ordered_sha256"],
+    }
+    _ = _put(trial / "manifest.json", _line(spec))
+    out = tmp_path / "trial"
+    recover_trial(bundle, mirror, out)
+    assert (out / "helpsteer2.jsonl").read_bytes() == record
+    assert not (out / "opencodeinstruct.jsonl").exists()
+    assert _sha((out / "ordered.jsonl").read_bytes()) == spec["ordered_sha256"]
+    for slot, error in ((b"-1", "Invalid trial slot"), (b"2", "outside"), (b"1", "SHA-256")):
+        spec["slots_sha256"] = _put(trial / "slots.tsv.gz", gzip.compress(b"helpsteer2\t" + slot + b"\n"))
+        _ = _put(trial / "manifest.json", _line(spec))
+        with pytest.raises(ValueError, match=error):
+            recover_trial(bundle, mirror, tmp_path / "bad")
+        assert not (tmp_path / "bad").exists()
 
 
 def test_replay_generated_without_a_mirror(tmp_path: Path) -> None:

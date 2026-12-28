@@ -1,5 +1,61 @@
 # Reconstructing the CD2 SFT v9 candidate
 
+## Private two-pass trial
+
+The [trial](../SFT_V9_TRIAL.md) has a separate input snapshot on the local
+branch `recovery/aro-sft-v9-trial`. Its parent, `b800cd3c96d6bd23714ef7e266818cc9f9d26aef`,
+preserves the generated pool before trial exclusions. The original 50
+upstream files are still required. Use a private mirror or supply `--fetch`
+if a pinned upstream file is missing. From the repository root, run
+
+```sh
+umask 077
+mirror="$PWD/tmp/sft9/work/recovery-mirror"
+dst=$(mktemp -d)
+git archive recovery/aro-sft-v9-trial | tar -x -C "$dst"
+cd "$dst"
+PYTHONPATH="$PWD/src:$PWD" uv run --no-project --python 3.15.0rc3 \
+  --with numpy==2.5.5 --with tokenizers==0.23.3 \
+  --with pyarrow==27.0.0 --with huggingface-hub==2.8.0 \
+  python -B -m tools.recover_sft --trial --mirror "$mirror" --out "$dst/restored"
+```
+
+This checks all 13 trial streams, the tokenizer, every rendered token and
+mask digest, the decoded examples and their order. It produces 113,390
+imports plus 63,710 generated examples and 16,798,972 scored positions.
+It requires no new votes or program execution from the corpus.
+
+The `trial` directory contains compact records of the decision.
+
+- `manifest.json` binds the parent, configuration, selected source slots,
+  generator seeds, render modes, complete preview and combined wire digest.
+  `slots.tsv.gz` indexes the original screened streams from zero.
+- `decisions.json` binds the trial manifest, audit summaries, holds, votes
+  and packed windows. `votes.tsv.gz` records phase, queue, zero-based position
+  within the draw frame or supplemental file, wire digest, source, score,
+  marks and outcome. Marks give two readers, a third reader and a ruling.
+  The letters p, f and u mean pass, fail and uncertain. A dash indicates an
+  absent vote or no ruling on an excluded supplemental case. The two main
+  draws use `pre` and `packed`. The supplemental files use 41, 41d and 41e
+  for diagnostic and replacement checks, 42d for the first unused tail,
+  and 42e for the bounded Python checks. `holds.tsv.gz` includes historical
+  exclusions, adverse votes and related withdrawals. No free-text ballots
+  or source conversations are included.
+- Each line of `windows.tsv.gz` lists zero-based preview row numbers in
+  one packed window. The first 25,280 windows supply 790 global batches of
+  32 windows each. The last 33 windows remain unused. The `schedule` array
+  in `decisions.json` gives the zero-based batch order for both passes. This
+  schedules 176,870 distinct records and 16,777,414 scored positions twice.
+  Recovery reconstructs the inputs. A new run still requires independent
+  verification of packing, checkpoint identities and training behavior.
+
+For the independent packed checks, apply `checksum_reader.patch` to a
+private copy of the `sft-review` skill at `27ef371` in
+`mkanat/post-training-skills`. It recognizes the repaired task wording
+about original string indices. Keep the standard reader for older builds.
+
+## Historical preview
+
 **Preview 3 is on hold.** This snapshot reproduces the input to the audit,
 including the 137 rows withheld in that audit and the 350 additional
 [diagnostic holds](../SFT_V9_DIAGNOSIS.md). It cannot authorize training.

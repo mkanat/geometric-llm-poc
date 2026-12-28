@@ -1,15 +1,102 @@
 # CD2 v10 private SFT
 
-**SFT completed on 2026-12-28.** The final checkpoint contains 4,260
-optimizer updates on 109,730,015 supervised tokens. The first 3,120
-updates ran in strict FP32. The user stopped the run over cost, then
-authorized finishing on the optimized Hopper path after a cheap pilot.
-See the [training results](#training-results) and [run ledger](../../src/aro/EXPERIMENT_LEDGER.md#v10-sft-complete-2026-12-28-2338-utc).
-V5 remains the configured preference parent.
+**V10 finished on 2026-12-28 and improved the primary development
+score from 89.32% to 93.23%. It missed the chat gate.** V5 remains the
+[configured preference parent](campaign_pref.json). Keep the cooled v10
+checkpoint for research. No preference training, RL, locked comparison
+or public release evaluation followed this trial.
 
-The model started from cooled CD2 at pretraining step 160,000. Compare
-only the final cooled v10 checkpoint with v5 on the same development
-panel. Keep preference training, RL and public release separate.
+The model started from cooled CD2 at pretraining step 160,000. The first
+3,120 updates used strict FP32. The user stopped training over cost, then
+authorized finishing on the optimized Hopper path after a cheap pilot.
+Only the final, cooled checkpoint was scored. See the [training
+results](#training-results) and [run ledger](../../src/aro/EXPERIMENT_LEDGER.md#v10-sft-complete-2026-12-28-2338-utc).
+
+## Development decision
+
+The [matched evaluation](https://modal.com/apps/avatraxiom/main/ap-jyn09JsrOJEgUbh6A40gyz)
+scored 1,152 cases on one H100 with the frozen v9 development scorer and
+archived controls. Local replay verified the comparison and all 256 chat
+transcripts. V10 gained **3.91 percentage points** over v5 on the equal
+mean of math, answerable grounding and tools. The paired 95% interval was
++1.56 to +6.25 points across 352 cases in 320 groups, using 10,000 grouped
+resamples with seed 42. V9 scored 58.16% on this measure.
+
+| Development passes | Cases | v5 | v9 | v10 | v10 gains / losses vs v5 |
+|---|---:|---:|---:|---:|---:|
+| Chat, status note | 128 | 128 | 115 | 0 | 0 / 128 |
+| Broad chat | 128 | 107 | 106 | 117 | 21 / 11 |
+| Code | 128 | 128 | 128 | 128 | 0 / 0 |
+| Broad code | 128 | 123 | 111 | 116 | 1 / 8 |
+| Grounding, answerable | 96 | 96 | 70 | 96 | 0 / 0 |
+| Grounding, missing | 32 | 32 | 32 | 32 | 0 / 0 |
+| Math | 128 | 89 | 64 | 102 | 17 / 4 |
+| Preference task | 128 | 128 | 128 | 128 | 0 / 0 |
+| Python tool | 128 | 124 | 128 | 128 | 4 / 0 |
+| Tools | 128 | 126 | 66 | 128 | 2 / 0 |
+
+All 1,152 v10 answers had valid stops. All 128 tool chains were valid.
+Math levels 1, 2 and 3 scored 41/43, 23/43 and 38/42. Eight math answers
+were unreduced fractions. Of 12 broad code failures, eight tried to
+compare integers and strings with `<=` and four were output mismatches.
+Across the entire panel v10 passed 975 cases and v5 passed 1,081. The
+primary score omits chat and code, so it cannot settle these tradeoffs.
+
+| Retention | Cooled CD2 | v5 | v9 | v10 |
+|---|---:|---:|---:|---:|
+| Raw bits per byte | 0.832888 | 0.841529 | 0.842970 | 0.845023 |
+| Development multiple-choice mean | 55.76% | 56.93% | 57.32% | 56.64% |
+
+V10 raw bits per byte rose 1.46% against cooled CD2, within the 2% limit.
+All four checkpoints used 262,144 raw targets and 32 long documents.
+Four strict decoder graph replays were exact for v10. The maximum
+probability error was 3.70e-6, with no top-choice changes. The comparison
+digest is `2f9def505aa2f286805ca9bcbc478ad6dc698d9072203166b358c187d6691068`.
+
+### Why chat failed
+
+The sole formal failure was the 95% minimum on short status notes. The 128
+prompts share one template with a varying identifier. V10 copied the
+required header every time, wrote one dash bullet instead of two, and
+ended normally. There were two distinct bodies. One appeared 127 times.
+The recorded answers, raw stops and exact scorer agree. There were zero
+formal passes on which to compute duplicate-bullet rates.
+
+The broader chat panel tested several formats. On key-value responses
+v10 passed 26/26 versus 14/26 for v5. Both passed 40/40 numbered lists.
+On bullet requests v10 passed 51/62 versus 53/62. Seven responses had
+one extra line, three were one line short and one had the wrong heading.
+
+Two local checks help interpret this result.
+
+- The final chat selection contains 357,325 assistant turns. Neither
+  stock sentence was present verbatim. There were 4,326 answers with
+  one leading line followed by two distinct dash bullets. This count
+  establishes exposure to the format. It cannot identify the cause.
+- A post hoc CPU diagnostic used eight new pairs of sentences. Each
+  request asked for verbatim copying into two dash bullets, once with a
+  heading and once without. Both checkpoints used the same 16 requests
+  and greedy decoding, capped at 96 tokens. Without a heading v10 met
+  the exact requirements on 7/8 and v5 on 5/8. With a heading v10
+  passed 1/8 and v5 passed 0/8. This small check suggests a broader
+  weakness with combined constraints. It carries no weight in the
+  original score or gate.
+
+### Cost
+
+| Phase | Modal metered | Conservative bound |
+|---|---:|---:|
+| Before the stop | $74.94 | $79.05 |
+| Pilot, diagnostics and CPU verification | $1.19 | $1.73 |
+| Remaining training | $4.09 | $4.33 |
+| Matched development evaluation | $0.51 | $0.80 |
+| Total after the stop | $5.79 | $6.86 |
+| Entire v10 run | $80.73 | $85.91 |
+
+The 23:49 UTC billing read includes trailing training charges and the
+separate verifier app. All 386 verifier sandboxes finished and the final
+container list was empty. The evaluation took 397 seconds. The controller
+reserved $6.42 for training and settled the run at a conservative $4.33.
 
 ## Why run v10
 
@@ -128,7 +215,7 @@ updates, on a 540-second timer, at quarter milestones and at segment ends.
 The budget allows $2 for the transition checks and $8 for the remaining
 training. Price the next call with 20% headroom and a checkpoint margin.
 
-Compare the final model to v5 on the frozen 1,152-case development panel.
+The comparison uses the frozen 1,152-case development panel.
 The primary score averages the math, answerable grounding and tools pass
 rates. Use 10,000 paired group resamples with seed 42. Report all other
 cells, duplicated bullets, exact raw bits per byte and retention. A
@@ -162,7 +249,7 @@ change in gradient norm was 1.13%.
 |---|---:|---:|---:|---:|---:|
 | v5 | 100,675,063 | 32,912 | ~22,236 | ~8,604 | $0.149 |
 | v10 before stop | 80,384,029 | 4,267 | 3,457 | 1,359 | $0.918 |
-| v10 continuation | 29,345,986 | 34,645 | 23,031 | 9,046 | $0.136 |
+| v10 continuation | 29,345,986 | 34,645 | 23,031 | 9,046 | $0.139 |
 
 The v5 rates use its calibration and recorded spend at the campaign rate.
 Overall v10 rates divide committed output by elapsed app time across all
@@ -245,3 +332,42 @@ contract.validate_build(Path(sys.argv[1]), plan, full=True)
 print(plan["exposure"]["scored_tokens"])
 PY
 ```
+
+### Restoring the finished model
+
+The local recovery branch `recovery/aro-sft-v10-trained` at `4dffa26f`
+contains the optimized source, corrected kernel, pilot evidence, both
+training plans, step logs, final milestone, probe reports and checkpoint
+receipts. A clean export reproduced the full audit and CPU model reload.
+The multi-gigabyte weights and corpus stay on the private volume. Access to
+the original volume and the project Python environment is required to
+repeat the download.
+
+From that recovery checkout, run the following in a new directory for
+the saved model. The audit and CPU reload launch no remote compute.
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH=src:.
+dest=$(mktemp -d)
+attempt=v10-fasttrain01
+prefix=posttrain/aro717-cd2-v10-hopper2/attempts/$attempt
+file=checkpoint_step_004260.pt
+.venv/bin/modal volume get aro-runs "$prefix/$file" "$dest/$file"
+.venv/bin/python -B -m tmp.sft10.finish.audit
+.venv/bin/python -B -m tmp.sft10.finish.verify_restore \
+  --attempt "$attempt" --checkpoint "$dest/$file"
+```
+
+The scoring summary, scripts and billing receipts are on the local
+`recovery/aro-sft-v10-final` branch. The private volume holds the
+complete development evidence in
+`posttrain/aro717-cd2-v10-hopper2/evaluations/v10-dev01/`. See
+`tmp/sft10/eval/README.md` on the branch for the frozen scorer and
+offline replay procedure.
+
+The working copy uses `tmp/sft_v10_data/checkpoint_step_004260.pt`.
+For cost comparisons use the provider reports. The `spend_usd` field inside
+the checkpoint reflects training time accounted for by the worker. The
+provider also charges for time outside the optimizer loop.

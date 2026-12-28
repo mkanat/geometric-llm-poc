@@ -1,0 +1,25 @@
+{
+  "bare_panel_sha256": "15ded07969abf26160d5c390f13559f1a50fc1f30dda951a8695b192682ca98f",
+  "bootstrap_resamples": 10000,
+  "control_settlement_sha256": "57581da0bf571749e82c49fa55e96de780eef880c87ee5564a0b930d309bb62c",
+  "controls": {
+    "cooled_cd2": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200",
+    "v4": "9232c813ea4919a8cb4d66b5f0bcb6cad64dfea9f151219fea7f9f171a86fe6a",
+    "v5": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+    "v9": "2483b57da558a816e6e27fefb03db159d70379c3c51201ae23adb36fabf1bba8"
+  },
+  "corpus_sha256": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+  "decoder_calibration_sha256": "5ec1cfc23eb9dcd31aa1555760e5835b1c0e4282ab980286cdbe567d6851f0e8",
+  "panel": "dev",
+  "panel_sha256": "5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac",
+  "precision": "strict_fp32",
+  "probe_panel_sha256": "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0",
+  "readout_gap_version": 2,
+  "retention_inputs_sha256": "bc2e218831d305bb6e5dc84cf712d87fad482243a8c74baed2e85aed31461bc2",
+  "runtime": "2.16.0+cu132-cuda-1",
+  "runtime_sha256": "01a92b4fc867d0498eaa48a990cbafb05797cc64bacfd37219e56cac39f0866c",
+  "schema": "cd2-sft-v10-dev-1",
+  "seed": 42,
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "world_size": 1
+}

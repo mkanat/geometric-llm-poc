@@ -1,0 +1,63 @@
+{
+  "broad": {
+    "bullet-3": {
+      "cases": 21,
+      "v10": 14,
+      "v5": 15
+    },
+    "bullet-4": {
+      "cases": 23,
+      "v10": 22,
+      "v5": 20
+    },
+    "bullet-5": {
+      "cases": 14,
+      "v10": 11,
+      "v5": 14
+    },
+    "bullet-6": {
+      "cases": 4,
+      "v10": 4,
+      "v5": 4
+    },
+    "kv-4": {
+      "cases": 26,
+      "v10": 26,
+      "v5": 14
+    },
+    "numbered-2": {
+      "cases": 16,
+      "v10": 16,
+      "v5": 16
+    },
+    "numbered-3": {
+      "cases": 5,
+      "v10": 5,
+      "v5": 5
+    },
+    "numbered-4": {
+      "cases": 11,
+      "v10": 11,
+      "v5": 11
+    },
+    "numbered-5": {
+      "cases": 8,
+      "v10": 8,
+      "v5": 8
+    }
+  },
+  "bullet_counts": {
+    "1": 128
+  },
+  "correct_headers": 128,
+  "distinct_bodies": 2,
+  "errors": {
+    "bullet-3-4-wrong_line_count": 7,
+    "bullet-4-4-wrong_first_line": 1,
+    "bullet-5-4-wrong_line_count": 3
+  },
+  "most_frequent_count": 127,
+  "template_count": 1,
+  "transcript_sha256": "86f51c2c0bf434c10806794b91238020a19670ff6793c9c278fd74e0e02a8196",
+  "verified": 256
+}

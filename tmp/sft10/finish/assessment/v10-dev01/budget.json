@@ -1,0 +1,13 @@
+{
+  "checkpoint_sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "created_unix": 1798501126.0722992,
+  "eval_attempt": "v10-dev01",
+  "evaluator": "b957dcf0ff75a50c7b3ccbda1d15d1edcfefed247dbc5bf1efb066e2c6cb8cfe",
+  "gpu_microusd": 1267121,
+  "prior_assessment_charged": 0,
+  "reserved_microusd": 2536550,
+  "training_attempt": "v10-fasttrain01",
+  "training_receipt_sha256": "7d5a6e69a819afd0f891170aeb2c9802a499f713e45baac9ffedbe5212b15b8f",
+  "verifiers_microusd": 846670,
+  "worker_limit_seconds": 900
+}

@@ -1,0 +1,69 @@
+{
+  "checkpoint": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+  "results": [
+    {
+      "bullets": 2,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "- The library opens at noon.\n- The reading room is closed."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Kitchen\nWe have enough rice."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Garden\nThe roses need water.\nThe beans are ready."
+    },
+    {
+      "bullets": 1,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Delivery\n- The boxes arrived."
+    },
+    {
+      "bullets": 2,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "- The opening bell rings at six.\n- Admission is free."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Workshop\nMia will bring the drills.\nLeo will bring the paint."
+    },
+    {
+      "bullets": 2,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "- The bridge is open.\n- The bus is late."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Practice moved indoors."
+    }
+  ]
+}

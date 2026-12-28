@@ -60,6 +60,14 @@ def summarize(items, raw):
     phases = {}
     for attempt, (app, phase, cap) in items.items():
         rows = [x for x in raw if x["object_id"] == app]
+        if phase == "evaluation":
+            bill = contract.read_json(HERE / "assessment" / attempt / "bill.json")
+            rows += [
+                x
+                for x in raw
+                if x["object_id"] == bill["verifier_app"]
+                and x["interval_start"].startswith(bill["verifier_hour"])
+            ]
         usd = sum((Decimal(str(r["cost"])) for r in rows), Decimal(0))
         charged = max(usd, Decimal(cap) / 1_000_000)
         entries[attempt] = dict(
@@ -85,8 +93,8 @@ def summarize(items, raw):
     )
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
+def bill_all():
+    """Query Modal once, retaining itemized amounts only for this run."""
     now = datetime.now(UTC)
     raw = json.loads(
         control._cli(
@@ -105,4 +113,9 @@ if __name__ == "__main__":
     result = summarize(apps(), raw)
     result["utc"] = now.isoformat()
     contract.write_once(HERE / f"v10-costs-{int(now.timestamp())}.json", result)
-    print(json.dumps({k: v for k, v in result.items() if k != "attempts"}, indent=2))
+    return {k: v for k, v in result.items() if k != "attempts"}
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    print(json.dumps(bill_all(), indent=2))

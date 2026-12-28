@@ -1,0 +1,69 @@
+{
+  "checkpoint": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "results": [
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- The library opens at noon.\n- The reading room is closed."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- We need eggs.\n- We have enough rice."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- The roses need water.\n- The beans are ready."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "The boxes arrived."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- Doors open at six.\n- Admission is free."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- Mia will bring the drills.\n- Leo will bring the paint."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- The bridge is open.\n- The bus is late."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "- The field is wet.\n- Practice moved indoors."
+    }
+  ]
+}

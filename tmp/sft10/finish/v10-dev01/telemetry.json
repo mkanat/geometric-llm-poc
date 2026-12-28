@@ -1,0 +1,73 @@
+{
+  "applicability": {
+    "embedding_updates": "inapplicable",
+    "inference": "applicable",
+    "memory": "inapplicable",
+    "multi_loss": "inapplicable",
+    "optimization": "inapplicable",
+    "probe": "applicable",
+    "recursive": "inapplicable",
+    "retention": "applicable",
+    "witness": "inapplicable"
+  },
+  "approval_sha256": "8c2272aefb9027d8eab5b23e7111ab88b2623f1ddd6dcd6bea80ae7793c84e8e",
+  "attempt": "v10-dev01",
+  "calibration": "5ec1cfc23eb9dcd31aa1555760e5835b1c0e4282ab980286cdbe567d6851f0e8",
+  "checkpoint_sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "device": "NVIDIA H100 80GB HBM3",
+  "history": [
+    {
+      "details": {
+        "matched_panel_sha256": "5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac",
+        "stage": "dev"
+      },
+      "status": "running",
+      "time": 1798501181.8707285
+    },
+    {
+      "details": {
+        "checking": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0"
+      },
+      "status": "running",
+      "time": 1798501197.3192542
+    },
+    {
+      "details": {
+        "probe_sha256": "34a142965d94f386b5ece86224ee861d5ae893b7ea719a70b1debdbe737ba49a",
+        "qualified": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0"
+      },
+      "status": "running",
+      "time": 1798501227.7316396
+    },
+    {
+      "details": {
+        "cases": 1152,
+        "checkpoint_sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+        "panel_sha256": "5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac",
+        "report_sha256": "f0d85e3d8da1f1daaa5a97e0df698e952da1856d4f8967a4540db42abaf48b6d",
+        "retention_sha256": "d10ce19581e966f5f0cdcfd12d68203cc69f68b1b976d19b76f72746ee28a085"
+      },
+      "status": "running",
+      "time": 1798501543.2026856
+    },
+    {
+      "details": {
+        "assessment_sha256": "0355ea2a97e2ca5852f9c32ee9e0140ad02d097fe625d25353e5550327c44ab4"
+      },
+      "status": "complete",
+      "time": 1798501545.2133236
+    }
+  ],
+  "panel": "dev",
+  "panel_sha256": "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0",
+  "phase": "eval",
+  "precision": "strict_fp32",
+  "probes": {
+    "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0": "34a142965d94f386b5ece86224ee861d5ae893b7ea719a70b1debdbe737ba49a"
+  },
+  "readout_gap_version": 2,
+  "request_sha256": "7596724d84c983742bfee4928f4981b2e03f8265713ecd2d92657d83bf5154f0",
+  "schema": "cd2-eval-1",
+  "status": "complete",
+  "torch": "2.16.0+cu132"
+}

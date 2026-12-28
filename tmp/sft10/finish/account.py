@@ -15,6 +15,7 @@ from aro.train.posttrain_campaign import h100_cost, to_micros
 from aro.train.posttrain_sandbox import SANDBOX_OUTER_TTL_SECONDS
 from aro.train.posttrain_worker import SANDBOX_USD_PER_HOUR
 from tmp.sft10.finish.audit import HERE, ROOT, STATE, audit
+from tmp.sft10.finish.spend import bill_all
 from tmp.sft10.train import contract, control
 
 EVAL_SHA = "b957dcf0ff75a50c7b3ccbda1d15d1edcfefed247dbc5bf1efb066e2c6cb8cfe"
@@ -138,7 +139,43 @@ def settle_eval(attempt):
     rows, metered = obs(app, t0, now)
     result = EVAL / "dispatches" / attempt / "result.json"
     rr = contract.read_json(result) if result.is_file() else {}
-    workers = max(stats["sandboxes"]["total"], rr.get("sandbox_calls", 0))
+    # The isolated code verifiers use a separate, shared Modal app. Compare
+    # the exact assessment window with its hourly billing window before joining.
+    verifier_app = "ap-XYF5XOULxsCZA97bXfvZ80"
+    hour = datetime.fromtimestamp(t0, UTC).replace(minute=0, second=0, microsecond=0)
+    assert t1 < hour.timestamp() + 3600
+
+    def counts(since):
+        return json.loads(
+            control._cli(
+                "app",
+                "stats",
+                verifier_app,
+                "--since",
+                control._utc_arg(since),
+                "--until",
+                control._utc_arg(now),
+                "--json",
+            )
+        )["sandboxes"]
+
+    scoped, entire = counts(t0 - 2), counts(hour.timestamp())
+    assert scoped["live"] == 0
+    workers = max(
+        scoped["total"], stats["sandboxes"]["total"], rr.get("sandbox_calls", 0)
+    )
+    hour_prefix = hour.strftime("%Y-%m-%dT%H:")
+    assert scoped == entire and rr.get("sandbox_calls", 0) <= scoped[
+        "total"
+    ] <= 2 * rr.get("sandbox_calls", 642)
+    verifier_rows = [
+        x
+        for x in control._bill(verifier_app, t0, now)
+        if x["interval_start"].startswith(hour_prefix)
+    ]
+    metered += math.ceil(
+        sum((Decimal(str(r["cost"])) for r in verifier_rows), Decimal()) * 1000000
+    )
     cpu = to_micros(
         max(
             workers * SANDBOX_OUTER_TTL_SECONDS * SANDBOX_USD_PER_HOUR / 3600,
@@ -147,7 +184,14 @@ def settle_eval(attempt):
     )
     bound = h100_cost(elapsed + 32, 1) * max(1, qty) + cpu
     charge = max(bound, metered)
-    evidence = dict(stats=stats, billing=rows, teardown=teardown)
+    evidence = dict(
+        stats=stats,
+        billing=rows,
+        teardown=teardown,
+        verifiers=dict(
+            app=verifier_app, counts=scoped, hour_counts=entire, billing=verifier_rows
+        ),
+    )
     from aro.data.benchmark_registry import stable_json_sha256
 
     sha = stable_json_sha256(evidence)
@@ -156,6 +200,8 @@ def settle_eval(attempt):
         app_id=app,
         attempt=attempt,
         sandbox_count=workers,
+        verifier_app=verifier_app,
+        verifier_hour=hour_prefix,
         app_elapsed_seconds=elapsed,
         allocations=qty,
         observed_provider_microusd=metered,
@@ -165,69 +211,6 @@ def settle_eval(attempt):
     contract.write_once(home / "bill.json", summary)
     assert charge <= expected["reserved_microusd"]
     return summary
-
-
-def bill_all():
-    entries = {}
-    for q, s in control.history(STATE):
-        if s is not None:
-            entries[s["app_id"]] = (
-                q["attempt"],
-                q["created_unix"],
-                s["charged_microusd"],
-            )
-    for f in prior_evals():
-        if (f.parent / "bill.json").exists():
-            r = contract.read_json(f.parent / "bill.json")
-            entries[r["app_id"]] = (
-                r["attempt"],
-                contract.read_json(f)["created_unix"],
-                r["charged_microusd"],
-            )
-    since = min(x[1] for x in entries.values()) - 120
-    end = time.time() + 2
-    day0 = datetime.fromtimestamp(since, UTC).date()
-    day1 = datetime.fromtimestamp(end, UTC).date() + control.timedelta(days=1)
-    raw = json.loads(
-        control._cli(
-            "billing",
-            "report",
-            "--start",
-            day0.isoformat(),
-            "--end",
-            day1.isoformat(),
-            "--resolution",
-            "h",
-            "--show-resources",
-            "--json",
-        )
-    )
-    actual = {}
-    for app, (attempt, start, bound) in entries.items():
-        rows = [r for r in raw if r["object_id"] == app]
-        total = sum((Decimal(str(r["cost"])) for r in rows), Decimal("0"))
-        actual[attempt] = dict(
-            app=app, reported=str(total), controller=bound / 1e6, rows=rows
-        )
-    complete = all(
-        any(x["resource"] == "H100" for x in r["rows"])
-        for at, r in actual.items()
-        if "publish" not in at
-    )
-    report = dict(
-        utc=time.time(),
-        attempts=actual,
-        reported=str(sum(Decimal(x["reported"]) for x in actual.values())),
-        controller=sum(v[2] for v in entries.values()) / 1e6,
-        all_gpu_apps_listed=complete,
-        above_bound=[
-            k
-            for k, v in actual.items()
-            if Decimal(v["reported"]) > Decimal(str(v["controller"]))
-        ],
-    )
-    contract.write_once(HERE / f"metered-{int(report['utc'])}.json", report)
-    return {k: v for k, v in report.items() if k != "attempts"}
 
 
 if __name__ == "__main__":

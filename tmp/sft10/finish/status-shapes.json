@@ -1,0 +1,29 @@
+{
+  "counts": {
+    "actions": 357325,
+    "leading_line_and_two_distinct_dash_lines": 4326,
+    "rows": 315716,
+    "targets": 27374076,
+    "verbatim_phrase_0": 0,
+    "verbatim_phrase_1": 0
+  },
+  "dash_bullets_after_single_line": {
+    "1": 466,
+    "10": 18,
+    "11": 3,
+    "12": 2,
+    "13": 1,
+    "15": 1,
+    "16": 1,
+    "2": 4326,
+    "20": 2,
+    "3": 4717,
+    "30": 1,
+    "4": 4814,
+    "5": 3172,
+    "6": 11,
+    "7": 4,
+    "8": 11,
+    "9": 1
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "assessment_request_sha256": "c692f360af98dfa5c50ca9425eece8e9e3914dd1e3891a2457a91a72a2a1243d",
+  "assessment_sha256": "0355ea2a97e2ca5852f9c32ee9e0140ad02d097fe625d25353e5550327c44ab4",
+  "chat_transcripts_sha256": "86f51c2c0bf434c10806794b91238020a19670ff6793c9c278fd74e0e02a8196",
+  "checkpoint_sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "comparison_sha256": "2f9def505aa2f286805ca9bcbc478ad6dc698d9072203166b358c187d6691068",
+  "completed_unix": 1798501547.164116,
+  "eval_attempt": "v10-dev01",
+  "panel_sha256": "5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac",
+  "probe_sha256": "34a142965d94f386b5ece86224ee861d5ae893b7ea719a70b1debdbe737ba49a",
+  "protocol_sha256": "8c2272aefb9027d8eab5b23e7111ab88b2623f1ddd6dcd6bea80ae7793c84e8e",
+  "request_file_sha256": "a168685c45411dee665c576a5ac79901162b3f64130187b8f6e5d02ba4a65f2b",
+  "request_sha256": "5715c9e686ff82cb1c6f87dd005599fdd89e63c4f6c058702c1117458cd44571",
+  "retention_sha256": "d10ce19581e966f5f0cdcfd12d68203cc69f68b1b976d19b76f72746ee28a085",
+  "sandbox_calls": 386,
+  "sandbox_estimated_usd": 0.009928,
+  "sandbox_wall_s": 451.6723566200001,
+  "schema": "cd2-sft-v10-dev-1",
+  "scored_cases": 1152,
+  "status": "complete",
+  "telemetry_sha256": "42acc7fd404c14641349fb305dd810e0b8e345a5feae9f061dc074a28ad2333e"
+}

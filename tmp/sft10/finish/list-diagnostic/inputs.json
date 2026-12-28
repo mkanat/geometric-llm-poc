@@ -1,0 +1,118 @@
+{
+  "limit": 96,
+  "pairs": [
+    {
+      "header": false,
+      "left": "The library opens at noon.",
+      "prompt": "Copy the two sentences below into exactly two bullet points. Use one sentence per bullet and begin each with \"- \". Do not include a heading. Keep the original order. Add nothing else.\n\nThe library opens at noon.\nThe reading room is closed.",
+      "right": "The reading room is closed.",
+      "topic": "Library"
+    },
+    {
+      "header": false,
+      "left": "We need eggs.",
+      "prompt": "Make a list of exactly two items from these sentences. Start each line with \"- \" and keep the words and punctuation unchanged. Do not include a heading. Keep the original order. Add nothing else.\n\nWe need eggs.\nWe have enough rice.",
+      "right": "We have enough rice.",
+      "topic": "Kitchen"
+    },
+    {
+      "header": false,
+      "left": "The roses need water.",
+      "prompt": "Please turn these sentences into two separate bullets, preserving the text exactly. Use \"- \" to mark both bullets. Do not include a heading. Keep the original order. Add nothing else.\n\nThe roses need water.\nThe beans are ready.",
+      "right": "The beans are ready.",
+      "topic": "Garden"
+    },
+    {
+      "header": false,
+      "left": "The boxes arrived.",
+      "prompt": "Format the following as a two-item list. Copy one sentence per line and prefix each with \"- \". Do not include a heading. Keep the original order. Add nothing else.\n\nThe boxes arrived.\nOne lid is missing.",
+      "right": "One lid is missing.",
+      "topic": "Delivery"
+    },
+    {
+      "header": false,
+      "left": "Doors open at six.",
+      "prompt": "Copy the two sentences below into exactly two bullet points. Use one sentence per bullet and begin each with \"- \". Do not include a heading. Keep the original order. Add nothing else.\n\nDoors open at six.\nAdmission is free.",
+      "right": "Admission is free.",
+      "topic": "Concert"
+    },
+    {
+      "header": false,
+      "left": "Mia will bring the drills.",
+      "prompt": "Make a list of exactly two items from these sentences. Start each line with \"- \" and keep the words and punctuation unchanged. Do not include a heading. Keep the original order. Add nothing else.\n\nMia will bring the drills.\nLeo will bring the paint.",
+      "right": "Leo will bring the paint.",
+      "topic": "Workshop"
+    },
+    {
+      "header": false,
+      "left": "The bridge is open.",
+      "prompt": "Please turn these sentences into two separate bullets, preserving the text exactly. Use \"- \" to mark both bullets. Do not include a heading. Keep the original order. Add nothing else.\n\nThe bridge is open.\nThe bus is late.",
+      "right": "The bus is late.",
+      "topic": "Commute"
+    },
+    {
+      "header": false,
+      "left": "The field is wet.",
+      "prompt": "Format the following as a two-item list. Copy one sentence per line and prefix each with \"- \". Do not include a heading. Keep the original order. Add nothing else.\n\nThe field is wet.\nPractice moved indoors.",
+      "right": "Practice moved indoors.",
+      "topic": "Practice"
+    },
+    {
+      "header": true,
+      "left": "The library opens at noon.",
+      "prompt": "Copy the two sentences below into exactly two bullet points. Use one sentence per bullet and begin each with \"- \". Put the title `Library` alone on the line before the bullets. Keep the original order. Add nothing else.\n\nThe library opens at noon.\nThe reading room is closed.",
+      "right": "The reading room is closed.",
+      "topic": "Library"
+    },
+    {
+      "header": true,
+      "left": "We need eggs.",
+      "prompt": "Make a list of exactly two items from these sentences. Start each line with \"- \" and keep the words and punctuation unchanged. Start with a single line that says `Kitchen`, then give the list. Keep the original order. Add nothing else.\n\nWe need eggs.\nWe have enough rice.",
+      "right": "We have enough rice.",
+      "topic": "Kitchen"
+    },
+    {
+      "header": true,
+      "left": "The roses need water.",
+      "prompt": "Please turn these sentences into two separate bullets, preserving the text exactly. Use \"- \" to mark both bullets. Put the title `Garden` alone on the line before the bullets. Keep the original order. Add nothing else.\n\nThe roses need water.\nThe beans are ready.",
+      "right": "The beans are ready.",
+      "topic": "Garden"
+    },
+    {
+      "header": true,
+      "left": "The boxes arrived.",
+      "prompt": "Format the following as a two-item list. Copy one sentence per line and prefix each with \"- \". Start with a single line that says `Delivery`, then give the list. Keep the original order. Add nothing else.\n\nThe boxes arrived.\nOne lid is missing.",
+      "right": "One lid is missing.",
+      "topic": "Delivery"
+    },
+    {
+      "header": true,
+      "left": "Doors open at six.",
+      "prompt": "Copy the two sentences below into exactly two bullet points. Use one sentence per bullet and begin each with \"- \". Put the title `Concert` alone on the line before the bullets. Keep the original order. Add nothing else.\n\nDoors open at six.\nAdmission is free.",
+      "right": "Admission is free.",
+      "topic": "Concert"
+    },
+    {
+      "header": true,
+      "left": "Mia will bring the drills.",
+      "prompt": "Make a list of exactly two items from these sentences. Start each line with \"- \" and keep the words and punctuation unchanged. Start with a single line that says `Workshop`, then give the list. Keep the original order. Add nothing else.\n\nMia will bring the drills.\nLeo will bring the paint.",
+      "right": "Leo will bring the paint.",
+      "topic": "Workshop"
+    },
+    {
+      "header": true,
+      "left": "The bridge is open.",
+      "prompt": "Please turn these sentences into two separate bullets, preserving the text exactly. Use \"- \" to mark both bullets. Put the title `Commute` alone on the line before the bullets. Keep the original order. Add nothing else.\n\nThe bridge is open.\nThe bus is late.",
+      "right": "The bus is late.",
+      "topic": "Commute"
+    },
+    {
+      "header": true,
+      "left": "The field is wet.",
+      "prompt": "Format the following as a two-item list. Copy one sentence per line and prefix each with \"- \". Start with a single line that says `Practice`, then give the list. Keep the original order. Add nothing else.\n\nThe field is wet.\nPractice moved indoors.",
+      "right": "Practice moved indoors.",
+      "topic": "Practice"
+    }
+  ],
+  "script": "16d944c28bf6070541ed36e61f5f16f6d71430b596abea0e62a6eb89dfc9dac3"
+}

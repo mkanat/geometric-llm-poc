@@ -2,7 +2,7 @@
 
 **Start with Standard at 2K.** Use the 7B checkpoint to qualify the infrastructure while pretraining runs. Restart SFT from the cooled 21B weights. If 8K is a release requirement, take the Max branch **before SFT**, retaining the unextended checkpoint as a control. Promote the best passing stage, even if that is SFT.
 
-**CD2 v10 SFT is complete.** See the [v10 trial](../../configs/posttrain/SFT_V10.md) for the final checkpoint, throughput and evaluation. The private run finished step 4,260 with 109,730,015 scored tokens. The [preference configuration](../../configs/posttrain/campaign_pref.json) still names v5. Neither checkpoint has public release approval.
+**CD2 v10 SFT is complete.** The [matched v10 development comparison](../../configs/posttrain/SFT_V10.md#development-decision) improved the primary score from 89.32% to 93.23%. V10 missed the chat gate by producing one bullet on every two-bullet status request. It also regressed on broad code. The [preference configuration](../../configs/posttrain/campaign_pref.json) still names v5. Neither checkpoint has public release approval.
 
 The original implementation plan below was written against `92be322`. Its commands are proposed interfaces and its prices are estimates.
 

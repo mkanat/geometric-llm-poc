@@ -1,0 +1,12 @@
+{
+  "allocations": 1,
+  "app_elapsed_seconds": 397.0,
+  "app_id": "ap-jyn09JsrOJEgUbh6A40gyz",
+  "attempt": "v10-dev01",
+  "charged_microusd": 803615,
+  "observed_provider_microusd": 444918,
+  "provider_sha256": "ca13142fdb37513f833aac451c6b284885d403286145bf59392b7620ec81f619",
+  "sandbox_count": 386,
+  "verifier_app": "ap-XYF5XOULxsCZA97bXfvZ80",
+  "verifier_hour": "2026-12-28T23:"
+}

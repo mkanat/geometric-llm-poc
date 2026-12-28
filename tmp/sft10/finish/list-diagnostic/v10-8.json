@@ -1,0 +1,69 @@
+{
+  "checkpoint": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "results": [
+    {
+      "bullets": 2,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "- The library opens at noon.\n- The reading room is closed."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Kitchen\nWe need eggs."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Garden\nThe roses need water.\nThe beans are ready."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Delivery\nThe boxes arrived."
+    },
+    {
+      "bullets": 2,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "- The concert starts at six.\n- The venue is ready for the concert."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Workshop\nMia will bring the drills."
+    },
+    {
+      "bullets": 2,
+      "distinct": true,
+      "exact": true,
+      "shape": true,
+      "stop": "im_end",
+      "text": "Commute\n- The bridge is open.\n- The bus is late."
+    },
+    {
+      "bullets": 0,
+      "distinct": false,
+      "exact": false,
+      "shape": false,
+      "stop": "im_end",
+      "text": "Practice moved indoors.\nThe field is wet."
+    }
+  ]
+}

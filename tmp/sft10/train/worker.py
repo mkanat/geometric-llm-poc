@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import tempfile
@@ -77,7 +78,9 @@ from tmp.sft10.train.receipts import (
     completion,
     replay_reference,
     step_rows,
+    throughput_record,
     validate_boundary,
+    verified_pilot,
     verify_request,
 )
 
@@ -243,6 +246,8 @@ def _qualification(root: Path, plan: Record, request: Record) -> Record | None:
     ref = request["qualification"]
     if ref is None:
         return None
+    if "pilot" in plan:
+        return verified_pilot(plan)
     path = root / attempt_relpath(ref["attempt"]) / "qualification.json"
     evidence = read_json(path, expected_sha256=ref["sha256"])
     if (
@@ -334,8 +339,30 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
                         step_rows(training_log, tolerate_torn_tail=False), expected
                     )
 
+            # Include real data loading, gradient reduction, optimizer and logging.
+            # Exclude only first-call compilation. Do not train past the fourth
+            # update unless all ranks sustain the agreed warm throughput.
+            warm_start = 0.0
+            check_transition = "pilot" in plan and request["resume"] == SOURCE
+
             def batch(step: int, rank: int) -> list[object]:
-                # Gate the fifth production update on numerical replay of this release's trial.
+                nonlocal warm_start
+                if check_transition and step == SOURCE["step"] + 1:
+                    torch.cuda.synchronize(dev)
+                    warm_start = time.perf_counter()
+                if check_transition and step == SOURCE["step"] + 4:
+                    torch.cuda.synchronize(dev)
+                    times = all_gather_objects(time.perf_counter() - warm_start, ctx)
+                    if ctx.is_primary:
+                        record = throughput_record(
+                            qualification, step_rows(training_log), times
+                        )
+                        write_once(attempt / "throughput.json", record)
+                        print(
+                            "V10 distributed throughput", json.dumps(record), flush=True
+                        )
+                    barrier(ctx)
+                # Gate subsequent recoveries on exact same-runtime replay.
                 if reference and step == reference[-1]["step"]:
                     check_replay(step)
                     barrier(ctx)
@@ -409,6 +436,7 @@ def train(request: Record, *, data_root: Path, runs_root: Path) -> Record | None
                 )
                 if (
                     qualification is not None
+                    and "numerics_by_rank" in qualification
                     and rank_numerics != qualification["numerics_by_rank"]
                 ):
                     fail(

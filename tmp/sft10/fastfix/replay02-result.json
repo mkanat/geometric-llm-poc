@@ -1,0 +1,626 @@
+{
+  "app": "ap-Uzh37sov76Ej8WllL6xlRS",
+  "rows": [
+    {
+      "elapsed": 29.075918043999998,
+      "execution": "hopper-bf16-fp8off-mb16384-long8192-selected-gap2-adamw-v4",
+      "step": 3120,
+      "tag": "loaded",
+      "tokens": 80384029
+    },
+    {
+      "elapsed": 71.99182845799999,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "nparams": 623,
+      "tag": "compiled"
+    },
+    {
+      "deltas": [
+        [
+          3,
+          0.10668528079986572,
+          2.9090912342071533
+        ]
+      ],
+      "elapsed": 72.22212434,
+      "kernel": "launch_flash_alg_attn_bwd",
+      "tag": "nonrepeatable"
+    },
+    {
+      "calls": {
+        "launch_anchor_project_uv_bwd": 22,
+        "launch_channel_proj_bwd": 1,
+        "launch_combine_spatial_out_bwd": 22,
+        "launch_flash_alg_attn_bwd": 22,
+        "launch_geom_equiv_block_bwd": 22,
+        "launch_rational_swiglu_packed": 44,
+        "launch_segment_scan": 134
+      },
+      "elapsed": 72.43601433200001,
+      "tag": "first"
+    },
+    {
+      "deltas": [
+        [
+          3,
+          0.004246794618666172,
+          2.91066312789917
+        ]
+      ],
+      "elapsed": 72.681552667,
+      "kernel": "launch_flash_alg_attn_bwd",
+      "tag": "nonrepeatable"
+    },
+    {
+      "data": [],
+      "elapsed": 72.886014193,
+      "tag": "comparison"
+    },
+    {
+      "changed": 586,
+      "elapsed": 72.915379831,
+      "last": [
+        [
+          "token_emb",
+          0.13908204436302185,
+          54.631492614746094
+        ],
+        [
+          "log_gamma",
+          0.0,
+          15.732688903808594
+        ],
+        [
+          "init_s.weight",
+          1.5203953981399536,
+          145.76919555664062
+        ],
+        [
+          "layers.21.attn.w_role_pairs",
+          0.0,
+          3.9279701709747314
+        ],
+        [
+          "layers.21.attn.w_proj",
+          0.0,
+          187.57798767089844
+        ],
+        [
+          "layers.21.attn.w_v",
+          0.0,
+          130.04800415039062
+        ],
+        [
+          "layers.21.attn.w_out",
+          0.0,
+          140.1953582763672
+        ],
+        [
+          "layers.21.attn.res_alpha_vec",
+          0.0,
+          20.465225219726562
+        ],
+        [
+          "layers.21.attn.log_gamma_time",
+          0.0,
+          4.457798957824707
+        ],
+        [
+          "layers.21.attn.time_ruler_tau_raw",
+          0.0,
+          1.2454957962036133
+        ],
+        [
+          "layers.21.attn.radial_kernel.beta_raw",
+          0.0,
+          14.3959379196167
+        ],
+        [
+          "layers.21.attn.scalar_branch.log_lambda_s",
+          0.0,
+          36.218048095703125
+        ],
+        [
+          "layers.21.attn.scalar_branch.res_alpha_s",
+          0.0,
+          5.199122428894043
+        ],
+        [
+          "layers.21.attn.scalar_branch.s_norm.weight",
+          0.770125150680542,
+          33.01795959472656
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_q.weight",
+          1.1634937524795532,
+          31.723827362060547
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_k.weight",
+          0.0,
+          51.16950607299805
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_v.weight",
+          0.0,
+          18.784652709960938
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_out.weight",
+          0.0,
+          21.49814796447754
+        ],
+        [
+          "layers.21.geom_ffn.w1",
+          0.0,
+          140.37608337402344
+        ],
+        [
+          "layers.21.geom_ffn.w2",
+          0.0,
+          166.15200805664062
+        ],
+        [
+          "layers.21.geom_ffn.w3",
+          0.0,
+          33.7076530456543
+        ],
+        [
+          "layers.21.geom_ffn.g1_w",
+          0.0,
+          0.25641700625419617
+        ],
+        [
+          "layers.21.geom_ffn.g1_b",
+          0.0,
+          1.0209325551986694
+        ],
+        [
+          "layers.21.geom_ffn.g2_w",
+          0.0,
+          0.6327464580535889
+        ],
+        [
+          "layers.21.geom_ffn.res_alpha_vec",
+          0.0,
+          26.80573081970215
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.res_alpha_s",
+          0.0,
+          0.43669915199279785
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_norm.weight",
+          0.0,
+          75.3160171508789
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_to_gates.weight",
+          0.0,
+          32.87517547607422
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.inv_proj.weight",
+          0.0,
+          80.34658813476562
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w12.weight",
+          0.0,
+          124.66854858398438
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w3.weight",
+          0.0,
+          95.13211822509766
+        ],
+        [
+          "readout.w_loc",
+          0.0,
+          247.25
+        ],
+        [
+          "readout.scalar_branch.s_norm.weight",
+          0.0,
+          27.604488372802734
+        ],
+        [
+          "readout.scalar_branch.s_gate.weight",
+          0.0,
+          9.878902435302734
+        ],
+        [
+          "readout.scalar_branch.s_to_coords.weight",
+          0.0,
+          202.50759887695312
+        ]
+      ],
+      "tag": "repeat_compiled"
+    },
+    {
+      "changed": 586,
+      "elapsed": 73.318431627,
+      "last": [
+        [
+          "token_emb",
+          0.13827787339687347,
+          54.631492614746094
+        ],
+        [
+          "log_gamma",
+          0.0,
+          15.732688903808594
+        ],
+        [
+          "init_s.weight",
+          1.4873660802841187,
+          145.76919555664062
+        ],
+        [
+          "layers.21.attn.w_role_pairs",
+          0.0,
+          3.9279701709747314
+        ],
+        [
+          "layers.21.attn.w_proj",
+          0.0,
+          187.57798767089844
+        ],
+        [
+          "layers.21.attn.w_v",
+          0.0,
+          130.04800415039062
+        ],
+        [
+          "layers.21.attn.w_out",
+          0.0,
+          140.1953582763672
+        ],
+        [
+          "layers.21.attn.res_alpha_vec",
+          0.0,
+          20.465225219726562
+        ],
+        [
+          "layers.21.attn.log_gamma_time",
+          0.0,
+          4.457798957824707
+        ],
+        [
+          "layers.21.attn.time_ruler_tau_raw",
+          0.0,
+          1.2454957962036133
+        ],
+        [
+          "layers.21.attn.radial_kernel.beta_raw",
+          0.0,
+          14.3959379196167
+        ],
+        [
+          "layers.21.attn.scalar_branch.log_lambda_s",
+          0.0,
+          36.218048095703125
+        ],
+        [
+          "layers.21.attn.scalar_branch.res_alpha_s",
+          0.0,
+          5.199122428894043
+        ],
+        [
+          "layers.21.attn.scalar_branch.s_norm.weight",
+          0.7701613903045654,
+          33.01795959472656
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_q.weight",
+          1.1635059118270874,
+          31.723827362060547
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_k.weight",
+          0.0,
+          51.16950607299805
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_v.weight",
+          0.0,
+          18.784652709960938
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_out.weight",
+          0.0,
+          21.49814796447754
+        ],
+        [
+          "layers.21.geom_ffn.w1",
+          0.0,
+          140.37608337402344
+        ],
+        [
+          "layers.21.geom_ffn.w2",
+          0.0,
+          166.15200805664062
+        ],
+        [
+          "layers.21.geom_ffn.w3",
+          0.0,
+          33.7076530456543
+        ],
+        [
+          "layers.21.geom_ffn.g1_w",
+          0.0,
+          0.25641700625419617
+        ],
+        [
+          "layers.21.geom_ffn.g1_b",
+          0.0,
+          1.0209325551986694
+        ],
+        [
+          "layers.21.geom_ffn.g2_w",
+          0.0,
+          0.6327464580535889
+        ],
+        [
+          "layers.21.geom_ffn.res_alpha_vec",
+          0.0,
+          26.80573081970215
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.res_alpha_s",
+          0.0,
+          0.43669915199279785
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_norm.weight",
+          0.0,
+          75.3160171508789
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_to_gates.weight",
+          0.0,
+          32.87517547607422
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.inv_proj.weight",
+          0.0,
+          80.34658813476562
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w12.weight",
+          0.0,
+          124.66854858398438
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w3.weight",
+          0.0,
+          95.13211822509766
+        ],
+        [
+          "readout.w_loc",
+          0.0,
+          247.25
+        ],
+        [
+          "readout.scalar_branch.s_norm.weight",
+          0.0,
+          27.604488372802734
+        ],
+        [
+          "readout.scalar_branch.s_gate.weight",
+          0.0,
+          9.878902435302734
+        ],
+        [
+          "readout.scalar_branch.s_to_coords.weight",
+          0.0,
+          202.50759887695312
+        ]
+      ],
+      "tag": "new_graph"
+    },
+    {
+      "changed": 586,
+      "elapsed": 73.90511817500001,
+      "last": [
+        [
+          "token_emb",
+          0.11650023609399796,
+          37.65016555786133
+        ],
+        [
+          "log_gamma",
+          0.0,
+          8.277070045471191
+        ],
+        [
+          "init_s.weight",
+          1.3855910301208496,
+          92.25023651123047
+        ],
+        [
+          "layers.21.attn.w_role_pairs",
+          0.0,
+          3.81022047996521
+        ],
+        [
+          "layers.21.attn.w_proj",
+          0.0,
+          141.62255859375
+        ],
+        [
+          "layers.21.attn.w_v",
+          0.0,
+          87.29419708251953
+        ],
+        [
+          "layers.21.attn.w_out",
+          0.0,
+          70.76802062988281
+        ],
+        [
+          "layers.21.attn.res_alpha_vec",
+          0.0,
+          13.946834564208984
+        ],
+        [
+          "layers.21.attn.log_gamma_time",
+          0.0,
+          4.565521717071533
+        ],
+        [
+          "layers.21.attn.time_ruler_tau_raw",
+          0.0,
+          1.3242782354354858
+        ],
+        [
+          "layers.21.attn.radial_kernel.beta_raw",
+          0.0,
+          12.856592178344727
+        ],
+        [
+          "layers.21.attn.scalar_branch.log_lambda_s",
+          0.0,
+          29.20606803894043
+        ],
+        [
+          "layers.21.attn.scalar_branch.res_alpha_s",
+          0.0,
+          2.9876999855041504
+        ],
+        [
+          "layers.21.attn.scalar_branch.s_norm.weight",
+          0.15728244185447693,
+          23.810041427612305
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_q.weight",
+          0.18803773820400238,
+          24.486371994018555
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_k.weight",
+          0.0,
+          37.62736129760742
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_v.weight",
+          0.0,
+          12.068414688110352
+        ],
+        [
+          "layers.21.attn.scalar_branch.w_s_out.weight",
+          0.0,
+          13.184521675109863
+        ],
+        [
+          "layers.21.geom_ffn.w1",
+          0.0,
+          62.50140380859375
+        ],
+        [
+          "layers.21.geom_ffn.w2",
+          0.0,
+          115.2287826538086
+        ],
+        [
+          "layers.21.geom_ffn.w3",
+          0.0,
+          20.150936126708984
+        ],
+        [
+          "layers.21.geom_ffn.g1_w",
+          0.0,
+          0.16712027788162231
+        ],
+        [
+          "layers.21.geom_ffn.g1_b",
+          0.0,
+          0.7897869348526001
+        ],
+        [
+          "layers.21.geom_ffn.g2_w",
+          0.0,
+          0.5065299272537231
+        ],
+        [
+          "layers.21.geom_ffn.res_alpha_vec",
+          0.0,
+          21.107444763183594
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.res_alpha_s",
+          0.0,
+          1.9139668941497803
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_norm.weight",
+          0.0,
+          45.25741958618164
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_to_gates.weight",
+          0.0,
+          25.5958194732666
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.inv_proj.weight",
+          0.0,
+          46.97040939331055
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w12.weight",
+          0.0,
+          76.22213745117188
+        ],
+        [
+          "layers.21.geom_ffn.scalar_branch.s_w3.weight",
+          0.0,
+          60.10704803466797
+        ],
+        [
+          "readout.w_loc",
+          0.0,
+          153.29872131347656
+        ],
+        [
+          "readout.scalar_branch.s_norm.weight",
+          0.0,
+          18.175846099853516
+        ],
+        [
+          "readout.scalar_branch.s_gate.weight",
+          0.0,
+          5.011245250701904
+        ],
+        [
+          "readout.scalar_branch.s_to_coords.weight",
+          0.0,
+          130.57923889160156
+        ]
+      ],
+      "tag": "eager"
+    },
+    {
+      "elapsed": 73.90856873499999,
+      "tag": "done"
+    }
+  ],
+  "utc": 1798499675.631919
+}

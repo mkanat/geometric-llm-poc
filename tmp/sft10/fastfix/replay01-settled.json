@@ -1,0 +1,93 @@
+{
+  "billing": [
+    {
+      "cost": "0.10725010",
+      "description": "aro-v10-replay01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+      "resource": "H100"
+    },
+    {
+      "cost": "0.00473000",
+      "description": "aro-v10-replay01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+      "resource": "CPU"
+    },
+    {
+      "cost": "0.00640001",
+      "description": "aro-v10-replay01",
+      "environment": "main",
+      "interval_start": "2026-12-28T23:00:00",
+      "object_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+      "resource": "Memory"
+    }
+  ],
+  "stats": {
+    "app_id": "ap-ujVFBzFab9YisdLV6t7o8B",
+    "deployment_count": null,
+    "functions": {
+      "by_name": {
+        "probe": {
+          "counts": {
+            "calls": {
+              "failed": 0,
+              "succeeded": 1,
+              "total": 1
+            },
+            "containers": {
+              "errors": 1,
+              "total": 1
+            }
+          },
+          "object_id": "fu-8R2ahPJfXDLN3VptJREnxF"
+        }
+      },
+      "total": {
+        "calls": {
+          "failed": 0,
+          "succeeded": 1,
+          "total": 1
+        },
+        "containers": {
+          "errors": 1,
+          "total": 1
+        }
+      }
+    },
+    "lifecycle": {
+      "created_at": "2026-12-28 18:10:03-05:00",
+      "created_by": "avatraxiom",
+      "deployed_at": null,
+      "deployed_by": null,
+      "state": "stopped",
+      "stopped_at": "2026-12-28 18:11:48-05:00",
+      "stopped_by": null,
+      "version": null
+    },
+    "sandboxes": {
+      "finished": 0,
+      "live": 0,
+      "total": 0
+    },
+    "servers": {
+      "by_name": {},
+      "total": {
+        "containers": {
+          "errors": 0,
+          "total": 0
+        },
+        "requests": {
+          "failed": 0,
+          "ok": 0,
+          "total": 0
+        }
+      }
+    },
+    "since": "2026-12-28T22:11:59.650420+00:00",
+    "until": "2026-12-28T23:11:59.650420+00:00"
+  },
+  "teardown": []
+}

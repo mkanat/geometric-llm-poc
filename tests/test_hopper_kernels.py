@@ -1845,3 +1845,32 @@ def test_compiled_packed_qkv_cuda_graph_optimizer_update_parity() -> None:  # no
                 ws = layer.attn.scalar_branch.projection_weights()
                 assert ws[0].untyped_storage().data_ptr() == ws[1].untyped_storage().data_ptr()
                 assert ws[1].untyped_storage().data_ptr() == ws[2].untyped_storage().data_ptr()
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+@pytest.mark.parametrize("width", [96, 128])
+def test_packed_scalar_query_gradient_exact_on_replay(width: int) -> None:
+    """Use exact integer dots and changing document starts to expose pipelined query corruption."""
+    seed_all(1234)
+    batch, heads, length = 4, 6, 2048
+    dev = torch.device("cuda")
+    i = torch.arange(length, device=dev)
+    first = torch.where((i[None, :] + 7 * torch.arange(batch, device=dev)[:, None]) % 257 == 0, i[None, :], 0)
+    starts = first.cummax(1).values.contiguous()
+
+    def small(*shape: int) -> Tensor:
+        return torch.randint(-2, 3, shape, device=dev, dtype=torch.int32).bfloat16()
+
+    query = small(batch, heads, length, width)
+    key = small(*query.shape)
+    weights = small(batch, heads, length, length)
+    _ = weights.masked_fill_((i > i[:, None]) | (i < starts[:, None, :, None]), 0)
+    # Each term is a small integer so both these FP32 reductions and BF16-input
+    # tensor core reductions have exact FP32 results, independent of summation order.
+    w = weights.float()
+    expected = 2 * (w.sum(dim=-1, keepdim=True) * query.float() - w @ key.float())
+    z = torch.ones((batch, heads, length), device=dev)
+    for _ in range(12):
+        actual = torch.empty_like(expected)
+        _triton_ops._hopper_apply(weights, query, key, z, actual, starts, distance=True)  # pyright: ignore[reportPrivateUsage]
+        assert torch.equal(actual, expected)

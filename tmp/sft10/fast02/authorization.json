@@ -1,0 +1,8 @@
+{
+  "campaign_cap_microusd": 8100000,
+  "controller_id": "eec9e1466c914067a521c7bbd0ac6474",
+  "external_microusd": 0,
+  "plan_file_sha256": "b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12",
+  "schema": "aro-cd2-v10-sft-1",
+  "sft_cap_microusd": 8100000
+}

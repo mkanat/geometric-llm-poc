@@ -799,3 +799,41 @@ def test_publication_and_pilot_exposure_is_below_two_dollars():
         _, timeout = control._mode_quote(mode, {}, 0, 0, None)
         total += control._charge(timeout + receipts.DISPATCH_MARGIN, mode)
     assert total <= 2_000_000
+
+
+def test_fixed_pilot_and_distributed_guard():
+    plan = {
+        **_plan(4260),
+        "continuation": contract.SOURCE,
+        "pilot": contract.read_json(
+            Path(__file__).resolve().parents[1] / "fastfix" / "replay04-result.json"
+        ),
+    }
+    plan["exposure"]["manifest_sha256"] = contract.SOURCE_MANIFEST
+    pilot = receipts.verified_pilot(plan)
+    assert pilot["short_sft_pos_per_s"] > 25_000
+    assert (
+        control._segment_quote(plan, pilot, 3120, 4260, available=8_000_000, now=_TIME)[
+            0
+        ]
+        == 4260
+    )
+    rows = [dict(r, stepped=True, metrics={}) for r in pilot["serial_trace"]]
+    record = receipts.throughput_record(pilot, rows, [1.5] * 4)
+    assert record["warm_positions_s_per_gpu"] == 32_768
+    with pytest.raises(ValueError, match="too slow"):
+        receipts.throughput_record(pilot, rows, [1.5] * 3 + [2.2])
+    with pytest.raises(ValueError, match="different batch"):
+        receipts.throughput_record(pilot, rows[::-1], [1.5] * 4)
+    req = _request(plan, "v10-check", start=3120)
+    req.update(resume=contract.SOURCE, qualification=contract.PILOT_REF)
+    receipts.verify_request(req, plan, _SHA)
+    with pytest.raises(ValueError, match="corrected pilot"):
+        receipts.verify_request(
+            dict(req, qualification={"attempt": "v10-stale", "sha256": _SHA}),
+            plan,
+            _SHA,
+        )
+    plan["pilot"]["rows"][-1]["verified"] = False
+    with pytest.raises(ValueError, match="authenticated"):
+        receipts.verified_pilot(plan)

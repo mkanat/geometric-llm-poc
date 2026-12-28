@@ -18,11 +18,18 @@ to development.
 
 ## Offline control replay
 
-Run from the repository root.
+Use the archived V9 evaluation runtime from the repository root. Rebuild it
+from the local recovery ref if the clean export is missing.
 
 ```bash
 umask 077
-PYTHONPATH=src:. .venv/bin/python tmp/sft10/eval/v10_dev.py controls
+mkdir -p tmp/sft10/finish/clean-src
+git archive 9457a751 src/aro | tar -x -C tmp/sft10/finish/clean-src
+```
+
+```bash
+umask 077
+PYTHONPATH=tmp/sft10/finish/clean-src/src:. .venv/bin/python tmp/sft10/eval/v10_dev.py controls
 ```
 
 The command rebuilds the exact panel and verifies the four archived controls
@@ -38,21 +45,23 @@ inference checkpoint.
 
 ```bash
 umask 077
-PYTHONPATH=src:. .venv/bin/modal run tmp/sft10/eval/v10_dev.py::evaluate \
+PYTHONPATH=tmp/sft10/finish/clean-src/src:. .venv/bin/modal run tmp/sft10/eval/v10_dev.py::evaluate \
+  --timeout-seconds 1650 \
   --eval-attempt "${V10_EVAL_ATTEMPT}" \
   --training-attempt "${V10_TRAINING_ATTEMPT}" \
   --checkpoint-sha256 "${V10_INFER_SHA256}" \
   --training-receipt-sha256 "${V10_TRAIN_COMPLETION_SHA256}"
 ```
 
-The worker's default deadline is 1,500 seconds from dispatch. Modal caps the
+The command allows 1,650 seconds from dispatch. The prior V9 run took
+1,262 seconds. Modal caps the
 container at 1,800 seconds. Verifier sandboxes have a 30-second lifetime.
 Check provider teardown and the bill before settling the attempt. The worker
 reports estimated sandbox usage in its completion receipt.
 
 The local request and returned summary go under
 `tmp/sft10/eval/dispatches/<eval-attempt>/`. The volume artifacts go under
-`aro-runs:posttrain/aro717-cd2-v10/evaluations/<eval-attempt>/`. Completed
+`aro-runs:posttrain/aro717-cd2-v10-hopper2/evaluations/<eval-attempt>/`. Completed
 reports, telemetry, transcripts and training lineage are committed separately
 from the final completion receipt. A claimed attempt ID cannot be reused.
 
@@ -64,7 +73,7 @@ paired comparison and chat diagnostic.
 
 ```bash
 umask 077
-PYTHONPATH=src:. .venv/bin/python tmp/sft10/eval/v10_dev.py verify \
+PYTHONPATH=tmp/sft10/finish/clean-src/src:. .venv/bin/python tmp/sft10/eval/v10_dev.py verify \
   --attempt-dir "${V10_EVAL_DOWNLOAD}" \
   --dispatch-request "tmp/sft10/eval/dispatches/${V10_EVAL_ATTEMPT}/request.json"
 ```

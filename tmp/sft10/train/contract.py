@@ -42,7 +42,9 @@ SOURCE = {
     "pointer_sha256": "820e96c564e0b992e3b9bded7e238f51e26fb2a6d0bf528681be41ab00ad0076",
     "lineage_sha256": "6c8177150648423ca88291c702c5a0fa5193354a83f7c71c9bfe1dfe8f0b0631",
 }
-CAMPAIGN = "aro717-cd2-v10-hopper"
+PILOT_SHA = "03de04db4375ec6c6a258d34e39d20a07440af35310fb50dc95b85586542dc47"
+PILOT_REF = {"attempt": "v10-replay04", "sha256": PILOT_SHA}
+CAMPAIGN = "aro717-cd2-v10-hopper2"
 ROOT = f"posttrain/{CAMPAIGN}"
 BUILD_ID = "pt_cd2_v10"
 BUILD = f"posttrain/data/{BUILD_ID}"
@@ -379,6 +381,9 @@ def make_plan(build: Path, *, minimum_scored: int, maximum_scored: int) -> Recor
     plan = {
         **RECIPE,
         "continuation": SOURCE,
+        "pilot": read_json(
+            Path(__file__).resolve().parents[1] / "fastfix/replay04-result.json"
+        ),
         "files": pack_files(build),
         "exposure": data,
         "runtime_sha256": runtime_sha256(),
@@ -389,6 +394,8 @@ def make_plan(build: Path, *, minimum_scored: int, maximum_scored: int) -> Recor
 
 def verify_continuation(plan: Record) -> None:
     data = plan["exposure"]
+    if stable_json_sha256(plan.get("pilot")) != PILOT_SHA:
+        fail("The fixed-kernel replay result is missing or changed")
     if (
         plan.get("continuation") != SOURCE
         or data["manifest_sha256"] != SOURCE_MANIFEST

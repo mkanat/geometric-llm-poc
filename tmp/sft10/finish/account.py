@@ -17,7 +17,7 @@ from aro.train.posttrain_worker import SANDBOX_USD_PER_HOUR
 from tmp.sft10.finish.audit import HERE, ROOT, STATE, audit
 from tmp.sft10.train import contract, control
 
-EVAL_SHA = "4c3115ac8f56284c01b12a285dc356624972c85f5fa074f9daefcf233f4a6796"
+EVAL_SHA = "c4d67299a25b1dea6d4481f8b4d8900071365f99fc9b716435a6dea01db02079"
 EVAL = ROOT / "eval"
 RESERVE = 10_000_000
 
@@ -44,7 +44,9 @@ def authorize(attempt):
     assert attempt.startswith("v10-dev") and attempt[7:].isdigit()
     current = audit()
     assert current["steps"] == 4260 and current["pending"] == 0
-    assert current["charged"] <= 150
+    assert current["charged"] <= 8.1
+    training_charge = sum(s["charged_microusd"] for q, s in control.history(STATE) if q["mode"]=="train")
+    assert training_charge <= 8_000_000
     charge = 0
     for path in prior_evals():
         settled = contract.read_json(path.parent / "bill.json")

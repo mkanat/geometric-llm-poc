@@ -1,15 +1,14 @@
 # CD2 v10 private SFT
 
-**Stopped for cost on 2026-12-28 at the user's request.** The last saved
-checkpoint is step 3,120 of 4,260 with 80,384,029 supervised tokens.
-No cooled endpoint or v10 comparison exists. V5 remains the preference
-parent. See the [run ledger](../../src/aro/EXPERIMENT_LEDGER.md#cd2-v10-stopped-by-user-for-cost-2026-12-28-2242-utc).
-No further dispatch is authorized.
+**Private continuation from step 3,120.** The original run stopped for
+cost on 2026-12-28. The user authorized finishing on the optimized Hopper
+path after a cheap throughput check. See the [stop and restart
+record](../../src/aro/EXPERIMENT_LEDGER.md#cd2-v10-stopped-by-user-for-cost-2026-12-28-2242-utc).
+V5 remains the configured preference parent.
 
-The original plan was one pass on 109,730,015 scored tokens. Start
-from cooled CD2 at step 160,000. Challenge the configured v5 checkpoint
-using only the final cooled v10 checkpoint on the same development panel.
-Keep preference training, RL and public release separate.
+Train one pass on 109,730,015 scored tokens from cooled CD2 at step 160,000.
+Compare only the final cooled v10 checkpoint with v5 on the same development
+panel. Keep preference training, RL and public release separate.
 
 ## Why run v10
 
@@ -100,17 +99,33 @@ One pass takes 4,260 updates and 279,183,360 forward positions. Role headers,
 tool observations, padding and separators are masked. Packing preserves
 whole records. There is no repeated epoch or unscheduled tail.
 
-Use four H100s, strict IEEE FP32 with TF32 disabled, compiled layers and
-fixed-shape CUDA graph replay. AdamW uses weight decay 0.01, clip norm 1,
-128 warmup steps, peak LR 3e-5, and a 426-step cooldown to 3e-6. The
-qualification uses four disposable updates from the cooled base. Production
-starts fresh and must reproduce the four step records before advancing.
-Each call has a maximum duration of 1,800 seconds. Checkpoint every 120
-updates with a 540-second timer, at quarter milestones and at segment ends.
-Keep the global clock and optimizer state across segments. The controller
-reserves the next call and prices all remaining work with measured timings
-and 20% headroom. The guard is $150 through SFT with an additional $10 for
-assessment.
+AdamW uses weight decay 0.01, clip norm 1, 128 warmup steps, peak LR
+3e-5 and a 426-step cooldown to 3e-6. All updates run on four H100s with
+TF32 and FP8 disabled. The original strict FP32 run used eight one-row
+microbatches per GPU and reached 4,267 packed positions/s per H100 in
+calibration. The last durable step was 3,120 with 80,384,029 scored
+tokens. The next 14 logged updates fell outside the checkpoint.
+
+The continuation restores the original model, optimizer, RNG, schedule and
+data cursor, then processes 1,140 updates with the V5 training path. This
+uses a compiled backbone, fused attention and geometry, selective BF16,
+FP32 master weights and one microbatch of eight 2,048-token rows per GPU.
+The readout scores only assistant targets. Invariant diagnostics and the
+development evaluation run in strict FP32. A Triton scalar query gradient
+bug found during repeatability checks required one pipeline stage for that
+contraction. See the [reproduction and
+pilot](../../src/aro/EXPERIMENT_LEDGER.md#v10-kernel-correction-and-cheap-checkpoint-pilot-2026-12-28-utc).
+
+The original optimizer digest begins `cee2efde`. A separate disposable
+one-H100 replay verified exact repeatability and reload. Require four
+distributed updates to agree with the earlier target counts and stay
+within 0.01 absolute loss and 15% relative gradient norm change on each
+batch, with at least 25,000 warm packed positions/s per GPU. Measure
+distributed throughput after the cold update and before step 3,125.
+Each call has an upper limit of 1,800 seconds. Checkpoint every 600
+updates, on a 540-second timer, at quarter milestones and at segment ends.
+The budget allows $2 for the transition checks and $8 for the remaining
+training. Price the next call with 20% headroom and a checkpoint margin.
 
 Compare the final model to v5 on the frozen 1,152-case development panel.
 The primary score averages the math, answerable grounding and tools pass
@@ -127,14 +142,16 @@ the preferred research checkpoint. Keep the locked panel untouched.
 | B01 | `0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849` |
 | Packed manifest | `459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048` |
 | Ordered token and mask digest | `44e28a13584fa851bbc81a022de0eb45afc1683a5416160a7f6118cd41b5d634` |
-| Training plan | `a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633` |
+| Original training plan | `a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633` |
+| Continuation plan | `b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12` |
 | Development panel | `5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac` |
-| Development driver | `4c3115ac8f56284c01b12a285dc356624972c85f5fa074f9daefcf233f4a6796` |
+| Development driver | `c4d67299a25b1dea6d4481f8b4d8900071365f99fc9b716435a6dea01db02079` |
 
 ## Independent review and recovery
 
-Two independent final reviews cleared the corrected plan for private
-qualification. Reviewers checked all six final exclusions, the unchanged
+Two independent final reviews cleared the original data and training plan
+for private qualification. The user waived a further independent review
+for the Hopper continuation. Reviewers checked all six final exclusions, the unchanged
 survivors, the global loss denominator, the restore path and the development
 comparison. The first launcher had allowed a single multi-hour dispatch.
 The corrected launcher limits every training call to 1,800 seconds and

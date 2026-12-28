@@ -15,8 +15,8 @@ from tmp.sft10.train import contract, control, receipts
 os.umask(0o077)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-STATE = ROOT / "fast01"
-PLAN_SHA = "e67663ebc104678e535272cc2b3fbc71e1969ed6fc5f907c719337e1b8865813"
+STATE = ROOT / "fast02"
+PLAN_SHA = "b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12"
 
 
 def audit(state=STATE):
@@ -51,7 +51,8 @@ def audit(state=STATE):
     lost, lost_tokens = prior["discarded_steps"], prior["discarded_tokens"]
     stages = list(prior["segments"])
     warnings = Counter(prior["warnings"])
-    qual = published = None
+    qual = receipts.verified_pilot(plan)
+    published = None
     spent = remaining = reported = 0
     replay = []
     trace = hashlib.sha256()
@@ -138,6 +139,9 @@ def audit(state=STATE):
         rows = receipts.step_rows(loc / "telemetry.jsonl", tolerate_torn_tail=not final)
         committed = [r for r in rows if r["step"] <= end]
         assert [r["step"] for r in committed] == list(range(progress + 1, end + 1))
+        if q["resume"] == contract.SOURCE:
+            throughput = contract.read_json(loc / "throughput.json")
+            assert throughput == receipts.throughput_record(qual, committed[:4], throughput["rank_seconds"])
         receipts.assert_replay(committed, [r for r in replay if r["step"] <= end])
         replay = receipts.replay_reference(
             qual["first_four_updates"], [] if final else info["discarded_updates"], end

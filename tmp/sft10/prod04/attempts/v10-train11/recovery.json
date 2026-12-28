@@ -1,0 +1,192 @@
+{
+  "attempt": "v10-train11",
+  "audit_sha256": "93f95402654e00b5af36967996088657cd0b25f7f4e05a212700ffe9b234615e",
+  "discarded_packed_positions": 917504.0,
+  "discarded_scored_tokens": 353440.0,
+  "discarded_updates": [
+    {
+      "sha256": "7c79ce32edf070fa351c9ac0ab84d7eb2508c4a4ed7464bb6c4f2de4ac29de37",
+      "step": 3121
+    },
+    {
+      "sha256": "341ef0d46739e2b6ae9a9e4b9cdfccad7bf464eae2c34c83681cbb3a9a9f51aa",
+      "step": 3122
+    },
+    {
+      "sha256": "0ea89d26b335bf5e95721f21c0c2316228cd37552901761800d3ae9fe11a1445",
+      "step": 3123
+    },
+    {
+      "sha256": "298e4d23d6517be5c399ae72c6029d4cf39f0f73d3f67a8c66a0b60e5ae088ee",
+      "step": 3124
+    },
+    {
+      "sha256": "95309f81e71570fce6359e16435c5a0a55ebd5f589089051f4585354d09c9600",
+      "step": 3125
+    },
+    {
+      "sha256": "469d36b8eb42179f6d5cdcdc2432419fa85a0282bba0ea1f301c95a345d5893d",
+      "step": 3126
+    },
+    {
+      "sha256": "cb8ffdd83fc8704025c1f63101455d14b7557c9a96d8d8885ab59a9022cf2984",
+      "step": 3127
+    },
+    {
+      "sha256": "6f01a37c3a7c5678ffba5194e8c4dc6ca6be7e424f43910d1d22ed1d02a8c1e0",
+      "step": 3128
+    },
+    {
+      "sha256": "2ffb9f20286fd4398a2a894e387a533755b1d388b56ef6dc9f9fbfba1ddcb1da",
+      "step": 3129
+    },
+    {
+      "sha256": "bf0768a40ffbb95c77796459751bef788a0b75a5631480dd89ef07218c6eadc0",
+      "step": 3130
+    },
+    {
+      "sha256": "b422c5f1874b586f3148ab6bd517176a4e3b10c3f4a7cd37d1f357f72ed8fb51",
+      "step": 3131
+    },
+    {
+      "sha256": "b1b07c9ad1f1bb821179ea249b957a8f33bacab4851c9303d6f7fdfdc73041ee",
+      "step": 3132
+    },
+    {
+      "sha256": "d0113cb068f061b7030e0092fc74acf32b8a7f8e4214de7975086883afbb34d6",
+      "step": 3133
+    },
+    {
+      "sha256": "8ae025117c27e768aceffd2a9603d4ee2de25bb355a58ecbdba7edbd2f58caa2",
+      "step": 3134
+    }
+  ],
+  "lineage_sha256": "6c8177150648423ca88291c702c5a0fa5193354a83f7c71c9bfe1dfe8f0b0631",
+  "meta_sha256": "233267bebc42056dcf1a744af80a45179d190b352c27bf0daed8da12dfac5c2e",
+  "milestone_sha256": "e0c8d4a100fae2db76f1fff0a42569dc256a5e28edd56c3d982b77ffdbc61279",
+  "observed_discarded_updates": [
+    {
+      "sha256": "7c79ce32edf070fa351c9ac0ab84d7eb2508c4a4ed7464bb6c4f2de4ac29de37",
+      "step": 3121
+    },
+    {
+      "sha256": "341ef0d46739e2b6ae9a9e4b9cdfccad7bf464eae2c34c83681cbb3a9a9f51aa",
+      "step": 3122
+    },
+    {
+      "sha256": "0ea89d26b335bf5e95721f21c0c2316228cd37552901761800d3ae9fe11a1445",
+      "step": 3123
+    },
+    {
+      "sha256": "298e4d23d6517be5c399ae72c6029d4cf39f0f73d3f67a8c66a0b60e5ae088ee",
+      "step": 3124
+    },
+    {
+      "sha256": "95309f81e71570fce6359e16435c5a0a55ebd5f589089051f4585354d09c9600",
+      "step": 3125
+    },
+    {
+      "sha256": "469d36b8eb42179f6d5cdcdc2432419fa85a0282bba0ea1f301c95a345d5893d",
+      "step": 3126
+    },
+    {
+      "sha256": "cb8ffdd83fc8704025c1f63101455d14b7557c9a96d8d8885ab59a9022cf2984",
+      "step": 3127
+    },
+    {
+      "sha256": "6f01a37c3a7c5678ffba5194e8c4dc6ca6be7e424f43910d1d22ed1d02a8c1e0",
+      "step": 3128
+    },
+    {
+      "sha256": "2ffb9f20286fd4398a2a894e387a533755b1d388b56ef6dc9f9fbfba1ddcb1da",
+      "step": 3129
+    },
+    {
+      "sha256": "bf0768a40ffbb95c77796459751bef788a0b75a5631480dd89ef07218c6eadc0",
+      "step": 3130
+    },
+    {
+      "sha256": "b422c5f1874b586f3148ab6bd517176a4e3b10c3f4a7cd37d1f357f72ed8fb51",
+      "step": 3131
+    },
+    {
+      "sha256": "b1b07c9ad1f1bb821179ea249b957a8f33bacab4851c9303d6f7fdfdc73041ee",
+      "step": 3132
+    },
+    {
+      "sha256": "d0113cb068f061b7030e0092fc74acf32b8a7f8e4214de7975086883afbb34d6",
+      "step": 3133
+    },
+    {
+      "sha256": "8ae025117c27e768aceffd2a9603d4ee2de25bb355a58ecbdba7edbd2f58caa2",
+      "step": 3134
+    }
+  ],
+  "pointer": {
+    "infer_path": "posttrain/aro717-cd2-v10/attempts/v10-train11/checkpoint_step_003120.pt",
+    "infer_sha256": "4ac731fc0badcd4ccd30fed17a9229dc6ecd165b74ea0775fdb2f07063b84bc0",
+    "path_base": "runs_root",
+    "resume_path": "posttrain/aro717-cd2-v10/attempts/v10-train11/resume_step_003120.pt",
+    "resume_sha256": "cee2efde1c750584ef4adcd8b618ee256b8229cf216e0c6df20c3707b38d8863",
+    "snapshot": {
+      "bad_second_mb_streak": 0,
+      "consumed_tokens": 204472320,
+      "corpus_sha256": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+      "data_cursor": 3120,
+      "executed_steps": 3120,
+      "input_sha256": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+      "last_good_boundary_path": "",
+      "last_good_boundary_sha256": "",
+      "lineage_sha256": "6c8177150648423ca88291c702c5a0fa5193354a83f7c71c9bfe1dfe8f0b0631",
+      "lr_scale": 1.0,
+      "parent_sha256": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200",
+      "policy_version": 3120,
+      "recent_group_mixed": [],
+      "reference_sha256": "",
+      "sampled_tokens": 0,
+      "scheduled_steps": 3120,
+      "scored_tokens": 80384029,
+      "sft_counters": {
+        "chat_nll_sum": 15730088.949842462,
+        "chat_tokens": 20095045.0,
+        "clips": 0.0,
+        "code_nll_sum": 6843259.765241904,
+        "code_tokens": 19543266.0,
+        "diagnostic_seconds": 11522.312291924,
+        "grounded_nll_sum": 455255.83524854464,
+        "grounded_tokens": 5133937.0,
+        "math_nll_sum": 7725683.635296183,
+        "math_tokens": 30057126.0,
+        "positions": 204472320.0,
+        "probe_seconds": 31.62040196900005,
+        "reasoning_nll_sum": 0.0,
+        "reasoning_tokens": 0.0,
+        "stable_clips": 0.0,
+        "stable_steps": 2992.0,
+        "steps": 3120.0,
+        "survival_decay": 0.9990834701338679,
+        "survival_embedding": 1.0,
+        "survival_no_decay": 1.0,
+        "survival_radial_metric": 1.0,
+        "survival_res_alpha": 1.0,
+        "survival_role_pairs": 1.0,
+        "tokens": 80384029.0,
+        "tools_nll_sum": 307922.4891442834,
+        "tools_tokens": 5554655.0,
+        "warmup_clips": 0.0,
+        "warmup_steps": 128.0
+      },
+      "sft_execution": "reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2",
+      "sft_probe_sha256": "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0",
+      "sft_segment_id": "9551c30e279741ef832cba529c221276",
+      "spend_usd": 66.360795,
+      "stage": "sft",
+      "step": 3120,
+      "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849"
+    }
+  },
+  "pointer_sha256": "820e96c564e0b992e3b9bded7e238f51e26fb2a6d0bf528681be41ab00ad0076",
+  "request_sha256": "fe4fbb0f76f83ac6b1102d2ed79ad0154c77cb5b67122f43ca168474caa28e74",
+  "schema": "aro-cd2-v10-sft-1",
+  "step": 3120
+}

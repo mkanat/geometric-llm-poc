@@ -1,0 +1,16 @@
+{
+  "exposure": {
+    "scored_tokens": 109730015,
+    "total_steps": 4260,
+    "windows": 136320
+  },
+  "file_count": 8,
+  "lineage_sha256": "da8643213a0399c38bfdb042dabc05898fbf893d9f0eef3d16224c4ba75a612f",
+  "manifest_sha256": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+  "parent_sha256": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200",
+  "plan_file_sha256": "b14f5aa7ff53ce4566d4f46974537fbf03a3056302c62f2e5507f6ddae87ab12",
+  "probe_sha256": "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0",
+  "schema": "aro-cd2-v10-sft-1",
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "verified": true
+}

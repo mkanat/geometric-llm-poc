@@ -7,20 +7,28 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from aro import _triton_ops
 from aro.data.benchmark_registry import stable_json_sha256
 from aro.data.scaling_corpus import sha256_file
+from aro.train.posttrain_admission import runtime_identity
 from aro.train.posttrain_calibration import TRIAL_STEPS, rank_summary
 from aro.train.posttrain_observability import SFT_DOMAINS, validate_sft_receipts
 from aro.train.posttrain_runner import make_posttrain_wsd
 from aro.train.train_lm import wsd_lr
 from tmp.sft10.train.contract import (
     BATCH_POSITIONS,
+    BUCKET,
     CAMPAIGN,
     COMPLETION_SCHEMA,
     DEADLINE,
+    LOCAL_ROWS,
     PEAK_LR,
+    PILOT_REF,
+    PILOT_SHA,
     PROBE_SHA,
     SCHEMA,
+    SOURCE,
+    WORLD_SIZE,
     Record,
     attempt_id,
     attempt_relpath,
@@ -97,6 +105,12 @@ def verify_request(
     origin = source["step"] if source else 0
     if start < origin or (start == origin and resume != source):
         fail("V10 must continue from the authorized optimizer state")
+    if "pilot" in plan and (
+        mode != "train"
+        or qualification != PILOT_REF
+        or (start == origin and end < start + 5)
+    ):
+        fail("The V10 transition requires the corrected pilot and distributed check")
     if mode == "calibrate":
         if (
             start != origin
@@ -113,7 +127,7 @@ def verify_request(
     ):
         fail("Invalid production segment range or recovery request")
     if not isinstance(qualification, dict):
-        fail("Production requires a qualified fresh four-H100 calibration")
+        fail("Production requires a qualified calibration")
     attempt_id(qualification["attempt"])
     digest(qualification["sha256"])
     if resume is not None:
@@ -441,8 +455,10 @@ PREVIOUS_TRACE = [
 def compare_previous(rows: list[Record]) -> dict[str, float]:
     """Catch large changes at the arithmetic boundary before allowing any production spend."""
     loss_delta = norm_delta = 0.0
-    for row, (step, count, loss, norm) in zip(rows, PREVIOUS_TRACE, strict=True):
-        if row["step"] != step or row["global_count"] != count:
+    for row, (step, expected_count, loss, norm) in zip(
+        rows, PREVIOUS_TRACE, strict=True
+    ):
+        if row["step"] != step or row["global_count"] != expected_count:
             fail("Transition pilot saw a different batch")
         loss_delta = max(loss_delta, abs(number(row["loss"], "loss") - loss))
         norm_delta = max(
@@ -517,3 +533,118 @@ def qualification_result(
         ),
         **ranks,
     }
+
+
+def verified_pilot(plan: Record) -> Record:
+    """Qualify a single H100 using local replays and four complete, serial global updates."""
+    result = plan["pilot"]
+    if stable_json_sha256(result) != PILOT_SHA or plan.get("continuation") != SOURCE:
+        fail("Missing authenticated V10 transition replay")
+    loaded, *measured, done = result["rows"]
+    expected = {
+        "tag": "loaded",
+        "runtime": runtime_identity(),
+        "kernel": sha256_file(Path(_triton_ops.__file__)),
+        "step": SOURCE["step"],
+        "tokens": SOURCE["scored_tokens"],
+        "widths": [96, 128],
+        "repeats": 12,
+        "execution": plan["execution"],
+        "manifest": plan["exposure"]["manifest_sha256"],
+        "pointer": SOURCE["pointer_sha256"],
+        "resume": SOURCE["resume_sha256"],
+    }
+    if (
+        any(loaded.get(k) != v for k, v in expected.items())
+        or done.get("tag") != "done"
+        or done["verified"] is not True
+    ):
+        fail("Replay provenance or exact optimizer reload differs")
+    repeats, full = measured[:5], measured[5:]
+    for i, row in enumerate(repeats):
+        if (
+            row["tag"] != f"repeat{i}"
+            or row["exact"] is not True
+            or (i and (row["gap"] or row["grad_rel"] or row["changed"]))
+        ):
+            fail(
+                "Repeated BF16 control produced different gradients, scores or optimizer state"
+            )
+    for row in measured:
+        for op in ("flash_alg_attn", "geom_block"):
+            for direction in ("fwd", "bwd"):
+                if row["launches"][f"{op}_{direction}"] <= 0:
+                    fail("Hopper fused kernels missing from pilot")
+    trace = []
+    for row, (step, _, _, _) in zip(full, PREVIOUS_TRACE, strict=True):
+        if row["tag"] != f"full{step}":
+            fail("Incorrect serial batch order")
+        trace.append(
+            dict(
+                step=step,
+                global_count=row["count"],
+                grad_norm=row["norm"],
+                loss=row["loss"],
+            )
+        )
+    check = compare_previous(trace)
+    local = LOCAL_ROWS * BUCKET
+    # The instrumented sample is excluded from steady-state timing.
+    times = [number(repeats[i]["sec"], "replay", minimum=0.001) for i in (1, 2, 4)]
+    times.extend(
+        number(row["sec"], "global replay", minimum=0.001) / WORLD_SIZE for row in full
+    )
+    speed = local / max(times)
+    if speed < 25_000:
+        fail("Pilot below 25,000 packed positions/s per H100")
+    # Allow another 50 ms per update for NCCL and telemetry over the slower of
+    # this measured rate and V5. Include prior four-rank setup and volume writes.
+    return dict(
+        attempt=PILOT_REF["attempt"],
+        qualified=True,
+        start_step=SOURCE["step"],
+        first_four_updates=[],
+        serial_trace=trace,
+        transition_check=check,
+        short_sft_pos_per_s=speed,
+        warm_steps_s=[max(max(times), local / 32912.4) + 0.050],
+        startup_s=max(145.0, repeats[0]["elapsed"]),
+        probe_s=5.0,
+        readback_s=10.0,
+        boundary_s=max(36.0, done["save_s"]),
+        resume_s=done["resume_s"],
+        settlement_s=75.0,
+    )
+
+
+def throughput_record(
+    pilot: Record, rows: list[Record], rank_seconds: list[float]
+) -> Record:
+    """Stop at four real distributed updates on speed or numerical regression."""
+    if len(rank_seconds) != WORLD_SIZE:
+        fail("Need a measurement from every production rank")
+    rate = (
+        3
+        * LOCAL_ROWS
+        * BUCKET
+        / max(number(t, "warm time", minimum=0.001) for t in rank_seconds)
+    )
+    if rate < 25_000:
+        fail(f"Distributed training too slow at {rate:.1f} packed positions/s per H100")
+    transition = compare_previous(rows)
+    for r, ref in zip(rows, pilot["serial_trace"], strict=True):
+        if (
+            not r["stepped"]
+            or r["step"] != ref["step"]
+            or r["global_count"] != ref["global_count"]
+            or abs(r["loss"] - ref["loss"]) > 0.01
+            or abs(r["grad_norm"] / ref["grad_norm"] - 1) > 0.15
+        ):
+            fail("Production updates diverged from the corrected pilot")
+    return dict(
+        rank_seconds=rank_seconds,
+        warm_positions_s_per_gpu=rate,
+        transition=transition,
+        pilot=PILOT_REF,
+        trace=replay_rows(rows, SOURCE["step"], SOURCE["step"] + 4),
+    )

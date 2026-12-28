@@ -65,8 +65,8 @@ RUNS = Path("/runs")
 DATA = Path("/data")
 TOKENIZER = DATA / "scaling_v5/sota_v5_21b/b01/tokenizer.json"
 PUBLIC_CACHE = RUNS / "public_eval_cache/v3_099a0fa13a42"
-TRAINING_DIR = Path("posttrain/aro717-cd2-v10-hopper/attempts")
-EVAL_DIR = Path("posttrain/aro717-cd2-v10-hopper/evaluations")
+TRAINING_DIR = Path("posttrain/aro717-cd2-v10-hopper2/attempts")
+EVAL_DIR = Path("posttrain/aro717-cd2-v10-hopper2/evaluations")
 V9_DIR = Path("posttrain/aro717-cd2-v9/attempts/trial-dev01")
 V9_CALIBRATION = V9_DIR.with_name("trial-evalcal02") / "calibration_receipt.json"
 RETENTION_DIR = Path("posttrain/eval_cache/retention")
@@ -384,7 +384,7 @@ def validate_training_boundary(request: Record, receipt: Record, boundary: Recor
     inference = folder / f"checkpoint_step_{step:06d}.pt"
     resume = folder / f"resume_step_{step:06d}.pt"
     exact_identity = {
-        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10-hopper",
+        "schema": "aro-cd2-v10-sft-completion-1", "campaign": "aro717-cd2-v10-hopper2",
         "status": "complete", "attempt": attempt,
         "step": step, "total_steps": step, "checkpoint_relpath": str(inference),
         "checkpoint_sha256": request["checkpoint_sha256"], "resume_relpath": str(resume),

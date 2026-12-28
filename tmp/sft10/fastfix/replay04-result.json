@@ -1,0 +1,389 @@
+{
+  "app": "ap-uYtF7v5ul1BFxx4ZkyGLO8",
+  "rows": [
+    {
+      "elapsed": 35.157420568999996,
+      "execution": "hopper-bf16-fp8off-mb16384-long8192-selected-gap2-adamw-v4",
+      "kernel": "f9c8d728aafc0cbd59cf46d616709d2cf7fc1f17912c03aaba2bf7592879b058",
+      "manifest": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+      "pointer": "820e96c564e0b992e3b9bded7e238f51e26fb2a6d0bf528681be41ab00ad0076",
+      "repeats": 12,
+      "resume": "cee2efde1c750584ef4adcd8b618ee256b8229cf216e0c6df20c3707b38d8863",
+      "runtime": "262bd393f03b755be59ab0298305b5646a473d8832973f7c62bf18e8c3e4ed5e",
+      "step": 3120,
+      "tag": "loaded",
+      "tokens": 80384029,
+      "widths": [
+        96,
+        128
+      ]
+    },
+    {
+      "allocated": 49813675008,
+      "count": 6411.0,
+      "elapsed": 73.046696243,
+      "exact": true,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22989353374972973,
+      "rate": 447.89687515970826,
+      "sec": 36.57984886399999,
+      "tag": "repeat0"
+    },
+    {
+      "allocated": 61392943104,
+      "changed": 0,
+      "count": 6411.0,
+      "elapsed": 74.35028953,
+      "exact": true,
+      "gap": 0.0,
+      "grad_rel": 0.0,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22989353374972973,
+      "rate": 37625.931067833764,
+      "sec": 0.43544437399999936,
+      "tag": "repeat1",
+      "top": [
+        [
+          "log_gamma",
+          0.0,
+          0.002454014727845788
+        ],
+        [
+          "token_emb",
+          0.0,
+          0.00852169282734394
+        ],
+        [
+          "init_s.weight",
+          0.0,
+          0.022732289507985115
+        ],
+        [
+          "layers.0.attn.w_proj",
+          0.0,
+          0.0012659388594329357
+        ],
+        [
+          "layers.0.attn.w_role_pairs",
+          0.0,
+          0.004324227571487427
+        ]
+      ]
+    },
+    {
+      "allocated": 61400935424,
+      "changed": 0,
+      "count": 6411.0,
+      "elapsed": 75.59600861999999,
+      "exact": true,
+      "gap": 0.0,
+      "grad_rel": 0.0,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22989353374972973,
+      "rate": 37380.87273810792,
+      "sec": 0.438299022999999,
+      "tag": "repeat2",
+      "top": [
+        [
+          "log_gamma",
+          0.0,
+          0.002454014727845788
+        ],
+        [
+          "token_emb",
+          0.0,
+          0.00852169282734394
+        ],
+        [
+          "init_s.weight",
+          0.0,
+          0.022732289507985115
+        ],
+        [
+          "layers.0.attn.w_proj",
+          0.0,
+          0.0012659388594329357
+        ],
+        [
+          "layers.0.attn.w_role_pairs",
+          0.0,
+          0.004324227571487427
+        ]
+      ]
+    },
+    {
+      "allocated": 61400935424,
+      "changed": 0,
+      "count": 6411.0,
+      "elapsed": 76.920492883,
+      "exact": true,
+      "gap": 0.0,
+      "grad_rel": 0.0,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22989353374972973,
+      "rate": 31887.997891655705,
+      "sec": 0.5137983279999929,
+      "tag": "repeat3",
+      "top": [
+        [
+          "log_gamma",
+          0.0,
+          0.002454014727845788
+        ],
+        [
+          "token_emb",
+          0.0,
+          0.00852169282734394
+        ],
+        [
+          "init_s.weight",
+          0.0,
+          0.022732289507985115
+        ],
+        [
+          "layers.0.attn.w_proj",
+          0.0,
+          0.0012659388594329357
+        ],
+        [
+          "layers.0.attn.w_role_pairs",
+          0.0,
+          0.004324227571487427
+        ]
+      ]
+    },
+    {
+      "allocated": 61400935424,
+      "changed": 0,
+      "count": 6411.0,
+      "elapsed": 78.261295781,
+      "exact": true,
+      "gap": 0.0,
+      "grad_rel": 0.0,
+      "launches": {
+        "anchor_project_uv_bwd": 22,
+        "anchor_project_uv_fwd": 22,
+        "channel_proj_bwd": 1,
+        "channel_proj_fwd": 1,
+        "combine_spatial_out_bwd": 22,
+        "combine_spatial_out_fwd": 22,
+        "flash_alg_attn_bwd": 22,
+        "flash_alg_attn_fwd": 22,
+        "geom_block_bwd": 22,
+        "geom_block_fwd": 22,
+        "rational_swiglu_bwd": 22,
+        "rational_swiglu_fwd": 22,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.28342809157965804,
+      "norm": 0.22989353374972973,
+      "rate": 37896.2932177026,
+      "sec": 0.43233779899999547,
+      "tag": "repeat4",
+      "top": [
+        [
+          "log_gamma",
+          0.0,
+          0.002454014727845788
+        ],
+        [
+          "token_emb",
+          0.0,
+          0.00852169282734394
+        ],
+        [
+          "init_s.weight",
+          0.0,
+          0.022732289507985115
+        ],
+        [
+          "layers.0.attn.w_proj",
+          0.0,
+          0.0012659388594329357
+        ],
+        [
+          "layers.0.attn.w_role_pairs",
+          0.0,
+          0.004324227571487427
+        ]
+      ]
+    },
+    {
+      "allocated": 61400935424,
+      "count": 24006.0,
+      "elapsed": 80.64878915599999,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.37406242413192275,
+      "norm": 0.11369766649123765,
+      "rate": 41528.157572987184,
+      "sec": 1.5781099820000009,
+      "tag": "full3121"
+    },
+    {
+      "allocated": 61400935424,
+      "count": 23076.0,
+      "elapsed": 82.268211343,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.4420593335777702,
+      "norm": 0.14502176727580207,
+      "rate": 40658.89254115515,
+      "sec": 1.611849116000002,
+      "tag": "full3122"
+    },
+    {
+      "allocated": 61400935424,
+      "count": 24630.0,
+      "elapsed": 83.881830252,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.4224118913037962,
+      "norm": 0.11588182456060019,
+      "rate": 40811.56306513581,
+      "sec": 1.6058194070000127,
+      "tag": "full3123"
+    },
+    {
+      "allocated": 61400935424,
+      "count": 23256.0,
+      "elapsed": 85.466783866,
+      "launches": {
+        "anchor_project_uv_bwd": 88,
+        "anchor_project_uv_fwd": 88,
+        "channel_proj_bwd": 4,
+        "channel_proj_fwd": 4,
+        "combine_spatial_out_bwd": 88,
+        "combine_spatial_out_fwd": 88,
+        "flash_alg_attn_bwd": 88,
+        "flash_alg_attn_fwd": 88,
+        "geom_block_bwd": 88,
+        "geom_block_fwd": 88,
+        "rational_swiglu_bwd": 88,
+        "rational_swiglu_fwd": 88,
+        "vocab_nll_bwd": 0,
+        "vocab_nll_fwd": 0
+      },
+      "loss": 0.31497350902052157,
+      "norm": 0.11761632342544401,
+      "rate": 41539.370578845555,
+      "sec": 1.57768399199999,
+      "tag": "full3124"
+    },
+    {
+      "elapsed": 106.874269877,
+      "resume_s": 3.477681595000007,
+      "save_s": 17.83657951699999,
+      "tag": "done",
+      "verified": true
+    }
+  ],
+  "utc": 1798500127.0535033
+}

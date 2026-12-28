@@ -29,6 +29,7 @@ from aro.train.posttrain_runner import make_posttrain_wsd
 from tmp.sft10.train.contract import (
     DEADLINE,
     PEAK_LR,
+    PILOT_REF,
     ROOT,
     SAVE_SECONDS,
     SAVE_STEPS,
@@ -57,7 +58,9 @@ from tmp.sft10.train.receipts import (
     replay_reference,
     replay_rows,
     step_rows,
+    throughput_record,
     validate_boundary,
+    verified_pilot,
     verify_request,
 )
 
@@ -385,30 +388,39 @@ def make_request(
         if recovery is not None:
             start = recovery["step"]
         if mode == "calibrate":
-            if qualified:
+            if qualified or "pilot" in plan:
                 fail("The exact V10 recipe is already qualified")
             end = start + TRIAL_STEPS
         else:
-            if qualified is None:
+            if qualified is None and "pilot" not in plan:
                 fail("Four disposable V10 updates must qualify before production")
             if _find_receipt(ledger, "train", "complete"):
                 fail("The frozen one-pass V10 schedule already completed")
-            trial_attempt = qualified["attempt"]
-            evidence = _state_attempt(state, trial_attempt) / "qualification.json"
-            if sha256_file(evidence) != qualified["qualification_sha256"]:
-                fail("Locally archived qualification evidence changed")
-            calibration_data = read_json(
-                evidence, expected_sha256=qualified["qualification_sha256"]
-            )
-            calibration_data["settlement_s"] = qualified["settlement_elapsed_seconds"]
-            if (
-                calibration_data["qualified"] is not True
-                or calibration_data["attempt"] != trial_attempt
-                or calibration_data["plan_file_sha256"] != plan_sha
-                or calibration_data["lineage_sha256"] != plan["lineage_sha256"]
-            ):
-                fail("The measured qualification belongs to a different V10 plan")
-            qualification = {"attempt": trial_attempt, "sha256": sha256_file(evidence)}
+            if "pilot" in plan:
+                calibration_data = verified_pilot(plan)
+                qualification = PILOT_REF
+            else:
+                trial_attempt = qualified["attempt"]
+                evidence = _state_attempt(state, trial_attempt) / "qualification.json"
+                if sha256_file(evidence) != qualified["qualification_sha256"]:
+                    fail("Locally archived qualification evidence changed")
+                calibration_data = read_json(
+                    evidence, expected_sha256=qualified["qualification_sha256"]
+                )
+                calibration_data["settlement_s"] = qualified[
+                    "settlement_elapsed_seconds"
+                ]
+                if (
+                    calibration_data["qualified"] is not True
+                    or calibration_data["attempt"] != trial_attempt
+                    or calibration_data["plan_file_sha256"] != plan_sha
+                    or calibration_data["lineage_sha256"] != plan["lineage_sha256"]
+                ):
+                    fail("The measured qualification belongs to a different V10 plan")
+                qualification = {
+                    "attempt": trial_attempt,
+                    "sha256": sha256_file(evidence),
+                }
             if "continuation" in plan and (
                 calibration_data["start_step"] != start
                 or calibration_data["short_sft_pos_per_s"] < 25_000
@@ -981,8 +993,17 @@ def _settle_artifacts(
         return {"status": "qualified", "qualification_sha256": sha256_file(trial)}
 
     qualifier = request["qualification"]
-    calibration = _state_attempt(state, qualifier["attempt"]) / "qualification.json"
-    qualified = read_json(calibration, expected_sha256=qualifier["sha256"])
+    if "pilot" in plan:
+        qualified = verified_pilot(plan)
+        if request["resume"] == plan["continuation"]:
+            path = local / "throughput.json"
+            evidence.archive(f"{prefix}/throughput.json", path)
+            actual = read_json(path)
+            if actual != throughput_record(qualified, rows[:4], actual["rank_seconds"]):
+                fail("Production timings or numerical transition evidence differs")
+    else:
+        calibration = _state_attempt(state, qualifier["attempt"]) / "qualification.json"
+        qualified = read_json(calibration, expected_sha256=qualifier["sha256"])
     prior = request["resume"]
     discarded = []
     if prior is not None and prior != plan.get("continuation"):

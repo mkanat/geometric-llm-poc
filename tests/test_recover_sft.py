@@ -59,7 +59,7 @@ def _sample(root: Path) -> Manifest:
     )
     names = {"helpsteer2": _sha(second + first), "opencodeinstruct": _sha(tested)}
     return Manifest(
-        schema=1,
+        schema=2,
         screened=4,
         shards=[
             {
@@ -80,10 +80,27 @@ def _sample(root: Path) -> Manifest:
         screen_sha256=_put(bundle / "screen.tsv.gz", gzip.compress(scan)),
         reserve_only_shards=[],
         reserved=1,
+        outside_screen_future_partition=[],
         reserve_sha256=_put(
             bundle / "reserve.tsv.gz", gzip.compress(b"helpsteer2\t0\t4\tp\tf\t1\n")
         ),
-        audit_sha256=_put(bundle / "audit.tsv.gz", gzip.compress(b"")),
+        audit_sha256=_put(
+            bundle / "audit.tsv.gz",
+            gzip.compress(
+                (
+                    f"r01\tpre\t1\tsample\thelpsteer2\tfppp\tp\t-\tblind\t{'a' * 64}\t{'b' * 64}\n"
+                ).encode()
+            ),
+        ),
+        holds_sha256=_put(
+            bundle / "holds.tsv.gz",
+            gzip.compress(
+                (
+                    f"r01\tpre\twire\t{'a' * 64}\nr01\tpre\tprompts\t{'b' * 64}\n"
+                ).encode()
+            ),
+        ),
+        hold_keys=2,
         **_preview(bundle),
     )
 
@@ -181,6 +198,7 @@ def test_refuse_invalid_selection(tmp_path: Path, old: bytes, new: bytes) -> Non
         "order",
         "config",
         "audit",
+        "holds",
         "reserve",
         "tokenizer",
         "source",
@@ -213,10 +231,45 @@ def test_incomplete_replay_never_publishes(tmp_path: Path, field: str) -> None:
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("change", ["lost", "repeated", "release", "wire", "vote"])
+def test_all_adverse_votes_bind_exclusions(tmp_path: Path, change: str) -> None:
+    meta = _sample(tmp_path)
+    path = tmp_path / "bundle/holds.tsv.gz"
+    entries = gzip.decompress(path.read_bytes()).splitlines(keepends=True)
+    if change in {"release", "vote"}:
+        audit = tmp_path / "bundle/audit.tsv.gz"
+        data = gzip.decompress(audit.read_bytes())
+        edited = (
+            data.replace(b"blind", b"-")
+            if change == "release"
+            else data.replace(b"fppp", b"????")
+        )
+        meta["audit_sha256"] = _put(audit, gzip.compress(edited))
+    elif change == "lost":
+        _ = entries.pop()
+    elif change == "repeated":
+        entries[1] = entries[0]
+    else:
+        entries[0] = entries[0].replace(b"a" * 64, b"b" * 64)
+    meta["holds_sha256"] = _put(path, gzip.compress(b"".join(entries)))
+    with pytest.raises(ValueError, match=r"exclusion|repeated hold|audit ballots"):
+        _restore(tmp_path, meta)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("offset", [0, 4, -1])
+def test_future_partition_disjoint(tmp_path: Path, offset: int) -> None:
+    meta = _sample(tmp_path)
+    meta["outside_screen_future_partition"] = [{"shard": 0, "offset": offset}]
+    with pytest.raises(ValueError, match=r"future coordinate|reserved"):
+        _restore(tmp_path, meta)
+    assert not (tmp_path / "out").exists()
+
+
 def test_real_bundle_integrity() -> None:
     bundle = Path("configs/posttrain/sft_v9")
     meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
-    assert meta["schema"] == 1
+    assert meta["schema"] == 2
     _ = checked(bundle / "data.json", meta["config_sha256"])
     assert (
         _sha(gzip.decompress((bundle / "tokenizer.json.gz").read_bytes()))

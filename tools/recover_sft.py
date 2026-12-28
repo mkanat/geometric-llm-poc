@@ -63,6 +63,13 @@ class Source(TypedDict):
     sha256: str
 
 
+class HeldCoordinate(TypedDict):
+    """Additional upstream row set aside before screening."""
+
+    shard: int
+    offset: int
+
+
 class Preview(TypedDict):
     """Evidence for replay of the rendered record stream."""
 
@@ -82,8 +89,11 @@ class Manifest(Preview):
     shards: list[Shard]
     reserve_only_shards: list[Shard]
     reserved: int
+    outside_screen_future_partition: list[HeldCoordinate]
     reserve_sha256: str
     audit_sha256: str
+    holds_sha256: str
+    hold_keys: int
     sources: dict[str, Source]
     test_additions: list[list[str]]
     config_sha256: str
@@ -169,6 +179,11 @@ def _reserved(bundle: Path, meta: Manifest) -> set[tuple[int, int]]:
             pairs.add(pair)
     if len(pairs) != meta["reserved"]:
         raise ValueError("Incomplete reservation ledger")
+    for entry in meta["outside_screen_future_partition"]:
+        pair = entry["shard"], entry["offset"]
+        if pair in pairs or not 0 <= pair[0] < len(meta["shards"]) or pair[1] < 0:
+            raise ValueError("Repeated or invalid future coordinate")
+        pairs.add(pair)
     return pairs
 
 
@@ -181,13 +196,45 @@ def _screen(path: Path) -> Iterator[tuple[str, int, int, str, str, int, int]]:
             yield source, int(index), int(row), votes, status, int(slot), int(extra)
 
 
+def _verify_holds(bundle: Path, meta: Manifest) -> None:
+    """Require every prior adverse vote to retain its prompt and precise wire identity."""
+    keys: set[tuple[str, str, str, str]] = set()
+    path = checked(bundle / "holds.tsv.gz", meta["holds_sha256"])
+    with gzip.open(path, "rt", encoding="ascii") as stream:
+        for line in stream:
+            case, phase, kind, digest = line.rstrip("\n").split("\t")
+            item = case, phase, kind, digest
+            if item in keys or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("Invalid or repeated hold")
+            keys.add(item)
+    if len(keys) != meta["hold_keys"]:
+        raise ValueError("Incomplete exclusion ledger")
+    path = checked(bundle / "audit.tsv.gz", meta["audit_sha256"])
+    with gzip.open(path, "rt", encoding="ascii") as stream:
+        for line in stream:
+            case, phase, _, _, _, votes, _, _, reason, wire, prompt = line.rstrip(
+                "\n"
+            ).split("\t")
+            if not re.fullmatch(r"[pfu-]{4}", votes):
+                raise ValueError("Invalid audit ballots")
+            if reason == "-" and not set(votes) - {"p", "-"}:
+                continue
+            if (
+                reason == "-"
+                or (case, phase, "wire", wire) not in keys
+                or (case, phase, "prompts", prompt) not in keys
+            ):
+                raise ValueError("Missing exclusion for an adverse review")
+
+
 def selections(bundle: Path, meta: Manifest) -> dict[int, dict[int, Pick]]:
     """Validate the screen, audit, reservation and order files before reading any inputs."""
-    _ = checked(bundle / "audit.tsv.gz", meta["audit_sha256"])
+    _verify_holds(bundle, meta)
     _ = checked(bundle / "order.tsv.gz", meta["order_sha256"])
     path = checked(bundle / "screen.tsv.gz", meta["screen_sha256"])
     by_file: dict[int, dict[int, Pick]] = defaultdict(dict)
     seen = _reserved(bundle, meta)
+    excluded = len(seen)
     slots: set[tuple[str, int]] = set()
     for source, index, offset, votes, status, slot, addition in _screen(path):
         if (
@@ -223,7 +270,7 @@ def selections(bundle: Path, meta: Manifest) -> dict[int, dict[int, Pick]]:
             )
         slots.add((source, slot))
         by_file[index][offset] = Pick(source, slot, addition)
-    if len(seen) != meta["reserved"] + meta["screened"] or len(slots) != sum(
+    if len(seen) != excluded + meta["screened"] or len(slots) != sum(
         s["rows"] for s in meta["sources"].values()
     ):
         raise ValueError("Incomplete review or missing output slots")
@@ -288,7 +335,7 @@ def recover(
     if output.exists():
         raise FileExistsError(output)
     meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
-    if meta["schema"] != 1:
+    if meta["schema"] != 2:
         raise ValueError("Unsupported SFT input manifest version")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:

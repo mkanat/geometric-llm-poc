@@ -102,6 +102,15 @@ POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
         hf_revision="b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
         license_note="WildChat via Tulu 3. Preserve upstream terms and attribution.",
     ),
+    "tulu3_oasst1": SourceSpec(
+        name="tulu3_oasst1",
+        domain="chat",
+        hf_repo="allenai/tulu-3-sft-mixture",
+        hf_config=None,
+        hf_split="train",
+        hf_revision="b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+        license_note="OpenAssistant OASST1 via Tulu 3. Preserve upstream terms and attribution.",
+    ),
     "helpsteer2": SourceSpec(
         name="helpsteer2",
         domain="chat",
@@ -321,11 +330,12 @@ POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
 }
 
 
-CURATED_CHAT_SOURCES = frozenset({"no_robots", "tulu3_wildchat", "helpsteer2", "squad_evidence", "smoltalk2_openhermes"})
 _TULU_SUBSETS = {
     "no_robots": "ai2-adapt-dev/no_robots_converted_",
     "tulu3_wildchat": "ai2-adapt-dev/tulu_v3.9_wildchat_100k_",
+    "tulu3_oasst1": "oasst1_",
 }
+CURATED_CHAT_SOURCES = frozenset({*_TULU_SUBSETS, "helpsteer2", "squad_evidence", "smoltalk2_openhermes"})
 _EVIDENCE_BOUNDARY = re.compile(r'(?<=[.!?])\s+(?=[A-Z0-9"])')
 _EVIDENCE_INSTRUCTIONS = (
     "Use the passage to answer the question. Give a short answer, then copy the supporting sentence on a new line.",
@@ -395,7 +405,7 @@ def adapt_curated_chat(name: str, row: Mapping[str, object]) -> ChatConversation
             return None
         return _text_pair(prompt.strip(), response.strip())
     prefix, source_id = _TULU_SUBSETS.get(name), row.get("id")
-    if not prefix or not isinstance(source_id, str) or not source_id.startswith(prefix) or not source_id[len(prefix):].isdigit():
+    if not prefix or not isinstance(source_id, str) or not source_id.startswith(prefix) or not re.fullmatch(r"[0-9]+", source_id[len(prefix):]):
         return None
     return adapt_smoltalk2_row({"messages": row.get("messages")}, forbid_think=True)
 

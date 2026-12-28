@@ -9274,10 +9274,22 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"from `{param}` and {goal_txt}."
         )
         doc = f"Extract all {kind_txt} integers from {param} and {goal_txt}."
+        # A matched decimal can exceed Python's int(string) limit, even when
+        # thousands of leading zeroes leave an in-range value. Accumulate only
+        # until the magnitude cannot possibly satisfy the inclusive bounds.
+        append_value = "-n if token.startswith('-') else n" if allow_neg else "n"
         golden = (
             "import re\n\n"
             f"def {fn_name}({sig_args}) -> {ret_t}:\n"
-            f"    nums = [int(tok) for tok in re.findall(r'{pat}', {param})]\n"
+            "    nums = []\n"
+            f"    for token in re.findall(r'{pat}', {param}):\n"
+            "        n = 0\n"
+            "        for digit in token.lstrip('-'):\n"
+            "            n = 10 * n + int(digit)\n"
+            f"            if n > {max(abs(lo_v), abs(hi_v))}:\n"
+            "                break\n"
+            "        else:\n"
+            f"            nums.append({append_value})\n"
             f"{body_l}"
         )
 

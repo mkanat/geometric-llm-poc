@@ -45,6 +45,7 @@ type TaskSplit = Literal["train", "dev", "locked"]
 type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
 type PrimitiveMathOp = Literal["mul", "add_sub", "div_reduce", "compare"]
 type VerifiedIFCategory = Literal[
+    "brief",
     "combo",
     "paragraphs",
     "keywords_case",
@@ -3512,6 +3513,61 @@ def _format_only_prompt(  # noqa: PLR0913
     )
 
 
+def make_format_from_notes(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
+    """Supply the facts for each status line. Keep variants of the same handoff together."""
+    rng = _rng_for(f"format_from_notes_{split}", seed)
+    for _ in range(128):
+        subject = rng.choice(_FMT_CHAT_SUBJECTS)
+        team = rng.choice(_FMT_CHAT_TEAMS)
+        n_items = rng.randint(1, 5)
+        count = rng.randint(2, 45)
+        facts = [
+            f"the {team} reviewed {count} reports about the {subject}",
+            f"all {count} reports are now logged",
+            f"the review took {rng.randint(12, 90)} minutes",
+            f"the {team} requested a follow-up on {rng.choice(('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'))}",
+            f"the next update will cover the {subject}",
+        ]
+        selected = rng.sample(facts, n_items)
+        canon = "format_notes|" + "|".join(sorted(selected))
+        if _split_bucket(canon) == split:
+            break
+    else:
+        raise RuntimeError(f"Could not find a notes group for {split}")
+    marker = rng.choice(_FMT_CHAT_MARKERS)
+    header = _format_only_header(rng) if rng.random() < 0.75 else None
+    omit = rng.choice(_FMT_CHAT_FORBIDDEN_WORDS)
+    instructions = _format_only_prompt(
+        rng, req_noun="a short update", topic_clause=" " + rng.choice(_FMT_CHAT_AUDIENCES),
+        header=header, n_items=n_items, marker=marker, forb_words=[omit],
+    )
+    notes = " / ".join(selected)
+    direction = "Use one line per note in the order given. Capitalize the first letter and add a period to each note. Keep the wording."
+    user = ChatTurn("user", f"{instructions} {direction}\n\n{notes}")
+    numbered = marker == "numbered"
+    items = [text[0].upper() + text[1:] + "." for text in selected]
+    lines = _format_list_lines("numbered" if numbered else "bullet", items, bullet_prefix=marker)
+    reply = "\n".join([header, *lines] if header else lines)
+    constraints: dict[str, JsonValue] = {
+        "no_blank_lines": True, "exact_lines": len(lines) + int(bool(header)),
+        "list_kind": "numbered" if numbered else "bullet", "list_start_line": int(bool(header)),
+        "list_count": n_items, "forbidden_words": [omit],
+    }
+    if header:
+        constraints["first_line"] = header
+    if not numbered:
+        constraints["bullet_prefix"] = marker
+    task = Task(
+        task_id=f"format_from_notes_{split}_{seed}", group_id=canon, domain="chat", prompt_turns=(user,),
+        private_key={"family": "format_from_notes", "constraints": constraints, "canonical_key": canon},
+        max_new_tokens=192, reference_conversation=ChatConversation((user, ChatTurn("assistant", reply))),
+    )
+    ok, err = verify_compositional_chat(task, reply)
+    if not ok:
+        raise ValueError(f"Invalid formatted notes for {seed} ({err})")
+    return task
+
+
 def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0912, PLR0914, PLR0915
     """Generate a self-verified short format-only chat task with no Facts block (1..5 items)."""
     rng = _rng_for(f"format_only_chat_{split}", seed)
@@ -6343,6 +6399,178 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
     return prompt, response, checks, canon, max_toks, topic.topic_id
 
 
+# Name, what to bring, purpose of the item, what to do at the end.
+_BRIEF_WORKSHOPS: tuple[tuple[str, str, str, str], ...] = (
+    ("seed swap", "a packet of seeds", "label the variety and planting season", "choose another packet to take home"),
+    ("map workshop", "a local map", "mark a favorite walking route", "compare routes with a partner"),
+    ("story circle", "a family photo", "draft a story about the day it was taken", "read the opening paragraph aloud"),
+    ("sketch class", "a soft pencil", "practice shading a still life", "choose one drawing to display"),
+    ("print studio", "a blank card", "print a pattern with a rubber stamp", "leave the card on the drying rack"),
+    ("quilt workshop", "a fabric square", "lay out a shared pattern", "pin the pieces together"),
+    ("book exchange", "a used book", "write a short recommendation", "pick a different book to take home"),
+    ("choir practice", "a copy of the score", "mark the breathing points", "sing the chorus together"),
+    ("knitting circle", "a ball of yarn", "practice a new stitch", "compare samples with a partner"),
+    ("poetry workshop", "a short poem", "experiment with line breaks", "read both versions aloud"),
+    ("travel club", "a postcard", "describe the place on the front", "add the card to the wall map"),
+    ("repair clinic", "a torn shirt", "learn a simple mending stitch", "check the repair with a volunteer"),
+    ("poster workshop", "a sheet of paper", "sketch a layout for a concert poster", "write a headline for the design"),
+    ("history meetup", "an old newspaper", "find an article about the neighborhood", "share a discovery with the group"),
+    ("garden class", "a clean pot", "plant a basil seedling", "write a care label for the pot"),
+    ("recipe club", "a favorite recipe", "adapt the quantities for six people", "share the revised recipe"),
+    ("theater rehearsal", "a copy of the script", "mark the stage directions", "perform the opening scene"),
+    ("writing lab", "a draft letter", "revise the introduction", "read the new opening to a partner"),
+    ("photo class", "a camera", "practice framing a portrait", "choose one image for feedback"),
+    ("library tour", "a library card", "locate a book in the catalog", "check out the book at the desk"),
+    ("paper craft session", "a square of paper", "fold a paper crane", "add the crane to the display"),
+    ("language meetup", "a phrasebook", "practice asking for directions", "act out a short conversation"),
+    ("drawing workshop", "a sketchbook", "draw a scene from memory", "add a caption to the sketch"),
+    ("design class", "a product label", "identify the main design elements", "sketch a different layout"),
+)
+
+
+def _brief_time(minutes: int) -> str:
+    hour, minute = divmod(minutes, 60)
+    return f"{hour % 12 or 12}:{minute:02d} {'am' if hour < 12 else 'pm'}"
+
+
+def _make_workshop_brief(seed: int, split: TaskSplit) -> Task:  # noqa: PLR0912, PLR0914, PLR0915
+    """Generate constrained notices from a common schedule, audience and ordered activity plan."""
+    rng = _rng_for(f"verified_if_brief_{split}", seed)
+    for _ in range(256):
+        activity, item, first, last = rng.choice(_BRIEF_WORKSHOPS)
+        audience = rng.choice(("new members", "visiting students", "local residents", "first-time visitors", "club members", "new volunteers"))
+        town = rng.choice(("Cedar", "Park", "Garden", "Spruce", "Birch", "Walnut", "Oak", "Hawthorn", "King", "Maple", "Elm", "River"))
+        venue = f"{town} {rng.choice(('Hall', 'Center', 'House', 'Lodge', 'Studio', 'Annex', 'Pavilion', 'Hub'))}"
+        weekday = rng.choice(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"))
+        # All wording, time, room, and formatting variants stay on the same side of the split.
+        group = f"brief|{activity}|{audience}|{venue}|{weekday}"
+        if _split_bucket(group) == split:
+            break
+    else:
+        raise RuntimeError(f"No brief routed to {split}")
+    start = 15 * rng.randrange(35, 73)
+    length = rng.choice((45, 60, 75, 90, 105, 120))
+    begin, finish = _brief_time(start), _brief_time(start + length)
+    room = rng.choice(("Blue Room", "Green Room", "East Room", "West Room", "North Room", "South Room", "Main Room"))
+    host = rng.choice(("Sam", "Casey", "Lee", "Ari", "Quinn", "Jordan", "Alex", "Robin", "Riley", "Jamie", "Taylor", "Morgan"))
+    seats = rng.randint(6, 32)
+    detail = rng.choice(("bring", "change", "signup", "full"))
+    moved = detail in {"change", "full"}
+    signup = detail in {"signup", "full"}
+    facts = [
+        f"Event — {activity}", f"Audience — {audience}", f"When — {weekday} at {begin} for {length} minutes",
+        f"Venue — {venue}, {room}", f"Participants bring {item}", f"First activity — {first}", f"Final activity — {last}",
+    ]
+    intro = rng.choice((
+        f"Our {weekday} {activity} for {audience} runs from {begin} to {finish}.",
+        f"Join us on {weekday} from {begin} to {finish} for a {activity} for {audience}.",
+        f"The {activity} for {audience} starts at {begin} on {weekday} and ends at {finish}.",
+    ))
+    where = rng.choice((f"Meet in the {room} at {venue}.", f"We will meet at {venue} in the {room}."))
+    supply = rng.choice((f"Please bring {item}.", f"Bring {item} with you.", f"You will need to bring {item}."))
+    agenda = rng.choice((
+        f"First you will {first}. To finish you will {last}.",
+        f"We will {first} and then {last}.",
+        f"You will {first} before you {last}.",
+    ))
+    if moved:
+        old, reason = rng.choice((
+            ("Gallery", "the Gallery is being painted"),
+            ("Courtyard", "rain is forecast"),
+            ("Workshop Room", "the Workshop Room is closed for repairs"),
+            ("Lobby", "the Lobby is reserved for another group"),
+        ))
+        facts.append(f"Room change — previously the {old}, moved because {reason}")
+        where = f"The meeting place has changed because {reason}. Meet in the {room} at {venue} instead of the {old}."
+    end = ""
+    if signup:
+        facts.extend((f"Capacity — {seats} people", f"Reserve a place by emailing {host}"))
+        end = rng.choice((f"Email {host} to reserve a place.", f"To book a seat please email {host}."))
+    blocks = [intro, where, supply, agenda]
+    if signup:
+        blocks.append(f"There are {seats} places. {end}")
+    checks: list[tuple[str, dict[str, JsonValue]]] = []
+    constraints = ["Give the start and calculated end times instead of the duration.", "Keep the activities in order."]
+    style = rng.randrange(8)
+    if style == 0:
+        genre = "a checklist"
+        constraints.append(f"Use exactly {len(blocks)} Markdown bullets and no other lines.")
+        checks.append(("detectable_format:number_bullet_lists", {"num_bullets": len(blocks)}))
+        reply = "\n".join(f"- {block}" for block in blocks)
+    elif style == 1:
+        genre = "a short entry for the community newsletter"
+        constraints.append("Use exactly two paragraphs separated by a line containing only ***.")
+        checks.append(("length_constraints:number_paragraphs", {"num_paragraphs": 2}))
+        reply = " ".join(blocks[:2]) + "\n***\n" + " ".join(blocks[2:])
+    elif style == 2:
+        genre = "a notice for the bulletin board"
+        constraints.append(f'Put the title "{activity.title()}" inside double angle brackets on its own line above the notice.')
+        checks.append(("detectable_format:title", {}))
+        reply = f"<<{activity.title()}>>\n\n" + " ".join(blocks)
+    elif style == 3:
+        genre = "a reminder for the group chat"
+        constraints.append("Use Markdown bold for the day and the room name.")
+        checks.append(("detectable_format:number_highlighted_sections", {"num_highlights": 2}))
+        reply = " ".join(blocks).replace(weekday, f"**{weekday}**").replace(room, f"**{room}**")
+    elif style == 4:
+        genre = "an email to an individual participant"
+        constraints.append("Start with Dear [Name] on a separate line. Leave the bracketed placeholder for me to fill in.")
+        checks.append(("detectable_content:number_placeholders", {"num_placeholders": 1}))
+        reply = "Dear [Name]\n\n" + " ".join(blocks)
+    elif style == 5:
+        genre = "a script for a spoken announcement"
+        constraints.append("Enclose the entire script in double quotation marks.")
+        checks.append(("startend:quotation", {}))
+        reply = '"' + " ".join(blocks) + '"'
+    elif style == 6:
+        genre = "a small FAQ"
+        constraints.append("Use the headings When and where?, What should I bring? and What will we do? in that order.")
+        reply = f"When and where?\n{intro} {where}\n\nWhat should I bring?\n{supply}\n\nWhat will we do?\n{agenda}"
+        if signup:
+            constraints.append("Add a final heading How do I register?")
+            reply += "\n\nHow do I register?\n" + blocks[-1]
+    else:
+        genre = "a single paragraph for a text alert"
+        if rng.choice((True, False)):
+            constraints.append("Write everything in lowercase, even proper names.")
+            checks.append(("change_case:english_lowercase", {}))
+            reply = " ".join(blocks).lower()
+        else:
+            constraints.append("Write everything in uppercase.")
+            checks.append(("change_case:english_capital", {}))
+            reply = " ".join(blocks).upper()
+    if end and style not in {5, 7} and rng.choice((True, False)):
+        constraints.append(f'End with the exact sentence "{end}"')
+        checks.append(("startend:end_checker", {"end_phrase": end}))
+    if rng.choice((True, False)):
+        constraints.append("Do not use any commas.")
+        checks.append(("punctuation:no_comma", {}))
+    keyword = rng.choice((weekday, town, "bring"))
+    constraints.append(f'Use the word "{keyword}" at least once.')
+    checks.append(("keywords:existence", {"keywords": [keyword]}))
+    if rng.choice((True, False)):
+        bound = 10 * (len(reply.split()) // 10 + 2)
+        constraints.append(f"Use fewer than {bound} words.")
+        checks.append(("length_constraints:number_words", {"relation": "less than", "num_words": bound}))
+    rng.shuffle(facts)
+    rng.shuffle(constraints)
+    request = rng.choice((f"Turn my notes into {genre}.", f"Please draft {genre} using these details.", f"I need {genre} based on these notes."))
+    prompt = request + " Include all the information and address the participants directly.\n\n" + "\n".join(facts)
+    prompt += "\n\n" + " ".join(constraints)
+    for iid, params in checks:
+        if not check_ifeval_instruction(reply, iid, params):
+            raise RuntimeError(f"Invalid workshop brief {seed} for {iid}")
+    user = ChatTurn("user", prompt)
+    return Task(
+        task_id=f"verified_if_brief_{split}_{seed}", group_id=group, domain="chat", prompt_turns=(user,),
+        private_key={
+            "canonical_key": group, "category": "brief", "topic_id": activity, "style": style, "detail": detail,
+            "ifeval_checks": cast("list[JsonValue]", [[kind, params] for kind, params in checks]),
+        },
+        max_new_tokens=256, reference_conversation=ChatConversation((user, ChatTurn("assistant", reply))),
+    )
+
+
 def make_verified_if(
     seed: int,
     *,
@@ -6350,6 +6578,8 @@ def make_verified_if(
     split: TaskSplit = "train",
 ) -> Task:
     """Generate a split-partitioned, self-verified IFEval-compatible chat task with zero hidden think blocks."""
+    if category == "brief":
+        return _make_workshop_brief(seed, split)
     rng = _rng_for(f"verified_if_{category}_{split}", seed)
 
     prompt = ""

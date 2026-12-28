@@ -1,0 +1,232 @@
+"""Exercise lossless SFT input recovery with isolated local shards and a tiny tokenizer."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import struct
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from aro.data.chat_format import ChatConversation, ChatTurn, render_training_record
+from tests.tiny_tokenizer import train_tiny_tokenizer
+from tools.recover_sft import Manifest, Preview, checked, recover, selections
+
+
+def _sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _line(obj: object) -> bytes:
+    return (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+
+
+def _put(path: Path, data: bytes) -> str:
+    _ = path.write_bytes(data)
+    return _sha(data)
+
+
+def _sample(root: Path) -> Manifest:
+    """One shuffled stream with a withheld input, one added test and a reserved coordinate."""
+    bundle = root / "bundle"
+    bundle.mkdir()
+    scan = (
+        b"helpsteer2\t0\t0\tpp--\taccepted\t1\t0\n"
+        b"helpsteer2\t0\t1\tfpu-\tfail\t-1\t0\n"
+        b"helpsteer2\t0\t2\tp---\taccepted\t0\t0\n"
+        b"opencodeinstruct\t0\t3\tp---\taccepted\t0\t1\n"
+    )
+    source = {
+        "prompt": "Hello",
+        "response": "Hi!",
+        "helpfulness": 4,
+        "correctness": 4,
+        "coherence": 4,
+    }
+    first = _line(source)
+    second = _line(source | {"prompt": "Salut", "response": "Enchanté"})
+    code = _line({"unit_tests": ["assert f(0) == 0"]})
+    extra = "assert f(1) == 1"
+    tested = _line({"unit_tests": ["assert f(0) == 0", extra]})
+    shard = root / "mirror" / "org" / "exam" / ("a" * 40) / "train.jsonl.gz"
+    shard.parent.mkdir(parents=True)
+    _ = _put(
+        shard,
+        gzip.compress(first + b'{"drop":1}\n' + second + code + b'{"reserve":1}\n'),
+    )
+    names = {"helpsteer2": _sha(second + first), "opencodeinstruct": _sha(tested)}
+    return Manifest(
+        schema=1,
+        screened=4,
+        shards=[
+            {
+                "repo": "org/exam",
+                "revision": "a" * 40,
+                "path": shard.name,
+                "sha256": _sha(shard.read_bytes()),
+                "size": shard.stat().st_size,
+            }
+        ],
+        sources={
+            "helpsteer2": {"rows": 2, "sha256": names["helpsteer2"]},
+            "opencodeinstruct": {"rows": 1, "sha256": names["opencodeinstruct"]},
+        },
+        test_additions=[[extra]],
+        batch_seed=42,
+        config_sha256=_put(bundle / "data.json", _line({"curated_sft_sha256": names})),
+        screen_sha256=_put(bundle / "screen.tsv.gz", gzip.compress(scan)),
+        reserve_only_shards=[],
+        reserved=1,
+        reserve_sha256=_put(
+            bundle / "reserve.tsv.gz", gzip.compress(b"helpsteer2\t0\t4\tp\tf\t1\n")
+        ),
+        audit_sha256=_put(bundle / "audit.tsv.gz", gzip.compress(b"")),
+        **_preview(bundle),
+    )
+
+
+def _preview(bundle: Path) -> Preview:
+    tok = train_tiny_tokenizer(["Salut", "Enchanté"])
+    conv = ChatConversation(
+        (ChatTurn("user", "Salut"), ChatTurn("assistant", "Enchanté"))
+    )
+    rec = render_training_record(tok, conv)
+    ids = rec.record.body_ids
+    n = sum(rec.assistant_action_mask)
+    expected = _line(
+        {
+            "id": "helpsteer2:0",
+            "source": "helpsteer2",
+            "domain": "chat",
+            "scored_tokens": n,
+            "messages": [
+                {"role": "user", "content": "Salut"},
+                {"role": "assistant", "content": "Enchanté"},
+            ],
+        }
+    )
+    wire = struct.pack(f"<{len(ids)}H", *ids) + bytes(rec.assistant_action_mask)
+    token_data = tok.to_str().encode()
+    _ = _put(bundle / "tokenizer.json.gz", gzip.compress(token_data))
+    order = f"helpsteer2\t0\tchat\thelpsteer2:0\t{n}\traw\t0\n".encode()
+    return Preview(
+        order_sha256=_put(bundle / "order.tsv.gz", gzip.compress(order)),
+        tokenizer_sha256=_sha(token_data),
+        preview_rows=1,
+        preview_sha256=_sha(expected),
+        preview_scored=n,
+        wire_sha256=_sha(hashlib.sha256(wire).digest()),
+    )
+
+
+def _restore(root: Path, meta: Manifest, *, inputs_only: bool = False) -> None:
+    _ = _put(root / "bundle/manifest.json", _line(meta))
+    recover(root / "bundle", root / "mirror", root / "out", inputs_only=inputs_only)
+
+
+def test_recover_in_original_order(tmp_path: Path) -> None:
+    meta = _sample(tmp_path)
+    _restore(tmp_path, meta)
+    out = tmp_path / "out"
+    assert (out / "helpsteer2.jsonl").read_bytes().startswith(b'{"prompt":"Salut"')
+    assert (
+        out / "opencodeinstruct.jsonl"
+    ).read_bytes() == b'{"unit_tests":["assert f(0) == 0","assert f(1) == 1"]}\n'
+    assert _sha((out / "train.jsonl").read_bytes()) == meta["preview_sha256"]
+    with pytest.raises(FileExistsError):
+        _restore(tmp_path, meta)
+
+
+def test_recover_inputs_only(tmp_path: Path) -> None:
+    meta = _sample(tmp_path)
+    (tmp_path / "bundle/tokenizer.json.gz").unlink()
+    _restore(tmp_path, meta, inputs_only=True)
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {
+        "helpsteer2.jsonl",
+        "opencodeinstruct.jsonl",
+        "data.json",
+    }
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b"pp--", b"pfp-"),
+        (b"pp--", b"-p--"),
+        (b"0\t1\tfpu-", b"0\t4\tfpu-"),
+        (b"0\t1\tfpu-", b"0\t2\tfpu-"),
+        (b"0\t2\tp---", b"0\t8\tp---"),
+        (b"fail\t-1", b"fail\t1"),
+        (b"accepted\t1", b"accepted\t0"),
+        (b"accepted\t0\t1", b"accepted\t0\t2"),
+    ],
+)
+def test_refuse_invalid_selection(tmp_path: Path, old: bytes, new: bytes) -> None:
+    meta = _sample(tmp_path)
+    path = tmp_path / "bundle/screen.tsv.gz"
+    edited = gzip.decompress(path.read_bytes()).replace(old, new)
+    meta["screen_sha256"] = _put(path, gzip.compress(edited))
+    with pytest.raises(ValueError, match=r"Invalid|withheld|beyond end"):
+        _restore(tmp_path, meta)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "screen",
+        "order",
+        "config",
+        "audit",
+        "reserve",
+        "tokenizer",
+        "source",
+        "mask",
+        "preview",
+        "path",
+        "missing",
+    ],
+)
+def test_incomplete_replay_never_publishes(tmp_path: Path, field: str) -> None:
+    meta = _sample(tmp_path)
+    shard = meta["shards"][0]
+    if field == "path":
+        shard["path"] = "../train.jsonl.gz"
+    elif field == "missing":
+        shard["path"] = "lost.jsonl.gz"
+    elif field == "source":
+        shard["sha256"] = "0" * 64
+    elif field == "tokenizer":
+        meta["tokenizer_sha256"] = "0" * 64
+    elif field == "mask":
+        meta["wire_sha256"] = "0" * 64
+    elif field == "preview":
+        meta["preview_sha256"] = "0" * 64
+    else:
+        name = "data.json" if field == "config" else f"{field}.tsv.gz"
+        _ = _put(tmp_path / "bundle" / name, b"replaced")
+    with pytest.raises((ValueError, FileNotFoundError)):
+        _restore(tmp_path, meta)
+    assert not (tmp_path / "out").exists()
+
+
+def test_real_bundle_integrity() -> None:
+    bundle = Path("configs/posttrain/sft_v9")
+    meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
+    assert meta["schema"] == 1
+    _ = checked(bundle / "data.json", meta["config_sha256"])
+    assert (
+        _sha(gzip.decompress((bundle / "tokenizer.json.gz").read_bytes()))
+        == meta["tokenizer_sha256"]
+    )
+    selected = selections(bundle, meta)
+    assert len(selected) == len(meta["shards"])
+    assert sum(map(len, selected.values())) == sum(
+        s["rows"] for s in meta["sources"].values()
+    )
+    with gzip.open(bundle / "order.tsv.gz", "rt", encoding="ascii") as stream:
+        scores = [int(row.split("\t")[4]) for row in stream]
+    assert (len(scores), sum(scores)) == (meta["preview_rows"], meta["preview_scored"])

@@ -1,0 +1,340 @@
+"""Restore the reviewed SFT input streams from immutable, locally mirrored source rows.
+
+Run with python -m tools.recover_sft. The only external inputs are pinned upstream
+shards. The bundle includes the original tokenizer. Never run source programs or
+dataset scripts. This command cannot approve or train a build.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib
+import json
+import re
+import shutil
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypedDict, cast
+
+from aro.data.posttrain_sources import extract_row_unit_tests
+from tools.replay_sft_preview import replay
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Mapping
+
+type Row = dict[str, object]
+
+
+class _Batch(Protocol):
+    def to_pylist(self) -> list[Row]: ...
+
+
+class _Parquet(Protocol):
+    def iter_batches(
+        self, *, batch_size: int, use_threads: bool
+    ) -> Iterator[_Batch]: ...
+
+
+class _Options(argparse.Namespace):
+    bundle: Path = Path("configs/posttrain/sft_v9")
+    mirror: Path = Path()
+    out: Path = Path()
+    fetch: bool = False
+    inputs_only: bool = False
+
+
+class Shard(TypedDict):
+    """A single upstream file pinned by repository, revision and bytes."""
+
+    repo: str
+    revision: str
+    path: str
+    size: int
+    sha256: str
+
+
+class Source(TypedDict):
+    """Expected output from one ordered source."""
+
+    rows: int
+    sha256: str
+
+
+class Preview(TypedDict):
+    """Evidence for replay of the rendered record stream."""
+
+    order_sha256: str
+    tokenizer_sha256: str
+    preview_rows: int
+    preview_scored: int
+    preview_sha256: str
+    wire_sha256: str
+
+
+class Manifest(Preview):
+    """Checksums and the independent screened population."""
+
+    schema: int
+    screened: int
+    shards: list[Shard]
+    reserve_only_shards: list[Shard]
+    reserved: int
+    reserve_sha256: str
+    audit_sha256: str
+    sources: dict[str, Source]
+    test_additions: list[list[str]]
+    config_sha256: str
+    screen_sha256: str
+    batch_seed: int
+
+
+class Pick(NamedTuple):
+    """Selection of a zero-based input row for one output slot."""
+
+    source: str
+    slot: int
+    addition: int
+
+
+def checked(path: Path, expected: str) -> Path:
+    """Fail closed before using an input or publishing an output."""
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != expected:
+        raise ValueError(f"SHA-256 mismatch for {path}")
+    return path
+
+
+def _encode(row: Mapping[str, object]) -> bytes:
+    return (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _shard_path(root: Path, shard: Shard, *, fetch: bool) -> Path:
+    repo, revision, name = shard["repo"], shard["revision"], shard["path"]
+    if (
+        not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+        or not re.fullmatch(r"[0-9a-f]{40}", revision)
+        or not re.fullmatch(r"[\w./-]+\.(?:parquet|jsonl\.gz)", name)
+        or Path(name).is_absolute()
+        or ".." in {*Path(repo).parts, *Path(name).parts}
+    ):
+        raise ValueError("Invalid source location")
+    local = root / repo / revision
+    path = local / name
+    if not path.exists() and fetch:
+        download = cast(
+            "Callable[..., str]",
+            importlib.import_module("huggingface_hub").hf_hub_download,
+        )
+        _ = download(
+            repo_id=repo,
+            repo_type="dataset",
+            filename=name,
+            revision=revision,
+            local_dir=local,
+        )
+    if path.stat().st_size != shard["size"]:
+        raise ValueError(f"Wrong shard size for {path}")
+    return checked(path, shard["sha256"])
+
+
+def _read_rows(path: Path) -> Iterator[Mapping[str, object]]:
+    if path.suffix == ".parquet":
+        reader = cast(
+            "Callable[[Path], _Parquet]",
+            importlib.import_module("pyarrow.parquet").ParquetFile,
+        )
+        for batch in reader(path).iter_batches(batch_size=1024, use_threads=False):
+            yield from batch.to_pylist()
+    else:
+        with gzip.open(path, "rb") as stream:
+            for line in stream:
+                if line.strip():
+                    yield cast("Row", json.loads(line))
+
+
+def _reserved(bundle: Path, meta: Manifest) -> set[tuple[int, int]]:
+    total = len(meta["shards"]) + len(meta["reserve_only_shards"])
+    path = checked(bundle / "reserve.tsv.gz", meta["reserve_sha256"])
+    pairs: set[tuple[int, int]] = set()
+    with gzip.open(path, "rt", encoding="ascii") as records:
+        for line in records:
+            _, index, offset, _, _, _ = line.split("\t")
+            pair = int(index), int(offset)
+            if pair in pairs or not 0 <= pair[0] < total or pair[1] < 0:
+                raise ValueError("Repeated or invalid reserve coordinate")
+            pairs.add(pair)
+    if len(pairs) != meta["reserved"]:
+        raise ValueError("Incomplete reservation ledger")
+    return pairs
+
+
+def _screen(path: Path) -> Iterator[tuple[str, int, int, str, str, int, int]]:
+    with gzip.open(path, "rt", encoding="ascii") as screen:
+        for line in screen:
+            source, index, row, votes, status, slot, extra = line.rstrip("\n").split(
+                "\t"
+            )
+            yield source, int(index), int(row), votes, status, int(slot), int(extra)
+
+
+def selections(bundle: Path, meta: Manifest) -> dict[int, dict[int, Pick]]:
+    """Validate the screen, audit, reservation and order files before reading any inputs."""
+    _ = checked(bundle / "audit.tsv.gz", meta["audit_sha256"])
+    _ = checked(bundle / "order.tsv.gz", meta["order_sha256"])
+    path = checked(bundle / "screen.tsv.gz", meta["screen_sha256"])
+    by_file: dict[int, dict[int, Pick]] = defaultdict(dict)
+    seen = _reserved(bundle, meta)
+    slots: set[tuple[str, int]] = set()
+    for source, index, offset, votes, status, slot, addition in _screen(path):
+        if (
+            source not in meta["sources"]
+            or not re.fullmatch(r"[a-z0-9_]+", source)
+            or not 0 <= index < len(meta["shards"])
+            or offset < 0
+            or (index, offset) in seen
+        ):
+            raise ValueError(
+                f"Invalid, reserved or repeated coordinate for {source}, {index}, {offset}"
+            )
+        if (
+            not re.fullmatch(r"[pfu][pfu-]{3}", votes)
+            or not 0 <= addition <= len(meta["test_additions"])
+            or (addition and source != "opencodeinstruct")
+        ):
+            raise ValueError(
+                f"Invalid verdicts or test additions for {source}, {index}, {offset}"
+            )
+        seen.add((index, offset))
+        if status != "accepted":
+            if slot != -1:
+                raise ValueError("A withheld input has a training slot")
+            continue
+        if (
+            set(votes) - {"p", "-"}
+            or not 0 <= slot < meta["sources"][source]["rows"]
+            or (source, slot) in slots
+        ):
+            raise ValueError(
+                f"Invalid, disputed or repeated selection for {source}, slot {slot}"
+            )
+        slots.add((source, slot))
+        by_file[index][offset] = Pick(source, slot, addition)
+    if len(seen) != meta["reserved"] + meta["screened"] or len(slots) != sum(
+        s["rows"] for s in meta["sources"].values()
+    ):
+        raise ValueError("Incomplete review or missing output slots")
+    return by_file
+
+
+def _selected(
+    path: Path, picks: dict[int, Pick], meta: Manifest
+) -> Iterator[tuple[Pick, bytes]]:
+    pending = dict(picks)
+    for offset, raw in enumerate(_read_rows(path)):
+        pick = pending.pop(offset, None)
+        if pick is None:
+            continue
+        row = dict(raw)
+        if pick.addition:
+            row["unit_tests"] = [
+                *extract_row_unit_tests(raw),
+                *meta["test_additions"][pick.addition - 1],
+            ]
+        yield pick, _encode(row)
+        if not pending:
+            break
+    if pending:
+        raise ValueError(f"Selected offsets beyond end of {path}")
+
+
+def restore_imports(
+    bundle: Path, mirror: Path, output: Path, meta: Manifest, *, fetch: bool
+) -> None:
+    """Reconstruct raw, amended inputs in review order and verify every file."""
+    selected = selections(bundle, meta)
+    config = checked(bundle / "data.json", meta["config_sha256"])
+    settings = cast("dict[str, dict[str, str]]", json.loads(config.read_bytes()))
+    if settings["curated_sft_sha256"] != {
+        key: spec["sha256"] for key, spec in meta["sources"].items()
+    }:
+        raise ValueError("Source inventory diverged from the builder configuration")
+    _ = shutil.copyfile(config, output / "data.json")
+    streams: dict[str, dict[int, bytes]] = defaultdict(dict)
+    for index, picks in sorted(selected.items()):
+        path = _shard_path(mirror, meta["shards"][index], fetch=fetch)
+        for pick, encoded in _selected(path, picks, meta):
+            streams[pick.source][pick.slot] = encoded
+    for source, spec in meta["sources"].items():
+        path = output / f"{source}.jsonl"
+        rows = streams.pop(source)
+        with path.open("xb") as dest:
+            dest.writelines(rows[i] for i in range(spec["rows"]))
+        _ = checked(path, spec["sha256"])
+
+
+def recover(
+    bundle: Path,
+    mirror: Path,
+    output: Path,
+    *,
+    fetch: bool = False,
+    inputs_only: bool = False,
+) -> None:
+    """Publish only a complete replay into a new directory."""
+    if output.exists():
+        raise FileExistsError(output)
+    meta = cast("Manifest", json.loads((bundle / "manifest.json").read_bytes()))
+    if meta["schema"] != 1:
+        raise ValueError("Unsupported SFT input manifest version")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp) / "inputs"
+        stage.mkdir(mode=0o700)
+        restore_imports(bundle, mirror, stage, meta, fetch=fetch)
+        if not inputs_only:
+            tok = stage / "tokenizer.json"
+            with (
+                gzip.open(bundle / "tokenizer.json.gz", "rb") as source,
+                tok.open("xb") as destination,
+            ):
+                shutil.copyfileobj(source, destination)
+            _ = checked(tok, meta["tokenizer_sha256"])
+            result = replay(stage, bundle / "order.tsv.gz", tok, set(meta["sources"]))
+            if result != (
+                meta["preview_rows"],
+                meta["preview_scored"],
+                meta["wire_sha256"],
+            ):
+                raise ValueError("Preview counts, token IDs or loss masks changed")
+            _ = checked(stage / "train.jsonl", meta["preview_sha256"])
+        _ = stage.rename(output)
+
+
+def main() -> None:
+    """Restore locally or fetch missing pinned shards on explicit request."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument("--bundle", type=Path, default=_Options.bundle)
+    _ = parser.add_argument("--mirror", type=Path, required=True)
+    _ = parser.add_argument("--out", type=Path, required=True)
+    _ = parser.add_argument("--fetch", action="store_true")
+    _ = parser.add_argument(
+        "--inputs-only",
+        action="store_true",
+        help="Restore only the curated source files and data.json",
+    )
+    args = parser.parse_args(namespace=_Options())
+    recover(
+        args.bundle,
+        args.mirror,
+        args.out,
+        fetch=args.fetch,
+        inputs_only=args.inputs_only,
+    )
+
+
+if __name__ == "__main__":
+    main()

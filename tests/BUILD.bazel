@@ -554,6 +554,19 @@ py_test(
 )
 
 py_test(
+    name = "test_recover_sft",
+    size = "small",
+    srcs = ["test_recover_sft.py"],
+    data = ["//configs/posttrain:sft_v9"],
+    deps = [
+        ":tiny_tokenizer",
+        "//src/aro/data:chat_format",
+        "//tools:recover_sft",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_scaling_corpus",
     size = "small",
     srcs = ["test_scaling_corpus.py"],
@@ -767,6 +780,7 @@ pyright_test(
         ":test_public_eval",
         ":test_rational_ffn_gate",
         ":test_readout_hopper_opt",
+        ":test_recover_sft",
         ":test_scaling_corpus",
         ":test_scaling_runner",
         ":test_sota_corpus",

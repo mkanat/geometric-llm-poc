@@ -1,0 +1,674 @@
+{
+  "audit_sha256": "7c1ee3bf4409093a271111bb645e253c28a1a01431123f0c8f9ecebf39d2a854",
+  "audits": [
+    {
+      "assessed": 1344,
+      "audit_id": "1dd7635e20e4ab9a09b2c9bfe03cf35d456542b2713f38b609f9d4a255b09e4e",
+      "case": "r01",
+      "held": 1695,
+      "limits": {
+        "extra_per_source": {
+          "helpsteer2": 80,
+          "hotpotqa": 80,
+          "local_if": 80,
+          "no_robots": 80,
+          "opencodeinstruct": 80,
+          "openmathinstruct2": 80,
+          "smoltalk2_rewrite": 80,
+          "smoltalk2_summarize": 80,
+          "squad_evidence": 80,
+          "tulu3_wildchat": 80
+        },
+        "max_row_rate": 0.1,
+        "max_token_share": 0.12,
+        "source_limits": {
+          "local_*": {
+            "max_sample_rate": 0.01
+          },
+          "opencodeinstruct": {
+            "max_sample_rate": 0.1
+          },
+          "openmathinstruct2": {
+            "max_sample_rate": 0.12
+          }
+        }
+      },
+      "ordered_sha256": "eeb1e197d45c860de750018868d5ac2e8cc3d51126f7302f20acc639a813d84f",
+      "review_sha256": [
+        "89a7900d80e60c197d0d3b1891343c40bb49912b951ad93c5774101b1656386a",
+        "008581740c57fb1992257ed27e6b077a8b4cdba3c1dd180549defbbc1e9e0d32"
+      ],
+      "rows": 2764,
+      "seed": 421275,
+      "stage": "pre",
+      "train_sha256": "a6838fa8b553c0716c5f6c79b6a903da228430a507e724ed7aa9b06a6166fef8",
+      "votes_sha256": "d277ace27f2750e4252f8de3191480c2dfb77ed5c46bd89b30c760c1fb5753e3"
+    },
+    {
+      "assessed": 1310,
+      "audit_id": "ee07d4a968a5471cdb7cfa40106bd4752d699d99dae00764d8f8675bef64ff95",
+      "case": "r02",
+      "held": 122,
+      "limits": {
+        "extra_per_source": {
+          "helpsteer2": 80,
+          "hotpotqa": 80,
+          "local_if": 80,
+          "no_robots": 80,
+          "opencodeinstruct": 80,
+          "openmathinstruct2": 80,
+          "smoltalk2_rewrite": 80,
+          "smoltalk2_summarize": 80,
+          "squad_evidence": 80,
+          "tulu3_wildchat": 80
+        },
+        "max_row_rate": 0.1,
+        "max_token_share": 0.12,
+        "source_limits": {
+          "local_*": {
+            "max_sample_rate": 0.01
+          },
+          "opencodeinstruct": {
+            "max_sample_rate": 0.1
+          },
+          "openmathinstruct2": {
+            "max_sample_rate": 0.12
+          }
+        }
+      },
+      "ordered_sha256": "4394e08e30edc77828d49cd4a27e5d15bb270115c7fb2eb13351e5f7fe76c2dc",
+      "review_sha256": [
+        "5343e52177d52282541dd03742e025d61faacbb1ecab5df358e09304c01ad133",
+        "96e2b9306f66df34b070fde61fbb4ae68ae049c5022eaf451d52ae8878d2dad5"
+      ],
+      "rows": 1310,
+      "seed": 431275,
+      "stage": "pre",
+      "train_sha256": "adeceae72934380b5327cde477971304925680ee4c0b11b05daffe330ab0f3d8",
+      "votes_sha256": "bef29df61dbf2c7c18294f0a8dd854a9bd49a58dfed87ab75ef2ed06b1d8af4e"
+    }
+  ],
+  "batch_seed": 42,
+  "case": "r02",
+  "config_sha256": "171fc00b75f2a66a52ef3879126ac883f46b82f30561a424f81b2b93922ac54e",
+  "frozen_controls_sha256": "9989c892133a6b7a4d41a29ddf02cc67287d58b2b9e6693d169146db5ad7ecd1",
+  "order_sha256": "4a39fae35eff6f7a3e7a5f358a048908e5542ec82a30785255ca26bed07e7ce9",
+  "preview_rows": 177542,
+  "preview_scored": 16814330,
+  "preview_sha256": "adeceae72934380b5327cde477971304925680ee4c0b11b05daffe330ab0f3d8",
+  "reserve_only_shards": [
+    {
+      "path": "SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "3a9b259b3a3f4b399a571e8760cc1ed0b668a73920b2f2bda6722a11195c9e58",
+      "size": 899491
+    }
+  ],
+  "reserve_sha256": "b9035d663ee31dd4fbff9104ddad2f96d600751fca68551f5c6b393c757c94c4",
+  "reserved": 10366,
+  "reserved_rendered_sha256": "9f420aff08541bf993d6e530efea0080ebd74b53a29ad565fbda21e68f5fd88a",
+  "schema": 1,
+  "screen_sha256": "74867fe8ae1b1de24c989e4106949dbf244c6cec38217a47ab2c337da276eca9",
+  "screened": 160022,
+  "shards": [
+    {
+      "path": "data/train-00011-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "266733a7eca8c245defc555b21345de524c5a294c557f50919c4e2f0183167d1",
+      "size": 154017621
+    },
+    {
+      "path": "data/train-00016-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "74b6ec1be10956f97fd19e9066d6740557f85176e023d8578e4b67a25b36d96a",
+      "size": 139989167
+    },
+    {
+      "path": "data/train-00014-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a2500ad51a54d0e62a96655a7dd468ff52f288ea3a02c7b380ded207d868a776",
+      "size": 154560043
+    },
+    {
+      "path": "data/train-00005-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c60c3fd7160709a0ac6a3e23ff9d1fe8ff3d8810b1fea12d61741ca6710bd3bd",
+      "size": 117103252
+    },
+    {
+      "path": "data/train-00010-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c887eb84ebc90ff8b16db7f896d5b3386e4f315fea1ee7c97feece19da288ac7",
+      "size": 132511783
+    },
+    {
+      "path": "data/train-00007-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2839de0d6c4d1691710dbc63f43cd816e7c02a943f8e2c07087bbf5fa26172ce",
+      "size": 113867035
+    },
+    {
+      "path": "data/train-00025-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "e24337755630b41911f8303882c52aa46dfec3a499616110d38e5b34825d7a37",
+      "size": 145021888
+    },
+    {
+      "path": "data/train-00017-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7bf03f8606c18a93ca5e07b6af252e30de46b5609b2aa60133d8fe78c4c30154",
+      "size": 154488894
+    },
+    {
+      "path": "data/train-00024-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "5a7d6cee09d56a30fdb6629d6e2ef4ad5f24d2e19c07c8ecb4d8e9e1df106c0a",
+      "size": 150058021
+    },
+    {
+      "path": "data/train-00027-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7f8987c9f00ff21c87bf50503c82152f2fd17684f7a42fd83632373ae395c691",
+      "size": 145240836
+    },
+    {
+      "path": "data/train-00029-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "e50ae799468e3b41cb180155f70ce21ad6fcbdd6081c67cd1f97cc1aaf2bfa1a",
+      "size": 146291069
+    },
+    {
+      "path": "data/train-00003-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "19aed4cc15ea04b3e9d842cb5bed9222fd4b0b84d59a206d4768642a27a82046",
+      "size": 118088378
+    },
+    {
+      "path": "data/train-00002-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "3fe342d7fb8616f4619a1f9183b71b42d9da3f5e68b9d1ca6d3afd6dbaee5037",
+      "size": 115849397
+    },
+    {
+      "path": "data/train-00015-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7c610eec02f39206a87aa9a897f0b9b5764816d57b9c0a0cba3ab970127162c2",
+      "size": 149728149
+    },
+    {
+      "path": "data/train-00028-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a454c4dbaaada41a018398c3b831bf5395b4e29a20f6c966cce4134258eb310c",
+      "size": 153829646
+    },
+    {
+      "path": "data/train-00001-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2e822b1c8503683ab58aafe9eccbc546925f87bec45ced9b6040a43275e1d1d0",
+      "size": 117050851
+    },
+    {
+      "path": "data/train-00022-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "b455bbb48193d0d05c59d1389c32e1d944ac454624f6716111968f1690c0886e",
+      "size": 145842408
+    },
+    {
+      "path": "data/train-00019-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a524fd4e65679b2f63c72cf34d34d0b9fde602cb91e47f30aa4cce20440d2120",
+      "size": 138179442
+    },
+    {
+      "path": "data/train-00004-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "f25821f82620fa5687d914e20c5ced9639618597f8312b2839ab9fabc1ff6916",
+      "size": 118220482
+    },
+    {
+      "path": "data/train-00013-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2dc8c89d6577b336fb0393436bd0b7706d2a7c1c1ab3a96358d36fa2c7afc83c",
+      "size": 147068255
+    },
+    {
+      "path": "data/train-00000-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "342757e0c6b706c8f68cf0a867ead5c417d0273726453dbcfc934f5c3c6ca891",
+      "size": 133476478
+    },
+    {
+      "path": "data/train-00021-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "87834c5f7e71d161a2c8478add66ee72682791d5741a21bdf67031244f823d5f",
+      "size": 149873743
+    },
+    {
+      "path": "data/train-00012-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "652d565412829057df94cfefe419a009b2b9fff468e7aeafcfadc31573d4985a",
+      "size": 141178042
+    },
+    {
+      "path": "data/train-00009-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c68c0fd487bdbfffef143ce898cc4af4f1dcae411099917d61484e7e47d331b7",
+      "size": 127106336
+    },
+    {
+      "path": "data/train-00018-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "4fb17d9a99408916ab6acd1d8ad63d7d1c918e4881c715bb6e16f1e1c95d6d04",
+      "size": 131210694
+    },
+    {
+      "path": "data/train-00031-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "af0e8dbea0889b57651e9f7ac15e74ceee39cb8c33cbcaacfd443443ba26993c",
+      "size": 151902635
+    },
+    {
+      "path": "data/train-00008-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "068b8d894e8a4c4ac98c50eb47677fa457a316481ca9e9fb35957c8a065cd0e3",
+      "size": 121029590
+    },
+    {
+      "path": "data/train-00006-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "0d75dcebe8848f719c1feee7ec73752359a2e22a97596f86928462ea4cf75210",
+      "size": 120968358
+    },
+    {
+      "path": "data/train-00026-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "d4be4c94965f09ede41a91154240bf495a0508247bbc57b9186a072858de3e1b",
+      "size": 149860137
+    },
+    {
+      "path": "data/train-00030-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "1905b83021f20f14acd93a294a363c79e2e8ba67fd619401cafebfb30c03019d",
+      "size": 144841412
+    },
+    {
+      "path": "data/train-00023-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "5ce7d1297f3e970b94209e2c7c997336cb39a6599fc14c7dda4d38f2fc14aa50",
+      "size": 154577297
+    },
+    {
+      "path": "data/train-00020-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c00b39b733ea7ae0141b7402b5e4c78645ceb72fe5479a5e669df20e0d74f992",
+      "size": 153999706
+    },
+    {
+      "path": "train.jsonl.gz",
+      "repo": "nvidia/HelpSteer2",
+      "revision": "990b2711a36180dd19d9c94b8627844866f8982a",
+      "sha256": "c0d7e91d738d42e8a08070db26c4c09a9c7631308e1f0fd380ff43d130c9f713",
+      "size": 11315813
+    },
+    {
+      "path": "distractor/train-00000-of-00002.parquet",
+      "repo": "hotpotqa/hotpot_qa",
+      "revision": "1908d6afbbead072334abe2965f91bd2709910ab",
+      "sha256": "76d3bb3048a7cc73c1958107c0c5872a00d7e7d00c105b81e92f6769e7822e68",
+      "size": 165624177
+    },
+    {
+      "path": "distractor/train-00001-of-00002.parquet",
+      "repo": "hotpotqa/hotpot_qa",
+      "revision": "1908d6afbbead072334abe2965f91bd2709910ab",
+      "sha256": "713661628434fbb19fff7392e2e321e4ed107e3c7c7784d0690946e5f722763f",
+      "size": 166162479
+    },
+    {
+      "path": "data/train_2M-00005-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "cbec946a2d112ea588404a14d86417dd064deacb487021bb1e11774209b9d962",
+      "size": 217354904
+    },
+    {
+      "path": "data/train_2M-00000-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "0e5070d547da061cfbfffe9ef519c3cf2eb3c21de788cccea26a38b2bdbb667d",
+      "size": 217111239
+    },
+    {
+      "path": "data/train_2M-00001-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "f535f58681886c75776ef5686f93bcee9d719df494569a3b9ce1ae71b05f9b55",
+      "size": 217005501
+    },
+    {
+      "path": "data/train_2M-00002-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "3b9e9306db9e765dd7391b8dd8fbc79a2c5cf4c1fc9fcd1e6c764a8c2426a921",
+      "size": 216866168
+    },
+    {
+      "path": "data/train_2M-00004-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "478feb390152e7cfc67f28d4c373d84988c6bac500d3aeb97af944f72b1cf9ab",
+      "size": 217194214
+    },
+    {
+      "path": "data/train_2M-00003-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "0b758d1e798f428121822837cf37d96ccbf704c4f8ea1fa80a49b54d3bb5d838",
+      "size": 217202298
+    },
+    {
+      "path": "data/train-00000-of-00006.parquet",
+      "repo": "allenai/tulu-3-sft-mixture",
+      "revision": "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+      "sha256": "41d4524345443ccca4202df2f01d84d84371afcde36f637178e0e2bcd14f79c7",
+      "size": 361046463
+    },
+    {
+      "path": "SFT/smoltalk_smollm3_smol_rewrite_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "1110d0987dc8a957c5dfcd0081fe6592fc7ed58c77458225823f30321f1fc5dd",
+      "size": 38520379
+    },
+    {
+      "path": "SFT/hermes_function_calling_v1_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "3b4ffeafc6fbed9075243421634f6c51aef5c714a64a0a1402df24d362afa943",
+      "size": 10817864
+    },
+    {
+      "path": "SFT/OpenHermes_2.5_no_think-00001-of-00002.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "413ebcdb80f5cee9ec88e058ef6b01162e9295cac4c1fd8aa2bacf033fdf7569",
+      "size": 159235494
+    },
+    {
+      "path": "SFT/OpenHermes_2.5_no_think-00000-of-00002.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "361dc3999f56e91339902d46635c809e2f5896b527cb8a1b0ab173b1caaf1e61",
+      "size": 163905551
+    },
+    {
+      "path": "SFT/smoltalk_smollm3_smol_summarize_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "0c93495be662ae510d9291e12d4fd53399720bbd1f0bcbfd5b399db3f64dc8f2",
+      "size": 117437641
+    },
+    {
+      "path": "plain_text/train-00000-of-00001.parquet",
+      "repo": "rajpurkar/squad",
+      "revision": "7b6d24c440a36b6815f21b70d25016731768db1f",
+      "sha256": "ea7f52bac024f6b1bdc7aaa2a4ee302cba8c2fdc8d4a235cf18a9a5196b6175b",
+      "size": 14458314
+    },
+    {
+      "path": "data/train-00000-of-00001.parquet",
+      "repo": "argilla/Synth-APIGen-v0.1",
+      "revision": "20107f6709aabd18c7f7b4afc96fe7bfe848b5bb",
+      "sha256": "c09cec09e20f5a90a82358c38cbffd9b5b50ab43d3f2c58f678881167b233f96",
+      "size": 29656761
+    },
+    {
+      "path": "data/train-00001-of-00006.parquet",
+      "repo": "allenai/tulu-3-sft-mixture",
+      "revision": "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+      "sha256": "c612164eabfacb99e37de582bf91712f878602755cf87daaa514bdeebec71f56",
+      "size": 477019443
+    }
+  ],
+  "shuffle_buffer": 2048,
+  "source_review": "0039f07091dc45cda63db377b52013be9a8c154cc211f37e6088ba0ce682e3f9",
+  "sources": {
+    "helpsteer2": {
+      "license": "NVIDIA HelpSteer2. CC-BY-4.0",
+      "rows": 1171,
+      "sha256": "b1810105feac01cb9f3c832d3fd6db67e2d7b2a9023a9450e236b014e9dbc4ed"
+    },
+    "hotpotqa": {
+      "license": "CC-BY-SA-4.0",
+      "rows": 8566,
+      "sha256": "7505b80d23f101299c1abe1d198a7a5ebf8718457697a0c0ce49a79f42945bac"
+    },
+    "no_robots": {
+      "license": "HuggingFaceH4/no_robots via Tulu 3. CC-BY-NC-4.0",
+      "rows": 3781,
+      "sha256": "d4297bee4df3ac570f4f821a28106c2b04722b3cbcce8eae796a2aecad5f8674"
+    },
+    "opencodeinstruct": {
+      "license": "CC-BY-4.0",
+      "rows": 44146,
+      "sha256": "151841471639797b1949a29c2cdbd4d81a1e4526a23eeae4037d48a6fcab164c"
+    },
+    "openmathinstruct2": {
+      "license": "CC-BY-4.0",
+      "rows": 14944,
+      "sha256": "3176a66748879998fb6f3f0d54a39db63cfa7a74e62d6f7b578f71c3a66c17ad"
+    },
+    "smoltalk2_hermes": {
+      "license": "Apache-2.0",
+      "rows": 326,
+      "sha256": "6934d0abff46e9fa4677628ee3537b345542aea73eb003455696e7472d10cfc8"
+    },
+    "smoltalk2_openhermes": {
+      "license": "OpenHermes 2.5 via SmolTalk2. Apache-2.0",
+      "rows": 556,
+      "sha256": "5bda5a98cec23c165b9c38a15c603c0b0ad11b3ef37270ce720cc5f78a4cc084"
+    },
+    "smoltalk2_rewrite": {
+      "license": "Apache-2.0",
+      "rows": 11824,
+      "sha256": "d4e7f8312bb465cd521cb6f778960e14a972bbbbb3617229ebb4d35e211a37a8"
+    },
+    "smoltalk2_summarize": {
+      "license": "Apache-2.0",
+      "rows": 15574,
+      "sha256": "bd448d80a278c1b85b74457c2e1a49eb7a281d8c4e53708e179496565d721fe1"
+    },
+    "squad_evidence": {
+      "license": "SQuAD 1.1, Rajpurkar et al. Adapted extraction and quotation prompts. CC-BY-SA-4.0",
+      "rows": 15385,
+      "sha256": "5252b85a08a3f8f8eb6715bd1e04c121bee2f5b2505622395f108d4daee2fc22"
+    },
+    "synth_apigen": {
+      "license": "Apache-2.0",
+      "rows": 3743,
+      "sha256": "325da23466d9066a2d666cb3c8243acaaac955a9236014db4f8529094b038137"
+    },
+    "tulu3_wildchat": {
+      "license": "WildChat via Tulu 3. Preserve upstream terms and attribution.",
+      "rows": 2181,
+      "sha256": "222cc04ee36eda55c7a02e6b4370a6c45b43cd76453191296c9935e20f515193"
+    }
+  },
+  "stage": "preview",
+  "status": "hold",
+  "test_additions": [
+    [
+      "assert is_prime(1) is False",
+      "assert is_prime(2) is True",
+      "assert is_prime(49) is False",
+      "assert is_prime(121) is False",
+      "assert is_prime(127) is True",
+      "assert is_prime(143) is False",
+      "assert is_prime(169) is False",
+      "assert is_prime(97) is True"
+    ],
+    [
+      "assert factorial(1) == 1",
+      "assert factorial(4) == 24",
+      "assert factorial(7) == 5040",
+      "assert factorial(10) == 3628800"
+    ],
+    [
+      "assert check_prime(1) is False",
+      "assert check_prime(2) is True",
+      "assert check_prime(49) is False",
+      "assert check_prime(121) is False",
+      "assert check_prime(127) is True",
+      "assert check_prime(143) is False",
+      "assert check_prime(169) is False",
+      "assert check_prime(97) is True"
+    ],
+    [
+      "assert max_profit([3, 2, 8, 1, 4]) == 6",
+      "assert max_profit([5, 2, 1, 1]) == 0",
+      "assert max_profit([8, 1, 3, 1, 3, 4]) == 3"
+    ],
+    [
+      "assert calculate_factorial(1) == 1",
+      "assert calculate_factorial(4) == 24",
+      "assert calculate_factorial(7) == 5040",
+      "assert calculate_factorial(10) == 3628800"
+    ],
+    [
+      "assert reverse_string('abcde') == 'edcba'",
+      "assert reverse_string('aaba') == 'abaa'",
+      "assert reverse_string('babcdabab') == 'babadcbab'"
+    ],
+    [
+      "assert sort_list([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert sort_list([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert sort_list([1]) == [1]"
+    ],
+    [
+      "assert compute_factorial(1) == 1",
+      "assert compute_factorial(4) == 24",
+      "assert compute_factorial(7) == 5040",
+      "assert compute_factorial(10) == 3628800"
+    ],
+    [
+      "assert is_leap_year(1900) is False",
+      "assert is_leap_year(2000) is True",
+      "assert is_leap_year(2024) is True",
+      "assert is_leap_year(2023) is False",
+      "assert is_leap_year(2100) is False",
+      "assert is_leap_year(2400) is True"
+    ],
+    [
+      "assert maxProfit([3, 2, 8, 1, 4]) == 6",
+      "assert maxProfit([5, 2, 1, 1]) == 0",
+      "assert maxProfit([8, 1, 3, 1, 3, 4]) == 3"
+    ],
+    [
+      "assert is_prime_number(1) is False",
+      "assert is_prime_number(2) is True",
+      "assert is_prime_number(49) is False",
+      "assert is_prime_number(121) is False",
+      "assert is_prime_number(127) is True",
+      "assert is_prime_number(143) is False",
+      "assert is_prime_number(169) is False",
+      "assert is_prime_number(97) is True"
+    ],
+    [
+      "assert merge_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert merge_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert merge_sort([1]) == [1]"
+    ],
+    [
+      "assert quicksort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert quicksort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert quicksort([1]) == [1]"
+    ],
+    [
+      "assert find_gcd(49, 77) == 7",
+      "assert find_gcd(11, 22) == 11",
+      "assert find_gcd(19, 31) == 1",
+      "assert find_gcd(12, 12) == 12"
+    ],
+    [
+      "assert gcd(49, 77) == 7",
+      "assert gcd(11, 22) == 11",
+      "assert gcd(19, 31) == 1",
+      "assert gcd(12, 12) == 12"
+    ],
+    [
+      "assert find_factorial(1) == 1",
+      "assert find_factorial(4) == 24",
+      "assert find_factorial(7) == 5040",
+      "assert find_factorial(10) == 3628800"
+    ],
+    [
+      "assert bubble_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert bubble_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert bubble_sort([1]) == [1]"
+    ],
+    [
+      "assert insertion_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert insertion_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert insertion_sort([1]) == [1]"
+    ],
+    [
+      "assert selection_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert selection_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert selection_sort([1]) == [1]"
+    ],
+    [
+      "assert greatest_common_divisor(49, 77) == 7",
+      "assert greatest_common_divisor(11, 22) == 11",
+      "assert greatest_common_divisor(19, 31) == 1",
+      "assert greatest_common_divisor(12, 12) == 12"
+    ],
+    [
+      "assert check_leap_year(1900) is False",
+      "assert check_leap_year(2000) is True",
+      "assert check_leap_year(2024) is True",
+      "assert check_leap_year(2023) is False",
+      "assert check_leap_year(2100) is False",
+      "assert check_leap_year(2400) is True"
+    ],
+    [
+      "assert quick_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert quick_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert quick_sort([1]) == [1]"
+    ]
+  ],
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "wire_sha256": "7482ea6b6f7bdb2d2b5c59ba80c39bc325c7ebf0d73a512bc14dcc4123560f8f"
+}

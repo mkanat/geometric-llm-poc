@@ -76,7 +76,7 @@ class _AROModelProto(Protocol):
 
     def encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor: ...
 
-    def normalized_vocab_dist_sq(
+    def vocab_gap_scores(
         self, pred_pts: Tensor, frame: EmergentSpatialFrame
     ) -> Tensor: ...
 
@@ -494,7 +494,7 @@ class StaticInferenceSession:
         return x, s
 
     def _d2_hat_from_points(self, pred_pts: Tensor) -> Tensor:
-        return self.model.normalized_vocab_dist_sq(pred_pts, self.frame)
+        return self.model.vocab_gap_scores(pred_pts, self.frame)
 
     def probs_from_points(self, pred_pts: Tensor, *, temperature: float = 1.0) -> Tensor:
         """Convert predicted points `(B, T, C, N)` to probabilities `(B, T, V)` at sharpness `gamma / T`."""

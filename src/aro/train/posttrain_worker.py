@@ -12,12 +12,16 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib
 import json
 import math
+import os
+import random
 import re
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -26,7 +30,10 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 import numpy as np
 import torch
 
-from aro.data.benchmark_registry import stable_json_sha256
+from aro.data.benchmark_registry import (
+    DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
+    stable_json_sha256,
+)
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
@@ -36,6 +43,7 @@ from aro.data.chat_format import (
     render_generation_prefix,
 )
 from aro.data.posttrain_data import (
+    load_bucket_metas,
     normalize_fingerprint,
     plan_bucket_schedule,
     read_batch,
@@ -70,8 +78,8 @@ from aro.data.scaling_corpus import (
 )
 from aro.geometry import prewarm_static_geometry_cache
 from aro.inference import StaticInferenceSession, compile_decode_layers
-from aro.kernels import fast_hopper_mode, hopper_fp8_mode
-from aro.nn_utils import backward_loss, highest_precision_scope, module_device
+from aro.kernels import aro_runtime_mode, fast_hopper_mode, hopper_fp8_mode
+from aro.nn_utils import backward_loss, highest_precision_scope, module_device, seed_all
 from aro.train.distributed import (
     CoalescedGradAllReducer,
     allreduce_any_bool_,
@@ -85,14 +93,27 @@ from aro.train.modal_train import (
     portable_compile_cache_scope_for_tag,
     posttrain_compile_workload_tag,
 )
+from aro.train.posttrain_admission import (
+    PRIVATE_TRIAL,
+    V5_PATH,
+    V5_SHA,
+    reviewed_campaign,
+    trial_exposure,
+    trial_update_order,
+    validate_worker_admission,
+)
+from aro.train.posttrain_assessment import Assessment, public_confirmation
+from aro.train.posttrain_calibration import TRIAL_STEPS, SftCalibration, trial_summary
 from aro.train.posttrain_config import (
     DEFAULT_EVAL_MAX_NEW_TOKENS,
     EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
+    STRICT_SFT_MICROBATCH_TOKENS,
     calibration_probes_for_mode,
     eval_baseline_cache_index_relpath,
     gpu_hourly_rate_usd,
+    sft_execution_policy,
     validate_v5_c8_parent_contract,
 )
 from aro.train.posttrain_eval import (
@@ -109,7 +130,16 @@ from aro.train.posttrain_eval import (
     summarize_domain,
     validate_eval_roster,
 )
+from aro.train.posttrain_eval_calibration import dev_timings, price_public_work
 from aro.train.posttrain_losses import PairLossConfig, PolicyLossConfig, masked_nll
+from aro.train.posttrain_observability import action_domains, validate_sft_boundary
+from aro.train.posttrain_probes import load_probe_panel
+from aro.train.posttrain_retention import (
+    freeze_retention_inputs,
+    persist_retention,
+    pinned_public_items,
+    validate_retention,
+)
 from aro.train.posttrain_rewards import (
     verify_grounded,
     verify_math,
@@ -147,6 +177,7 @@ from aro.train.posttrain_sandbox import (
     qualify_sandbox_backend,
     verify_one,
 )
+from aro.train.posttrain_transfer_run import run_panel
 from aro.train.public_eval import CACHE_DIR as PUBLIC_EVAL_CACHE_DIR
 from aro.train.public_eval import DEFAULT_TASKS as PUBLIC_EVAL_TASKS
 from aro.train.public_eval import (
@@ -160,6 +191,7 @@ from aro.train.public_eval import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
+    from contextlib import AbstractContextManager
 
     from tokenizers import Tokenizer
 
@@ -171,6 +203,7 @@ if TYPE_CHECKING:
     from aro.train.posttrain_config import CalibrateForMode
     from aro.train.posttrain_eval import EvalDomain, StageName
     from aro.train.posttrain_losses import LossTerms, PrefLossMode
+    from aro.train.posttrain_probes import ProbePanel
     from aro.train.posttrain_runner import OnlineRolloutMinibatch
     from aro.train.posttrain_sandbox import SandboxBackend, SandboxRawResult
 
@@ -485,12 +518,40 @@ _CUDA_DEFAULT_CHUNK_SIZE = 2_048
 
 
 @contextmanager
-def _cuda_fast_train_ctx(dev: torch.device, *, fp8: bool) -> Generator[None]:
+def _train_numerics(dev: torch.device, *, fp8: bool, strict: bool) -> Generator[None]:
     if dev.type != "cuda":
         yield
         return
-    with fast_hopper_mode(), hopper_fp8_mode("safe" if fp8 else "off"):  # pragma: no cover
-        yield
+    if not strict:
+        with highest_precision_scope(), fast_hopper_mode(), hopper_fp8_mode("safe" if fp8 else "off"):  # pragma: no cover
+            yield
+        return
+    if fp8:
+        raise ValueError("Strict post-training cannot enable FP8")
+    env = {"TORCHINDUCTOR_NUMERICS": "strict", "TRITON_DEFAULT_FP_FUSION": "0"}
+    saved = {key: os.environ.get(key) for key in env}
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        os.environ.update(env)
+        if os.environ.get("CUBLAS_WORKSPACE_CONFIG") == ":4096:8":
+            torch.use_deterministic_algorithms(mode=True)
+        config = importlib.import_module("torch._inductor.config")
+        patch = cast("Callable[[dict[str, object]], AbstractContextManager[object]]", config.patch)
+        with (
+            highest_precision_scope(),
+            aro_runtime_mode("reference"),
+            hopper_fp8_mode("off"),
+            patch({"numerics": "strict", "triton.enable_fp_fusion": False}),
+        ):
+            yield
+    finally:
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+        for key, old in saved.items():
+            if old is None:
+                _ = os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
 
 
 @contextmanager
@@ -506,19 +567,34 @@ def _posttrain_compile_scope(  # noqa: PLR0913
 ) -> Generator[None]:
     """Restore/save portable Inductor cache, prewarm geometry, compile backbone layers, and enter CUDA train ctx."""
     use_compile = dev.type == "cuda"
-    fp8 = str(payload.get("sft_fp8", "off")) == "safe"
+    mode = str(payload.get("sft_fp8", "off"))
+    fp8 = mode == "safe"
+    strict = stage == "sft" and not fp8
+    policy = sft_execution_policy(mode, graph=bool(payload.get("campaign_attempt"))) if stage == "sft" else ""
+    if stage == "sft":
+        if payload.get("sft_execution", policy) != policy:
+            raise ValueError("SFT execution policy does not match this worker")
+        if strict and use_compile and any(p.dtype != torch.float32 for p in model.parameters()):
+            raise ValueError("Strict SFT requires FP32 weights")
+        if strict:
+            model.cfg = replace(model.cfg, readout_gap_version=2)
     uniq_lens = sorted(set(bucket_lens))
     max_len = max(uniq_lens, default=model.cfg.max_seq_len)
     mb_tokens = _CUDA_DEFAULT_MICROBATCH_TOKENS if max_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
+    if strict:
+        mb_tokens = STRICT_SFT_MICROBATCH_TOKENS
+    workload = f"{stage}_{policy}" if stage == "sft" else stage
+    if stage == "sft" and payload.get("campaign_attempt"):
+        workload += "_" + str(payload["approval_sha256"])
     tag = posttrain_compile_workload_tag(
-        stage,
+        workload,
         asdict(model.cfg),
         dtype=str(model.token_emb.dtype),
         fp8=fp8,
         bucket_lens=uniq_lens,
         microbatch_tokens=mb_tokens,
     )
-    with portable_compile_cache_scope_for_tag(
+    with _train_numerics(dev, fp8=fp8, strict=strict), portable_compile_cache_scope_for_tag(
         tag,
         use_compile=use_compile,
         output_root=output_root,
@@ -529,8 +605,7 @@ def _posttrain_compile_scope(  # noqa: PLR0913
             for b_len in uniq_lens:
                 prewarm_static_geometry_cache(b_len, dev, model.token_emb.dtype)
             model.compile_backbone_layers()
-        with _cuda_fast_train_ctx(dev, fp8=fp8):
-            yield
+        yield
 
 
 def _microbatch_rows(row_len: int, local_rows: int, dev: torch.device) -> int:
@@ -538,6 +613,12 @@ def _microbatch_rows(row_len: int, local_rows: int, dev: torch.device) -> int:
         budget = _CUDA_DEFAULT_MICROBATCH_TOKENS if row_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
         return max(1, min(local_rows, budget // row_len))
     return 1
+
+
+def _sft_microbatch_rows(row_len: int, local_rows: int, dev: torch.device, payload: dict[str, object]) -> int:
+    if dev.type == "cuda" and payload.get("sft_fp8", "off") == "off":
+        return max(1, min(local_rows, STRICT_SFT_MICROBATCH_TOKENS // row_len))
+    return _microbatch_rows(row_len, local_rows, dev)
 
 
 def _default_chunk_size(dev: torch.device) -> int:
@@ -551,7 +632,29 @@ def _hourly_rate_from_payload(payload: dict[str, object], world_size: int, devic
     return gpu_hourly_rate_usd(gpu_spec) * world_size
 
 
-def _run_sft_stage(  # noqa: PLR0913
+def _verified_probe_panel(tok_path: Path | None, tokenizer_sha256: str, expected: object) -> ProbePanel:
+    if tok_path is None:
+        raise ValueError("Strict SFT requires the verified diagnostic panel and tokenizer")
+    panel = load_probe_panel(tok_path.parent / "eval" / "dev.bin", tok_path.parent / "token_byte_lengths.bin", tokenizer_sha256)
+    if panel.digest() != expected:
+        raise ValueError("Frozen SFT diagnostic panel differs from the approved identity")
+    return panel
+
+
+def _sft_step_plan(schedule: Sequence[tuple[int, int]], *, repeat: bool) -> list[tuple[int, int, int]]:
+    """Resolve absolute step indices once so every rank and restart reads the same complete batches."""
+    seen_bucket_steps: dict[int, int] = {}
+    step_plan: list[tuple[int, int, int]] = []
+    for b_len, local_windows in schedule:
+        b_step = seen_bucket_steps.get(b_len, 0)
+        step_plan.append((b_len, local_windows, b_step))
+        seen_bucket_steps[b_len] = b_step + 1
+    if repeat:
+        step_plan = [step_plan[i] for i in trial_update_order(len(schedule))]
+    return step_plan
+
+
+def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     payload: dict[str, object],
     ctx: DistributedContext,
@@ -561,12 +664,14 @@ def _run_sft_stage(  # noqa: PLR0913
     manifest_sha256: str,
     parent_sha256: str,
     tokenizer_sha256: str,
+    tok_path: Path | None,
     corpus_sha256: str,
     attempt_dir: Path,
     output_root: Path,
     resume_from: Path | None,
     stop_deadline_unix: float | None,
     device_type: str,
+    trial: SftCalibration | None = None,
 ) -> dict[str, object]:
     dev = module_device(model)
     total_steps = int(str(payload["total_steps"]))
@@ -576,25 +681,30 @@ def _run_sft_stage(  # noqa: PLR0913
     long_frac_raw = payload.get("long_sft_fraction")
     long_frac = None if long_frac_raw is None else float(str(long_frac_raw))
     allow_wrap = bool(payload.get("allow_fixture"))
+    repeat = manifest.build_id == PRIVATE_TRIAL
+    if repeat and (allow_wrap or total_steps % 2 or not payload.get("campaign_attempt")):
+        raise ValueError("Invalid CD2 private two-pass schedule")
+    unique_steps = total_steps // 2 if repeat else total_steps
     schedule = plan_bucket_schedule(
         manifest,
-        total_steps=total_steps,
+        total_steps=unique_steps,
         batch_positions=batch_positions,
         world_size=ctx.world_size,
         max_seq_len=model.cfg.max_seq_len,
         long_fraction=long_frac,
         allow_wrap=allow_wrap,
     )
-    seen_bucket_steps: dict[int, int] = {}
-    step_plan: list[tuple[int, int, int]] = []
-    for b_len, local_windows in schedule:
-        b_step = seen_bucket_steps.get(b_len, 0)
-        step_plan.append((b_len, local_windows, b_step))
-        seen_bucket_steps[b_len] = b_step + 1
+    track_sft = not manifest.is_fixture
+    probe_panel = (
+        _verified_probe_panel(tok_path, tokenizer_sha256, payload.get("sft_probe_sha256"))
+        if track_sft and payload.get("sft_fp8", "off") == "off" else None
+    )
+    metadata = load_bucket_metas(build_dir, sorted({b for b, _ in schedule})) if track_sft else None
+    step_plan = _sft_step_plan(schedule, repeat=repeat)
 
     def _batch_fn(step: int, rank: int) -> list[object]:
         b_len, local_windows, b_step = step_plan[step]
-        micro_windows = _microbatch_rows(b_len, local_windows, dev)
+        micro_windows = _sft_microbatch_rows(b_len, local_windows, dev, payload)
         b = read_batch(
             build_dir,
             b_step,
@@ -607,19 +717,33 @@ def _run_sft_stage(  # noqa: PLR0913
         mbs: list[object] = []
         for off in range(0, local_windows, micro_windows):
             end = min(local_windows, off + micro_windows)
-            mbs.append((b.x[off:end], b.y[off:end], b.mask[off:end]))
+            tensors = (b.x[off:end], b.y[off:end], b.mask[off:end])
+            if metadata is None:
+                mbs.append(tensors)
+            else:
+                base = local_windows * (ctx.world_size * b_step + rank)
+                labels = action_domains(tensors[1], tensors[2], metadata[b_len][base + off:base + end])
+                mbs.append((*tensors, labels))
         return mbs
 
     run_cfg = StageRunConfig(
         stage="sft",
+        resume_pointer_sha256=(
+            str(payload["resume_pointer_sha256"]) if payload.get("campaign_attempt") and resume_from is not None else None
+        ),
+        track_sft=track_sft,
+        capture_sft=bool(payload.get("campaign_attempt")),
+        execution_policy=sft_execution_policy(
+            str(payload.get("sft_fp8", "off")), graph=bool(payload.get("campaign_attempt")),
+        ),
         total_steps=total_steps,
-        segment_end_step=seg_end,
+        segment_end_step=seg_end if trial is None else TRIAL_STEPS,
         peak_lr=float(str(payload["peak_lr"])),
         emb_lr_scale=float(str(payload.get("emb_lr_scale", 1.0))),
         radial_lr_scale=float(str(payload.get("radial_lr_scale", 1.0))),
         res_alpha_lr_scale=float(str(payload.get("res_alpha_lr_scale", 1.0))),
         role_pairs_lr_scale=float(str(payload.get("role_pairs_lr_scale", 1.0))),
-        save_every=int(str(payload.get("save_every", 0))),
+        save_every=0 if track_sft else int(str(payload.get("save_every", 0))),
         chunk_size=_default_chunk_size(dev),
         parent_sha256=parent_sha256,
         input_sha256=manifest_sha256,
@@ -647,11 +771,11 @@ def _run_sft_stage(  # noqa: PLR0913
             attempt_dir=attempt_dir,
             resume_from=resume_from,
             runs_root=output_root,
+            probe_panel=probe_panel, trial=trial,
         )
     if (
         payload.get("sft_scored_tokens") is not None
         and not allow_wrap
-        and res.stopped_early_reason is None
         and res.steps_completed >= total_steps
         and res.scored_tokens < int(str(payload["sft_scored_tokens"]))
     ):
@@ -660,23 +784,61 @@ def _run_sft_stage(  # noqa: PLR0913
             + f"< requested={int(str(payload['sft_scored_tokens']))}"
         )
     out = asdict(res)
+    out["sft_execution"] = run_cfg.execution_policy
+    if trial is not None:
+        if (
+            res.stopped_early_reason or res.steps_completed != TRIAL_STEPS or res.skipped_steps
+            or res.consumed_tokens != TRIAL_STEPS * 65_536 or res.scored_tokens <= 0
+        ):
+            raise ValueError("Failed or partial CD2 SFT calibration")
+        rank_evidence = trial.evidence()
+        rank_evidence.update({
+            "rank": ctx.rank,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(dev),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(dev),
+            "device_bytes": torch.cuda.mem_get_info(dev)[1],
+        })
+        ranks = all_gather_objects(rank_evidence, ctx)
+        if ctx.is_primary:
+            path = attempt_dir / f"resume_step_{TRIAL_STEPS:06d}.pt"
+            out.update(trial_summary(path, ranks))
+        for key in ("last_boundary_path", "final_infer_checkpoint_path", "final_infer_sha256"):
+            del out[key]
+        return out
     if (
         total_steps > 0
         and ctx.is_primary
         and res.steps_completed >= total_steps
-        and res.stopped_early_reason is None
     ):
-        out["scheduled_prefix_stats"] = scheduled_prefix_stats(
+        prefix = scheduled_prefix_stats(
             manifest,
             build_dir,
-            total_steps=total_steps,
+            total_steps=unique_steps,
             batch_positions=batch_positions,
             world_size=ctx.world_size,
             max_seq_len=model.cfg.max_seq_len,
             long_fraction=long_frac,
             allow_wrap=allow_wrap,
             schedule=schedule,
+            meta_by_bucket=metadata,
         )
+        if repeat:
+            prefix = trial_exposure(prefix)
+        if track_sft and not (res.last_boundary_path and res.final_infer_sha256):
+            raise ValueError("Missing final SFT boundary or inference hash")
+        if track_sft and res.last_boundary_path:
+            receipt = validate_sft_boundary(Path(res.last_boundary_path), final=True)
+            if res.final_infer_sha256 != receipt["inference_sha256"]:
+                raise ValueError("SFT inference readback differs from the worker result")
+            out["telemetry_segment_id"] = receipt["segment_id"]
+            out["telemetry_sha256"] = sha256_file(attempt_dir / "telemetry.json")
+        if track_sft and (
+            prefix["total_scored_tokens"] != res.scored_tokens
+            or prefix["total_packed_positions"] != res.consumed_tokens
+            or res.skipped_steps != 0
+        ):
+            raise ValueError("SFT completion does not reconcile with scheduled prefix or saved boundary")
+        out["scheduled_prefix_stats"] = prefix
     return out
 
 
@@ -1738,7 +1900,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     truncated = True
                     break
                 avail_w = max(1, manifest.buckets[b_len].num_windows // ctx.world_size)
-                cal_local_batch = _microbatch_rows(b_len, avail_w, dev)
+                cal_local_batch = _sft_microbatch_rows(b_len, avail_w, dev, payload)
                 b = read_batch(
                     build_dir,
                     0,
@@ -1882,6 +2044,8 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
         # Timed representative eval slice.
         if run_eval_probe and not truncated:
+            if run_sft_probe and sft_fp8_mode == "off":
+                model.cfg = replace(model.cfg, readout_gap_version=2)
             eval_slice_n = max(1, min(4, int(str(payload.get("eval_cases_per_domain", 2 if enforce_c8 else 1)))))
             eval_cap = int(str(payload.get("eval_max_new_tokens", cal_rl_cap)))
             ev_panel, ev_tasks, _, ev_chat = build_eval_panel_and_tasks(
@@ -1935,6 +2099,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "gpu": str(payload.get("gpu", "H100!")),
         "calibrate_for": calibrate_for,
         "sft_fp8": sft_fp8_mode,
+        "sft_execution": sft_execution_policy(sft_fp8_mode),
         "use_compile": dev.type == "cuda",
         "parent_sha256": parent_sha256,
         "build_id": manifest.build_id,
@@ -2090,7 +2255,9 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
             for r_idx, row in enumerate(rows_list):
                 raw_windows.append(tuple(row))
                 n_bytes = int(np.sum(blens[rows_arr[r_idx, 1:]], dtype=np.int64))
-                raw_bytes.append(max(1, n_bytes))
+                if n_bytes <= 0:
+                    raise ValueError("Raw retention requires positive UTF-8 target bytes")
+                raw_bytes.append(n_bytes)
     elif require_locked_corpus and panel_kind == "locked":
         raise ValueError(f"Locked evaluation missing required raw eval binary at {raw_bin}")
 
@@ -2144,8 +2311,10 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     cache_dir: Path,
     max_examples: int = 0,
     require_complete: bool = False,
+    pinned: bool = False,
     details_out: dict[str, object] | None,
     stop_deadline_unix: float | None,
+    timings: dict[str, float] | None = None,
 ) -> float | None:
     """Verify cache digests and score pinned public benchmarks including BoolQ and WikiText-103."""
     if not cache_dir.is_dir():
@@ -2159,16 +2328,20 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     accs: list[float] = []
     scored_tasks: list[str] = []
     wt_bpb: float | None = None
+    metrics: dict[str, dict[str, object]] = {}
+    wiki_sums: dict[str, list[float]] = {}
+    lambada_sums: list[float] = []
     truncated = False
     with highest_precision_scope(enabled=True), torch.no_grad():
         for task in POSTTRAIN_PUBLIC_EVAL_TASKS:
+            started = time.perf_counter()
             if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
                 truncated = True
                 break
             p = cache_dir / f"{task}.json"
             if not p.is_file():
                 continue
-            items = _load_verified_cached_public_task(cache_dir, task)
+            items = pinned_public_items(p, task) if pinned else _load_verified_cached_public_task(cache_dir, task)
             if max_examples > 0:
                 items = items[:max_examples]
             if task == "wikitext103":
@@ -2184,11 +2357,13 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     lengths=wt_lens,
                     tail_tokens=tail_toks,
                     task="wikitext103",
+                    nll_sums_out=wiki_sums,
                     stop_deadline_unix=stop_deadline_unix,
                 )
                 if bool(wt_res.get("truncated_by_deadline")):
                     truncated = True
                     break
+                metrics[task] = wt_res
                 wt_lengths = cast("dict[str, dict[str, object]]", wt_res.get("lengths", {}))
                 bpb_raw = wt_lengths.get(str(max(wt_lens)), {}).get("bpb_on")
                 if bpb_raw is not None:
@@ -2197,11 +2372,12 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             elif task == "lambada_openai":
                 exs = [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items]
                 res = evaluate_lambada(
-                    model, tok, exs, stop_deadline_unix=stop_deadline_unix
+                    model, tok, exs, nll_sums_out=lambada_sums, stop_deadline_unix=stop_deadline_unix
                 )
                 if bool(res.get("truncated_by_deadline")):
                     truncated = True
                     break
+                metrics[task] = res
                 accs.append(float(str(res["acc"])))
                 scored_tasks.append(task)
             else:
@@ -2220,9 +2396,14 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if bool(res.get("truncated_by_deadline")):
                     truncated = True
                     break
+                metrics[task] = res
                 accs.append(float(str(res.get("acc_norm", res["acc"]))))
                 scored_tasks.append(task)
+            if timings is not None:
+                timings[task] = time.perf_counter() - started
     if details_out is not None:
+        if pinned:
+            details_out.update(metrics=metrics, wiki_nll_sums=wiki_sums, lambada_nll_sums=lambada_sums)
         details_out["scored_tasks"] = scored_tasks
         details_out["wikitext103_bpb"] = wt_bpb
         details_out["truncated_by_deadline"] = truncated
@@ -2292,6 +2473,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
     tokenizer_path: Path | None = None,
     grounded_cases: int | None = None,
     require_locked_corpus: bool = False,
+    include_fixture_raw: bool = False,
     include_expanded: bool = True,
     targeted_preferences: bool = False,
     preference_exclusions: frozenset[str] | None = None,
@@ -2315,7 +2497,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         require_locked_corpus=require_locked_corpus,
     )
     # Never fabricate synthetic raw regression text on locked panels!
-    use_synthetic_raw = (not raw_windows) and panel_kind != "locked"
+    use_synthetic_raw = include_fixture_raw and not raw_windows and panel_kind == "dev"
     use_long = model_max_seq_len >= 8192
     contamination = 0
     g_var_pairs: tuple[
@@ -2558,6 +2740,8 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
         raw_nll_sum=primary_rep.raw_nll_sum,
         raw_scored_targets=primary_rep.raw_scored_targets,
         raw_scored_utf8_bytes=primary_rep.raw_scored_utf8_bytes,
+        raw_window_nll_sums=primary_rep.raw_window_nll_sums,
+        long_window_nll_sums=primary_rep.long_window_nll_sums,
         long_context_intact_nll=primary_rep.long_context_intact_nll,
         long_context_corrupted_nll=primary_rep.long_context_corrupted_nll,
         long_context_doc_count=primary_rep.long_context_doc_count,
@@ -2598,6 +2782,7 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
         )
         for c in cast("list[dict[str, object]]", raw["cases"])
     )
+    per_doc = cast("dict[str, list[float]] | None", raw.get("long_window_nll_sums"))
     lc_i_raw = raw["long_context_intact_nll"]
     lc_c_raw = raw["long_context_corrupted_nll"]
     return StageEvalReport(
@@ -2613,6 +2798,9 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
         raw_nll_sum=float(str(raw["raw_nll_sum"])),
         raw_scored_targets=int(str(raw["raw_scored_targets"])),
         raw_scored_utf8_bytes=int(str(raw["raw_scored_utf8_bytes"])),
+        raw_window_nll_sums=tuple(cast("list[float]", raw.get("raw_window_nll_sums", []))),
+        long_window_nll_sums=None if per_doc is None else {k: tuple(v) for k, v in per_doc.items()},
+        retention_sha256=str(raw.get("retention_sha256", "")),
         long_context_intact_nll=(
             None
             if lc_i_raw is None
@@ -2927,6 +3115,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     output_root: Path,
     attempt_dir: Path,
     stop_deadline_unix: float | None,
+    assessment: Assessment | None = None,
 ) -> dict[str, object]:
     panel_kind = cast("Literal['dev', 'locked']", str(payload.get("eval_panel", "dev")))
     default_cases = LOCKED_EVAL_CASES_PER_DOMAIN if panel_kind == "locked" else 4
@@ -2940,6 +3129,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     bt = token_id_byte_table(tok)
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
     allow_fixture = bool(payload.get("allow_fixture"))
+    if panel_kind not in {"dev", "locked"} or (enforce_c8 and allow_fixture):
+        raise ValueError("Invalid evaluation panel or production fixture override")
     require_locked_evidence = panel_kind == "locked" and not allow_fixture
     public_limit = 0 if panel_kind == "locked" else int(str(payload.get("public_eval_max_examples", 0)))
     raw_backend = _resolve_sandbox_backend(
@@ -2947,6 +3138,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         allow_subprocess=not enforce_c8,
     )
     metered_backend = _MeteredSandboxBackend(raw_backend)
+    if payload.get("campaign_attempt"):
+        qualify_sandbox_backend(metered_backend)
     exclusions = _load_build_exclusions(
         build_dir,
         manifest=manifest,
@@ -2985,9 +3178,24 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         tokenizer_path=tok_path,
         grounded_cases=grounded_cases,
         require_locked_corpus=require_locked_evidence,
+        include_fixture_raw=allow_fixture and not enforce_c8,
         targeted_preferences=eval_stage_name == "pref",
         preference_exclusions=exclusions if build_dir is not None and not allow_fixture else None,
     )
+    pub_cache_dir = (
+        _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
+        if payload.get("public_eval_cache_dir")
+        else PUBLIC_EVAL_CACHE_DIR
+    )
+    retention_root = output_root / "posttrain" / "eval_cache" / "retention"
+    retention = None
+    if enforce_c8:
+        retention = freeze_retention_inputs(
+            panel, tok, tok_path, pub_cache_dir, max_examples=public_limit,
+            sandbox=str(payload.get("sandbox_backend", "modal")),
+            runtime=f"{torch.__version__}-{dev.type}-{ctx.world_size}",
+        )
+        panel = replace(panel, verifier_version=f"{panel.verifier_version}-{retention.sha256}")
     panel_sha = panel.sha256()
     export_dev_preferences = panel_kind == "dev" and eval_stage_name == "pref"
     evidence_dir = attempt_dir / "dev_preference"
@@ -3000,13 +3208,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if ref_report.panel_sha256 != panel_sha:
             raise ValueError("Reference and child reports must come from the exact same frozen panel")
         validate_eval_roster(panel, ref_report)
-    pub_cache_dir = (
-        _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
-        if payload.get("public_eval_cache_dir")
-        else PUBLIC_EVAL_CACHE_DIR
-    )
+        if retention is not None:
+            validate_retention(retention_root, retention, ref_report)
 
-    def _run_eval_for(
+    def _run_eval_for(  # noqa: PLR0915
         mdl: AROLanguageModel,
         ckpt_sha: str,
         pub_details_out: dict[str, object] | None = None,
@@ -3014,6 +3219,11 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         *,
         preference_answers: list[dict[str, object]] | None = None,
     ) -> StageEvalReport:
+        if retention is not None:
+            mdl.cfg = replace(mdl.cfg, readout_gap_version=2)
+        if assessment is not None:
+            _ = mdl.eval()
+            assessment.qualify(mdl, ckpt_sha, check_decode=True)
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
         python_states = {
             case.case_id: PythonToolState(str(task_map[case.case_id].private_key["expected_answer"]))
@@ -3086,7 +3296,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tok,
                 cache_dir=pub_cache_dir,
                 max_examples=public_limit,
-                require_complete=require_locked_evidence,
+                require_complete=require_locked_evidence or enforce_c8,
+                pinned=enforce_c8,
                 details_out=pub_details,
                 stop_deadline_unix=stop_deadline_unix,
             )
@@ -3143,6 +3354,18 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 pub_macro,
                 panel_sha256=panel_sha,
             )
+        if retention is not None and ctx.is_primary and not rep.truncated_by_deadline:
+            rep = persist_retention(retention_root, retention, rep, pub_details)
+            for key in ("metrics", "wiki_nll_sums", "lambada_nll_sums"):
+                del pub_details[key]
+            pub_details["inputs_sha256"] = retention.sha256
+            pub_details["retention_sha256"] = rep.retention_sha256
+        if assessment is not None:
+            digest = atomic_write_json(attempt_dir / "reports" / f"{ckpt_sha}.json", asdict(rep))
+            assessment.progress({
+                "report_sha256": digest, "checkpoint_sha256": ckpt_sha, "panel_sha256": panel_sha,
+                "cases": len(rep.cases), "retention_sha256": rep.retention_sha256,
+            })
         if chat_transcripts_out is not None:
             chat_transcripts_out.extend(_collect_ordered_chat_transcripts(panel, local_chat_transcripts, ctx))
         if preference_answers is not None:
@@ -3207,6 +3430,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if enforce_c8 and expected_sha is None:
             raise ValueError(f"Production {label} requires explicit sha256")
         sha_key = str(expected_sha).strip().lower() if expected_sha is not None else sha256_file(ckpt_p)
+        if enforce_c8 and sha256_file(ckpt_p) != sha_key:
+            raise ValueError(f"{label} checkpoint bytes changed")
         cache_key = stable_json_sha256(
             {
                 "cache_version": EVAL_BASELINE_CACHE_VERSION,
@@ -3220,8 +3445,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         cache_file = output_root / "posttrain" / "eval_cache" / f"{cache_key}.json"
         cached_rep: StageEvalReport | None = None
         answers: list[dict[str, object]] = []
-        if ctx.is_primary and cache_file.is_file():
+        if ctx.is_primary and assessment is None and cache_file.is_file():
             raw_cached = cast("dict[str, object]", json.loads(cache_file.read_text(encoding="utf-8")))
+            if raw_cached.pop("cache_sha256", None) != stable_json_sha256(raw_cached):
+                raise ValueError("Evaluation cache digest mismatch")
             cand_cached = _stage_eval_report_from_dict(raw_cached)
             if (
                 cand_cached.checkpoint_sha256 == sha_key
@@ -3229,6 +3456,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 and not cand_cached.truncated_by_deadline
             ):
                 validate_eval_roster(panel, cand_cached)
+                if retention is not None:
+                    validate_retention(retention_root, retention, cand_cached)
                 cached_rep = cand_cached
                 if export_dev_preferences and write_index:
                     answers = cast("list[dict[str, object]]", raw_cached["dev_preference_answers"])
@@ -3265,6 +3494,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 cache_data["dev_preference_answers_sha256"] = stable_json_sha256(answers)
                 if write_index:
                     _write_dev_preference_evidence(evidence_dir, "parent", panel, rep, task_map, answers, tok)
+            cache_data["cache_sha256"] = stable_json_sha256(cache_data)
             _ = atomic_write_json(cache_file, cache_data)
             if write_index:
                 idx_rel = eval_baseline_cache_index_relpath(
@@ -3321,6 +3551,18 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     _ = atomic_write_json(attempt_dir / "eval_report.json", out)
                 return out
 
+        if assessment is not None and panel_kind == "dev":
+            incumbent, cached, truncated = _eval_or_load_cached_checkpoint_report(
+                V5_PATH, expected_sha=V5_SHA, label="Dev incumbent", write_index=False,
+            )
+            if (
+                cached or truncated or incumbent is None or incumbent.checkpoint_sha256 != V5_SHA
+                or incumbent.panel_sha256 != child_report.panel_sha256
+            ):
+                raise ValueError("Missing matched v5 development comparison")
+            out["incumbent_sha256"] = V5_SHA
+            out["incumbent_report_sha256"] = atomic_write_json(attempt_dir / "incumbent_report.json", asdict(incumbent))
+
         if ctx.is_primary:
             assert parent_report is not None  # noqa: S101
             base_rep_file = attempt_dir / "baseline_report.json"
@@ -3345,9 +3587,119 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             out["promotion"] = asdict(promo)
             out["promoted"] = promo.promote
     out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
+    out["sandbox_calls"] = metered_backend.calls
+    out["sandbox_wall_s"] = metered_backend.total_wall_s
     if ctx.is_primary:
         _ = atomic_write_json(attempt_dir / "eval_report.json", out)
     return out
+
+
+@contextmanager
+def _campaign_eval_scope(
+    model: AROLanguageModel, dev: torch.device, output_root: Path, payload: dict[str, object],
+) -> Generator[None]:
+    if not payload.get("campaign_attempt"):
+        yield
+        return
+    if dev.type != "cuda" or any(p.dtype != torch.float32 for p in model.parameters()):
+        raise ValueError("CD2 evaluation requires strict FP32 masters on the approved device")
+    model.cfg = replace(model.cfg, readout_gap_version=2)
+    _ = model.eval()
+    tag = posttrain_compile_workload_tag(
+        "eval_cd2_" + str(payload["approval_sha256"]), asdict(model.cfg), dtype=str(model.token_emb.dtype),
+        fp8=False, bucket_lens=[512, 1024], microbatch_tokens=32,
+    )
+    with _train_numerics(dev, fp8=False, strict=True), portable_compile_cache_scope_for_tag(
+        tag, use_compile=True, output_root=output_root, dev=dev,
+    ):
+        if not torch.are_deterministic_algorithms_enabled():
+            raise ValueError("Campaign evaluation requires deterministic algorithms")
+        yield
+
+
+def _calibrate_cd2_eval(  # noqa: PLR0913
+    model: AROLanguageModel, payload: dict[str, object], *, tok_path: Path, data_root: Path, start: float, stop: float,
+) -> dict[str, object]:
+    tok = load_verified_tokenizer(tok_path)
+    panel, _, _, _ = build_eval_panel_and_tasks(
+        tok, panel_id="aro_eval_dev_42", panel_kind="dev", cases_per_domain=128, seed=42,
+        max_new_tokens=1024, model_max_seq_len=2048, tokenizer_path=tok_path, grounded_cases=128,
+        require_locked_corpus=True,
+    )
+    cache = _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
+    _ = freeze_retention_inputs(panel, tok, tok_path, cache, max_examples=128, sandbox="modal", runtime="calibrate")
+    result = dev_timings(model, panel, start=start, stop=stop)
+    timings: dict[str, float] = {}
+    if _score_cached_public_macro(
+        model, tok, cache_dir=cache, max_examples=128, require_complete=True, pinned=True, details_out=None,
+        stop_deadline_unix=stop, timings=timings,
+    ) is None:
+        raise ValueError("Missing CD2 public retention timing")
+    result.update(price_public_work(timings, POSTTRAIN_PUBLIC_EVAL_TASKS))
+    backend = _MeteredSandboxBackend(ModalSandboxBackend())
+    qualify_sandbox_backend(backend)
+    cold = backend.total_wall_s
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(qualify_sandbox_backend, backend) for _ in range(8)]
+        for future in futures:
+            _ = future.result()
+    if backend.calls != 18 or backend.total_wall_s <= cold:
+        raise ValueError("Incomplete sandbox measurements")
+    result.update({
+        "sandbox_qualified": True, "sandbox_calls": backend.calls, "sandbox_cold_s": cold,
+        "sandbox_wall_s": backend.total_wall_s,
+        "sandbox_call_s": (backend.total_wall_s - cold) / (backend.calls - 2),
+        "sandbox_spend_usd": backend.total_wall_s * SANDBOX_USD_PER_HOUR / 3600.0,
+    })
+    return result
+
+
+def _run_cd2_assessment(  # noqa: PLR0913
+    model: AROLanguageModel, payload: dict[str, object], ctx: DistributedContext, *,
+    build_dir: Path, manifest: PostTrainManifest, tok_path: Path, tok_sha: str, corpus_sha: str,
+    meta: dict[str, object], output_root: Path, data_root: Path, attempt_dir: Path,
+    start: float, stop: float,
+) -> dict[str, object]:
+    dev = module_device(model)
+    probe = _verified_probe_panel(tok_path, tok_sha, payload.get("sft_probe_sha256"))
+    assessment = Assessment(attempt_dir, payload, probe, stop)
+    which = str(payload.get("eval_panel", "calibration"))
+    checkpoint = str(meta["checkpoint_sha256"])
+    with assessment.record_failures():
+        assessment.progress({"stage": which})
+        with _campaign_eval_scope(model, dev, output_root, payload):
+            if which not in {"dev", "locked"}:
+                assessment.qualify(model, checkpoint, check_decode=which != "calibration")
+            if which == "calibration":
+                result = _calibrate_cd2_eval(
+                    model, payload, tok_path=tok_path, data_root=data_root, start=start, stop=stop,
+                )
+            elif which in {"dev", "locked"}:
+                result = _run_eval_stage(
+                    model, payload, ctx, tok=load_verified_tokenizer(tok_path), tok_path=tok_path,
+                    tok_sha=tok_sha, corpus_sha=corpus_sha, build_dir=build_dir, manifest=manifest,
+                    checkpoint_sha256=checkpoint, dev=dev, data_root=data_root, output_root=output_root,
+                    attempt_dir=attempt_dir, stop_deadline_unix=stop, assessment=assessment,
+                )
+            else:
+                backend = _MeteredSandboxBackend(ModalSandboxBackend())
+                tok = load_verified_tokenizer(tok_path)
+                if which == "public":
+                    result = public_confirmation(
+                        model, tok, assessment=assessment, backend=backend, meta=meta,
+                        cache=Path("/data") / DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH, tokenizer_sha=tok_sha,
+                    )
+                else:
+                    result = run_panel(
+                        model, tok, build_dir / "admission", attempt_dir, which=which, stop=stop,
+                        checkpoint=checkpoint, progress=assessment.progress, backend=backend,
+                    )
+                result.update({
+                    "sandbox_calls": backend.calls, "sandbox_wall_s": backend.total_wall_s,
+                    "sandbox_spend_usd": _global_sandbox_spend_usd(backend, ctx, dev),
+                })
+        assessment.finish(result)
+    return result
 
 
 def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
@@ -3377,11 +3729,22 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             payload, model, meta, data_root
         )
         stage_str = str(payload["stage"])
+        if build_dir is not None and manifest is not None and reviewed_campaign(build_dir, manifest):
+            validate_worker_admission(
+                payload, build_dir, manifest, manifest_sha, output_root=output_root, world_size=ctx.world_size,
+            )
+            random.seed(42)
+            seed_all(42)
+            if dev.type != "cuda" or "H100" not in torch.cuda.get_device_name(dev):
+                raise ValueError("CD2 requires matched H100 hardware")
+        elif payload.get("campaign_attempt"):
+            raise ValueError("Campaign request needs the reviewed release")
         attempt_dir = _resolve_path(str(payload["attempt_relpath"]), output_root)
         resume_raw = payload.get("resume_from")
         resume_from = None if not resume_raw else _resolve_path(str(resume_raw), output_root)
 
-        if stage_str == "sft":
+        trial_mode = str(payload["calibrate_for"]) if stage_str == "calibrate" and payload.get("campaign_attempt") else ""
+        if stage_str == "sft" or trial_mode == "sft":
             if build_dir is None or manifest is None:
                 raise ValueError("SFT stage requires build_relpath")
             result = _run_sft_stage(
@@ -3393,12 +3756,13 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
                 tokenizer_sha256=tok_sha,
+                tok_path=tok_path,
                 corpus_sha256=corpus_sha,
                 attempt_dir=attempt_dir,
                 output_root=output_root,
                 resume_from=resume_from,
                 stop_deadline_unix=stop_deadline_unix,
-                device_type=device_type,
+                device_type=device_type, trial=SftCalibration(t0) if trial_mode else None,
             )
         elif stage_str == "pref":
             if build_dir is None or manifest is None:
@@ -3470,6 +3834,14 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 stop_deadline_unix=stop_deadline_unix,
                 device_type=device_type,
             )
+        elif trial_mode == "eval" or (stage_str == "eval" and payload.get("campaign_attempt")):
+            if tok_path is None or stop_deadline_unix is None or build_dir is None or manifest is None:
+                raise ValueError("Expected tokenizer, release and deadline for CD2 assessment")
+            result = _run_cd2_assessment(
+                model, payload, ctx, build_dir=build_dir, manifest=manifest, tok_path=tok_path,
+                tok_sha=tok_sha, corpus_sha=corpus_sha, meta=meta, output_root=output_root,
+                data_root=data_root, attempt_dir=attempt_dir, start=t0, stop=stop_deadline_unix,
+            )
         elif stage_str == "calibrate":
             if build_dir is None or manifest is None:
                 raise ValueError("Calibrate stage requires build_relpath")
@@ -3490,26 +3862,41 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             if tok_path is None:
                 raise ValueError("Eval stage requires tokenizer_path")
             tok = load_verified_tokenizer(tok_path)
-            result = _run_eval_stage(
-                model,
-                payload,
-                ctx,
-                tok=tok,
-                tok_path=tok_path,
-                tok_sha=tok_sha,
-                corpus_sha=corpus_sha,
-                build_dir=build_dir,
-                manifest=manifest,
-                checkpoint_sha256=parent_sha,
-                dev=dev,
-                data_root=data_root,
-                output_root=output_root,
-                attempt_dir=attempt_dir,
-                stop_deadline_unix=stop_deadline_unix,
-            )
+            with _campaign_eval_scope(model, dev, output_root, payload):
+                result = _run_eval_stage(
+                    model,
+                    payload,
+                    ctx,
+                    tok=tok,
+                    tok_path=tok_path,
+                    tok_sha=tok_sha,
+                    corpus_sha=corpus_sha,
+                    build_dir=build_dir,
+                    manifest=manifest,
+                    checkpoint_sha256=parent_sha,
+                    dev=dev,
+                    data_root=data_root,
+                    output_root=output_root,
+                    attempt_dir=attempt_dir,
+                    stop_deadline_unix=stop_deadline_unix,
+                )
         else:
             raise ValueError(f"Unsupported posttrain_worker stage {stage_str!r}")
 
+        if trial_mode and ctx.is_primary:
+            if stop_deadline_unix is None or time.time() >= stop_deadline_unix:
+                raise ValueError("CD2 calibration exceeded its deadline")
+            result.update({
+                "stage": "calibrate", "calibrate_for": trial_mode, "probes_executed": [trial_mode],
+                "attempt": payload["campaign_attempt"], "approval_sha256": payload["approval_sha256"],
+                "lineage_sha256": payload["lineage_sha256"], "request_sha256": stable_json_sha256(payload),
+                "parent_sha256": parent_sha, "sft_fp8": payload["sft_fp8"],
+                "world_size": ctx.world_size, "gpu": payload["gpu"], "batch_positions": payload["batch_positions"],
+                "max_seq_len": model.cfg.max_seq_len, "sft_execution": payload["sft_execution"],
+                "use_compile": dev.type == "cuda", "truncated_by_deadline": False, "qualified": True,
+                "readout_gap_version": model.cfg.readout_gap_version,
+            })
+            _ = atomic_write_json(attempt_dir / "calibration_receipt.json", result)
         elapsed_s = time.perf_counter() - t0
         hourly_rate = _hourly_rate_from_payload(payload, ctx.world_size, device_type)
         spend_usd = round((elapsed_s / 3600.0) * hourly_rate, 4) if hourly_rate > 0.0 else 0.0
@@ -3523,6 +3910,13 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             result["checkpoint_sha256"] = result.get("final_infer_sha256", "")
         if "promoted" not in result:
             result["promoted"] = False
+        if ctx.is_primary and payload.get("campaign_attempt"):
+            result.update({
+                "attempt": payload["campaign_attempt"], "approval_sha256": payload["approval_sha256"],
+                "lineage_sha256": payload["lineage_sha256"], "request_sha256": stable_json_sha256(payload),
+            })
+            _ = stable_json_sha256(result)
+            _ = atomic_write_json(attempt_dir / "worker_result.json", result)
         return ctx.is_primary, result
 
 

@@ -47,6 +47,77 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_admission",
+    srcs = ["posttrain_admission.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_calibration",
+        ":posttrain_campaign",
+        ":posttrain_config",
+        ":posttrain_judgments",
+        ":posttrain_observability",
+        ":posttrain_review",
+        ":posttrain_transfer_run",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:scaling_corpus",
+    ],
+)
+
+py_library(
+    name = "posttrain_assessment",
+    srcs = ["posttrain_assessment.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_eval_calibration",
+        ":posttrain_probes",
+        ":posttrain_public_eval",
+        ":posttrain_sandbox",
+        ":public_eval",
+        "//src/aro:inference",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_calibration",
+    srcs = ["posttrain_calibration.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_observability",
+        ":posttrain_state",
+        "//src/aro/models:aro_lm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_campaign",
+    srcs = ["posttrain_campaign.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_config",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:scaling_corpus",
+    ],
+)
+
+py_library(
     name = "posttrain_child",
     srcs = ["posttrain_child.py"],
     imports = ["../.."],
@@ -80,6 +151,25 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_dispatch",
+    srcs = ["posttrain_dispatch.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_admission",
+        ":posttrain_campaign",
+        ":posttrain_config",
+        ":public_eval",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:scaling_corpus",
+    ],
+)
+
+py_library(
     name = "posttrain_eval",
     srcs = ["posttrain_eval.py"],
     imports = ["../.."],
@@ -100,11 +190,84 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_eval_calibration",
+    srcs = ["posttrain_eval_calibration.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_eval",
+        ":posttrain_retention",
+        ":public_eval",
+        "//src/aro:inference",
+        "//src/aro/models:aro_lm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_graph",
+    srcs = ["posttrain_graph.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_losses",
+        ":posttrain_observability",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_judgments",
+    srcs = ["posttrain_judgments.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_transfer",
+        ":posttrain_transfer_run",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:scaling_corpus",
+    ],
+)
+
+py_library(
     name = "posttrain_losses",
     srcs = ["posttrain_losses.py"],
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_observability",
+    srcs = ["posttrain_observability.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":distributed",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_probes",
+    srcs = ["posttrain_probes.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":train_lm",
+        "//src/aro:geometry",
+        "//src/aro:kernels",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
         "@pypi//torch",
     ],
 )
@@ -130,6 +293,24 @@ py_library(
         "//src/aro/models:aro_lm",
         "@pypi//tokenizers",
         "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_retention",
+    srcs = ["posttrain_retention.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_eval",
+        ":public_eval",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "@pypi//tokenizers",
     ],
 )
 
@@ -182,7 +363,11 @@ py_library(
     visibility = ["//tests:__pkg__"],
     deps = [
         ":distributed",
+        ":posttrain_calibration",
+        ":posttrain_graph",
         ":posttrain_losses",
+        ":posttrain_observability",
+        ":posttrain_probes",
         ":posttrain_state",
         ":train_lm",
         "//src/aro:nn_utils",
@@ -222,6 +407,45 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_transfer",
+    srcs = ["posttrain_transfer.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        "//src/aro/data:chat_format",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "posttrain_transfer_run",
+    srcs = ["posttrain_transfer_run.py"],
+    data = ["posttrain_judgments.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_eval",
+        ":posttrain_rollouts",
+        ":posttrain_sandbox",
+        ":posttrain_transfer",
+        "//src/aro:inference",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "posttrain_worker",
     srcs = ["posttrain_worker.py"],
     imports = ["../.."],
@@ -233,13 +457,21 @@ py_library(
         ":distributed",
         ":distributed_worker",
         ":modal_train",
+        ":posttrain_admission",
+        ":posttrain_assessment",
+        ":posttrain_calibration",
         ":posttrain_config",
         ":posttrain_eval",
+        ":posttrain_eval_calibration",
         ":posttrain_losses",
+        ":posttrain_observability",
+        ":posttrain_probes",
+        ":posttrain_retention",
         ":posttrain_rewards",
         ":posttrain_rollouts",
         ":posttrain_runner",
         ":posttrain_sandbox",
+        ":posttrain_transfer_run",
         ":public_eval",
         "//src/aro:geometry",
         "//src/aro:inference",
@@ -350,18 +582,31 @@ pyright_test(
         ":distributed",
         ":distributed_worker",
         ":modal_train",
+        ":posttrain_admission",
+        ":posttrain_assessment",
+        ":posttrain_calibration",
+        ":posttrain_campaign",
         ":posttrain_child",
         ":posttrain_config",
         ":posttrain_confirmation",
+        ":posttrain_dispatch",
         ":posttrain_eval",
+        ":posttrain_eval_calibration",
+        ":posttrain_graph",
+        ":posttrain_judgments",
         ":posttrain_losses",
+        ":posttrain_observability",
+        ":posttrain_probes",
         ":posttrain_public_eval",
+        ":posttrain_retention",
         ":posttrain_review",
         ":posttrain_rewards",
         ":posttrain_rollouts",
         ":posttrain_runner",
         ":posttrain_sandbox",
         ":posttrain_state",
+        ":posttrain_transfer",
+        ":posttrain_transfer_run",
         ":posttrain_worker",
         ":public_eval",
         ":scaling_runner",

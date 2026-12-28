@@ -95,6 +95,7 @@ from aro.data.posttrain_preferences import (
 )
 from aro.data.posttrain_quality import sft_rejection
 from aro.data.posttrain_sources import (
+    CURATED_CHAT_SOURCES,
     EXPLICIT_THINK_CUE,
     POSTTRAIN_SOURCES,
     UNRESOLVED_PYTHON_EXIT_REASONS,
@@ -102,6 +103,7 @@ from aro.data.posttrain_sources import (
     SourceSpec,
     adapt_code,
     adapt_codefeedback,
+    adapt_curated_chat,
     adapt_hotpotqa,
     adapt_math,
     adapt_pair,
@@ -115,7 +117,9 @@ from aro.data.posttrain_sources import (
     math_problem_source_kind,
     passes_python_source_review,
     prepare_explicit_think_conversation,
+    python_program_sha256,
     python_test_plan_with_reason,
+    python_tests_sha256,
     verify_python_code_tests_batch_detailed,
 )
 from aro.data.posttrain_tasks import (
@@ -123,6 +127,7 @@ from aro.data.posttrain_tasks import (
     make_code,
     make_compositional_chat,
     make_contract_code,
+    make_format_from_notes,
     make_format_only_chat,
     make_grounded,
     make_math,
@@ -156,6 +161,7 @@ from aro.train.posttrain_config import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from multiprocessing.pool import Pool as ProcessPool
+    from typing import Never
 
     from aro.data.chat_format import TrainingRecord
     from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
@@ -215,6 +221,7 @@ _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], 
 
 _DIRECT_CHAT_SMOLTALK_SOURCES: frozenset[str] = frozenset(
     {
+        *CURATED_CHAT_SOURCES,
         "smoltalk2_magpie",
         "smoltalk2_everyday",
         "smoltalk2_persona_if",
@@ -394,6 +401,26 @@ class _CachedHfLoader:
             if local_files:
                 return _iter_local_cached_rows(str(meta["format"]), local_files)
         return _load_hf_stream(spec)
+
+
+def make_curated_loader(directory: Path, digests: Mapping[str, str]) -> DatasetLoader:
+    """Read an ordered screened roster without any network or unfiltered fallback."""
+    def load(spec: SourceSpec) -> Iterator[Mapping[str, object]]:
+        path = directory / f"{spec.name}.jsonl"
+        with path.open("rb") as fh:
+            if hashlib.file_digest(fh, "sha256").hexdigest() != digests.get(spec.name):
+                raise ValueError(f"Curated source digest mismatch for {spec.name}")
+            _ = fh.seek(0)
+            for line in fh:
+                raw = cast("object", json.loads(line))
+                if not isinstance(raw, dict):
+                    raise TypeError(f"Expected one JSON object per {spec.name} row")
+                row = cast("dict[str, object]", raw)
+                if spec.name == "opencodeinstruct" and not passes_python_source_review(row, min_edge_score=5):
+                    raise ValueError("Curated OpenCodeInstruct inputs require maximum ratings")
+                yield row
+
+    return load
 
 
 def make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
@@ -1910,6 +1937,10 @@ def _sample_comp_chat(draw_seed: int, _draw_idx: int) -> _LocalSample:
     return _task_sample(make_compositional_chat(draw_seed, split="train"), "local_chat", with_canon=False)
 
 
+def _sample_format_from_notes(draw_seed: int, _draw_idx: int) -> _LocalSample:
+    return _task_sample(make_format_from_notes(draw_seed, split="train"), "local_format_chat")
+
+
 def _sample_format_only_chat(draw_seed: int, _draw_idx: int) -> _LocalSample:
     return _task_sample(make_format_only_chat(draw_seed, split="train"), "local_format_chat")
 
@@ -2057,6 +2088,12 @@ def _build_local_domain_strata(
     rollover: dict[int, int] = {}
 
     if domain == "chat":
+        if data_cfg.coherent_if:
+            return [
+                _LocalStratum("comp_chat", 0.25, _sample_comp_chat),
+                _LocalStratum("format_from_notes", 0.125, _sample_format_from_notes),
+                _LocalStratum("if:brief", 0.625, _make_if_sampler("brief")),
+            ], rollover
         strata.extend(
             (
                 _LocalStratum("comp_chat", 0.20, _sample_comp_chat),
@@ -3254,6 +3291,26 @@ def _unresolved_rejection_reason(reason: str) -> str:
     return "python_test_signal_killed"
 
 
+def validate_python_receipt(program: str, tests: Sequence[str], receipt: PythonTestReceipt) -> None:
+    """Bind both fresh and cached decisions to the actual emitted bytes and both outcomes."""
+    if receipt.get("program_sha256") != python_program_sha256(program) or receipt.get("tests_sha256") != python_tests_sha256(tests):
+        raise ValueError("Python verifier returned a receipt for different program or test bytes")
+    if receipt.get("seeds") != list(PYTHON_VERIFIER_SEEDS):
+        raise ValueError("Python verifier seed mismatch")
+    reasons = receipt.get("seed_reasons")
+    if not isinstance(reasons, dict) or set(cast("dict[str, object]", reasons)) != {str(seed) for seed in PYTHON_VERIFIER_SEEDS}:
+        raise ValueError("Python verifier missing per-seed outcomes")
+    outcomes = cast("dict[str, object]", reasons)
+    ordered = [str(outcomes[str(seed)]) for seed in PYTHON_VERIFIER_SEEDS]
+    if any(r not in UNRESOLVED_PYTHON_EXIT_REASONS and r not in {"pass", "test_fail", "sandbox_blocked", "empty_input"} for r in ordered):
+        raise ValueError("Python verifier returned an unknown outcome")
+    unresolved = next((r for r in ordered if r in UNRESOLVED_PYTHON_EXIT_REASONS), None)
+    reason = unresolved or next((r for r in ordered if r != "pass"), "pass")
+    verdict = None if unresolved else reason == "pass"
+    if receipt.get("reason") != reason or "verdict" not in receipt or receipt["verdict"] is not verdict:
+        raise ValueError("Python verifier verdict does not match seed outcomes")
+
+
 def _record_python_verification_receipt(
     counts: _StandardSourceCounts,
     row_id: str,
@@ -3306,6 +3363,7 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913, PLR0915
             counter.reject("excluded_or_duplicate")
             continue
         row_id = f"{source_name}:{item.idx}"
+        validate_python_receipt(item.rewritten_code, item.tests, receipt)
         passed, reason, log_entry = _record_python_verification_receipt(counts, row_id, receipt)
         if passed is True:
             if not item.is_concise and counts.kept_py_for_concise - counts.kept_concise_py >= non_concise_py_limit:
@@ -3399,6 +3457,8 @@ def _adapt_sft_hf_row(  # noqa: PLR0911
     counter: QuarantineCounter,
 ) -> tuple[ChatConversation | None, str]:
     """Dispatch one raw HF row to its pinned strict adapter, returning `(conv, code_lang)`."""
+    if name in CURATED_CHAT_SOURCES:
+        return adapt_curated_chat(name, raw_row), ""
     if name in _DIRECT_CHAT_SMOLTALK_SOURCES:
         return adapt_smoltalk2_row(raw_row, forbid_think=True), ""
     if name in _THINK_SMOLTALK_SOURCES:
@@ -5122,12 +5182,14 @@ def _check_unrecoverable_ingestion_deficits(  # noqa: PLR0913, PLR0914
         )
     tol = data_cfg.share_tolerance
     bad_deficits: list[str] = []
+    # A scored build allocates extra rows to cover the last complete update.
+    # Only the requested total is mandatory. Check the actual mix below and
+    # keep the separate source quotas tied to their allocated budgets.
+    required = target_total_scored if target_scored_req is None else target_scored_req
     for dom, target_share in data_cfg.domain_shares.items():
         actual_tok = domain_scored.get(dom, 0)
-        expected_tok = round(target_total_scored * target_share)
-        deficit_share = (
-            (expected_tok - actual_tok) / float(target_total_scored) if target_total_scored > 0 else 0.0
-        )
+        expected_tok = round(required * target_share)
+        deficit_share = (expected_tok - actual_tok) / required if required > 0 else 0.0
         hf_expected_tok = round(target_total_scored * sum(data_cfg.hf_source_shares[dom].values()))
         hf_actual_tok = hf_domain_scored.get(dom, 0)
         hf_deficit_share = (
@@ -5297,6 +5359,12 @@ def build_cost_usd(
     )
 
 
+def _row_prompt_fingerprint(row: PostTrainRow) -> str:
+    if row.conversation is None:
+        return row.user_fp
+    return normalize_fingerprint("\n".join(t.content for t in row.conversation.turns if t.role == "user"))
+
+
 def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     *,
     data_cfg: PostTrainDataConfig,
@@ -5314,6 +5382,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     is_fixture: bool = False,
     include_long_buckets: bool | None = None,
     hf_loader: DatasetLoader | None = None,
+    curated_dir: Path | None = None,
+    preview: Callable[[Sequence[PostTrainRow]], Never] | None = None,
     python_verifier: PythonVerifier | None = None,
     hf_rows_per_source: Mapping[str, int] | None = None,
     sft_scored_tokens: int | None = None,
@@ -5332,6 +5402,12 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     """Build, verify staged shards, write `build_receipt.json`, and publish `COMPLETE.json` strictly LAST."""
     _ = os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     t0 = time.perf_counter()
+    if data_cfg.curated_sft_sha256:
+        if curated_dir is None or hf_loader is not None or extra_rows or is_fixture or hf_rows_per_source is not None:
+            raise ValueError("Curated SFT requires the pinned directory without overriding sources")
+        hf_loader = make_curated_loader(curated_dir, data_cfg.curated_sft_sha256)
+    elif curated_dir is not None:
+        raise ValueError("Missing curated SFT input hashes")
     tok = load_verified_tokenizer(tokenizer_path)
     tok_sha = sha256_file(tokenizer_path)
     data_cfg_sha = data_cfg.canonical_sha256()
@@ -5539,13 +5615,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if r.conversation is None
             or pub_filter.check_conversation(r.conversation, source=r.source, row_id=r.row_id) is None
         ]
-    sft_fps: set[str] = {
-        r.user_fp
-        or normalize_fingerprint(
-            "\n".join(t.content for t in (r.conversation.turns if r.conversation is not None else ()) if t.role == "user")
-        )
-        for r in (*local_rows, *filtered_extra_rows)
-    }
+    sft_fps = {_row_prompt_fingerprint(r) for r in (*local_rows, *filtered_extra_rows)}
+    # A known faulty or unresolved prompt stays excluded across generators,
+    # source changes, corrected answers and all worker counts.
+    excluded_prompts = frozenset(data_cfg.excluded_sft_prompts)
+    if not sft_fps.isdisjoint(excluded_prompts):
+        raise ValueError("A seed or extra row contains an excluded SFT prompt")
+    sft_fps.update(excluded_prompts)
 
     consumed_revs: dict[str, str] = {}
     quarantine_stats: dict[str, dict[str, object]] = {}
@@ -5755,6 +5831,10 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         hf_pairs.clear()
         local_pairs.clear()
 
+        if excluded_prompts and any(
+            not (fp := _row_prompt_fingerprint(row)) or fp in excluded_prompts for row in all_rows
+        ):
+            raise ValueError("An SFT row lacks a verified prompt fingerprint or contains an excluded prompt")
         recipe = PostTrainBuildRecipe(
             build_id=build_id,
             buckets=buckets,
@@ -5764,6 +5844,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             batch_positions=eff_batch_pos,
             exclusion_cases_per_domain=excl_n,
         )
+        if preview is not None:
+            preview(all_rows)
         _ = build_shards(
             all_rows,
             recipe,
@@ -5871,6 +5953,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "build_id": build_id,
         "sft_build_policy": SFT_BUILD_POLICY,
         "data_config_sha256": data_cfg_sha,
+        **({"curated_sft_sha256": data_cfg.curated_sft_sha256} if data_cfg.curated_sft_sha256 else {}),
+        **({"excluded_sft_prompts": len(excluded_prompts)} if excluded_prompts else {}),
         "seed": seed,
         "is_fixture": is_fixture,
         "include_long_buckets": use_long,
@@ -5935,6 +6019,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     timeout=3600,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     secrets=[_hf_secret],
     volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
@@ -5949,7 +6034,7 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
     list_files_fn = cast("Callable[..., Sequence[str]]", hf_hub.list_repo_files)
     dl_fn = cast("Callable[..., str]", hf_hub.hf_hub_download)
     cache_root = Path(mt.REMOTE_DATA_MOUNT) / DEFAULT_HF_CACHE_RELPATH
-    names = list(POSTTRAIN_SOURCES.keys()) if source_names is None else list(source_names)
+    names = [name for name in POSTTRAIN_SOURCES if name not in CURATED_CHAT_SOURCES] if source_names is None else list(source_names)
     t_all = time.perf_counter()
     results: dict[str, dict[str, object]] = {}
 
@@ -6035,6 +6120,7 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
     timeout=7_200,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     secrets=[_hf_secret],
     volumes={

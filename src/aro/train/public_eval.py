@@ -536,6 +536,7 @@ def evaluate_lambada(  # noqa: PLR0913
     *,
     max_batch_tokens: int = 16_384,
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: list[float] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
@@ -582,6 +583,8 @@ def evaluate_lambada(  # noqa: PLR0913
             )
 
     total_nll = -sum(log_probs)
+    if nll_sums_out is not None:
+        nll_sums_out.extend(-value for value in log_probs)
     total_tokens = sum(len(full) - start for full, start in spans)
     total_bytes = sum(n_bytes)
     mean_word_nll = total_nll / len(examples)
@@ -590,6 +593,7 @@ def evaluate_lambada(  # noqa: PLR0913
         "n_examples": len(examples),
         "acc": sum(exact_matches) / len(examples),
         "word_nll": mean_word_nll,
+        "nll_sum": total_nll,
         "word_ppl": uncapped_ppl(mean_word_nll),
         "token_nll": token_nll,
         "token_ppl": uncapped_ppl(token_nll),
@@ -605,12 +609,13 @@ def _long_length_metrics(
     total_bytes: int,
 ) -> JsonObject:
     nll_on_sum = float(scores.intact.sum())
-    if not math.isfinite(nll_on_sum):
+    if not math.isfinite(nll_on_sum) or np.any(scores.intact < 0):
         msg = f"nonfinite long-context NLL at input length {scores.context_len}"
         raise ValueError(msg)
     nll_on = nll_on_sum / total_targets
     return {
         "nll_on": nll_on,
+        "nll_on_sum": nll_on_sum,
         "ppl_on": uncapped_ppl(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
     }
@@ -626,6 +631,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
     tail_tokens: int = 32,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Matched-target zero-shot long-context BPB/NLL/PPL across `lengths`."""
@@ -637,6 +643,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
         tail_tokens,
         task=task,
         predictions_out=predictions_out,
+        nll_sums_out=nll_sums_out,
         stop_deadline_unix=stop_deadline_unix,
     )
 
@@ -650,6 +657,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
     *,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     if not lengths or min(lengths) <= 0 or tail_tokens <= 0:
@@ -679,6 +687,9 @@ def _evaluate_long_ids(  # noqa: PLR0913
     )
     if truncated_flags:
         return {"n_docs": 0, "lengths": {}, "truncated_by_deadline": True}
+    if nll_sums_out is not None:
+        for length, score in zip(lengths, scored, strict=True):
+            nll_sums_out[str(length)] = cast("list[float]", score.intact.tolist())
     if predictions_out is not None:
         for doc_idx, span in enumerate(eligible):
             doc_bytes = sum(byte_lengths[i] for i in span[-tail_tokens:])

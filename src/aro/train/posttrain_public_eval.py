@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
@@ -24,6 +25,8 @@ import torch
 from aro.data.benchmark_registry import (
     POSTTRAIN_PUBLIC_TASKS,
     load_verified_posttrain_suite,
+    posttrain_benchmark_registry_sha256,
+    stable_json_sha256,
 )
 from aro.data.chat_format import (
     EOD_ID,
@@ -33,7 +36,7 @@ from aro.data.chat_format import (
     render_generation_prefix,
 )
 from aro.data.ifeval_verifier import check_ifeval_instruction
-from aro.data.scaling_corpus import token_id_byte_table
+from aro.data.scaling_corpus import sha256_file, token_id_byte_table
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import aro_runtime_mode
 from aro.nn_utils import highest_precision_scope, module_device
@@ -45,7 +48,6 @@ from aro.train.posttrain_sandbox import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from tokenizers import Tokenizer
 
@@ -63,7 +65,13 @@ PUBLIC_GATE_EXPECTED_COUNTS: dict[str, int] = {
     "openai_humaneval": 164,
     "mbpp": 500,
 }
-PUBLIC_GATE_BASELINE_GSM8K_CLEAN_BOXED = 0.0
+PUBLIC_GATE_TOKENIZER = "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849"
+PUBLIC_GATE_TASK_SHAS = {
+    "gsm8k": "13ee343c128dbc3cee820f744d547416974a23f2ea356a454d4aa3376a35bd37",
+    "ifeval": "da0e63904bc5a28aa0a917e1b8ab3f175ba49894190085ea97898f8193fa7e7f",
+    "openai_humaneval": "62eeaa082ca375405caa318234d2eadb3536c69ab5a5cbf7a70138aac686645c",
+    "mbpp": "fae0b8302df11925d4e45d71caa9738da5a0702fd6796826c2bed7ebf293596a",
+}
 PUBLIC_GATE_MIN_IFEVAL_STRICT = 0.39
 PUBLIC_GATE_MAX_IFEVAL_THINK_RATE = 0.01
 PUBLIC_GATE_MIN_IFEVAL_VALID_STOP = 0.80
@@ -543,6 +551,7 @@ class _TurnTelemetry:
         self.tail_hits += int(tail_hit)
         pred_fields: JsonObject = {
             "stop_reason": stop_r,
+            "action_ids": list(gids),
             "parsed_stop_reason": parsed.stop_reason,
             "used_think": started_think,
             "completed_think": completed_think,
@@ -822,6 +831,7 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
     subset: Sequence[JsonObject],
     *,
     sandbox_backend: SandboxBackend,
+    repeat_code: bool,
     max_new_tokens: int,
     max_seq_len: int,
     batch_size: int,
@@ -874,6 +884,11 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
         assembled.append((resp_text, has_closed, pcode))
 
     outcomes = _run_code_scripts(scripts, backend=sandbox_backend)
+    if repeat_code:
+        # Re-run identical assembled scripts in fresh sandboxes. Exception text can contain addresses.
+        second = _run_code_scripts(scripts, backend=sandbox_backend)
+        if any(first[:2] != second[idx][:2] for idx, first in outcomes.items()):
+            raise SandboxInfraError(f"Unstable isolated code verdicts for {task}")
     passed = 0
     tail_hits = 0
     unclosed_fence_prefix_compiles = 0
@@ -931,6 +946,7 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
                     "exception": exc_name,
                     "stop_reason": stop_r,
                     "output_tokens": len(gids),
+                    "action_ids": list(gids),
                     "tail_hit": tail_hit,
                     "response": resp_text,
                 }
@@ -938,6 +954,9 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
     return {
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "n": n_items,
+        "verification_rounds": 2 if repeat_code else 1,
+        "verified_scripts_sha256": stable_json_sha256(scripts),
+        "verdicts_sha256": stable_json_sha256([outcomes[i][:2] for i in range(n_items)]),
         "passed": passed,
         "pass_at_1": passed / float(n_items),
         "error_counts": err_counts,
@@ -963,6 +982,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0913
     batch_size: int = 32,
     use_compile: bool | None = None,
     save_predictions: bool = False,
+    repeat_code: bool = False,
     progress_fn: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, JsonObject], dict[str, str], list[JsonObject] | None]:
     """Evaluate an ARO checkpoint on offline-cached public post-training benchmarks (IFEval/GSM8K/HumanEval/MBPP)."""
@@ -1018,6 +1038,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0913
                     bt,
                     subset,
                     sandbox_backend=sandbox_backend,
+                    repeat_code=repeat_code,
                     max_new_tokens=max_new_tokens,
                     max_seq_len=max_seq_len,
                     batch_size=batch_size,
@@ -1097,7 +1118,7 @@ def _check_public_suite_gates(
     results: Mapping[str, object],
     reasons: list[str],
     *,
-    baseline_gsm8k_clean_boxed_acc: float,
+    baseline_gsm8k_clean_boxed_acc: float | None,
 ) -> None:
     ifeval = _require_suite(results, "ifeval", reasons)
     if ifeval is not None:
@@ -1112,7 +1133,9 @@ def _check_public_suite_gates(
         clean_boxed = _finite_number(gsm8k, "clean_stop_boxed_acc")
         if clean_boxed is None:
             reasons.append("gsm8k missing numeric 'clean_stop_boxed_acc'")
-        elif clean_boxed <= baseline_gsm8k_clean_boxed_acc + 1e-12:
+        elif not 0 <= clean_boxed <= 1:
+            reasons.append("gsm8k.clean_stop_boxed_acc outside [0, 1]")
+        elif baseline_gsm8k_clean_boxed_acc is not None and clean_boxed <= baseline_gsm8k_clean_boxed_acc + 1e-12:
             reasons.append(
                 f"gsm8k.clean_stop_boxed_acc {clean_boxed:.4f} did not improve over baseline "
                 + f"{baseline_gsm8k_clean_boxed_acc:.4f}"
@@ -1143,28 +1166,50 @@ def _check_public_suite_gates(
             )
 
 
-def evaluate_public_release_gate(
-    report: Mapping[str, object],
-    *,
-    expected_checkpoint_sha256: str,
-    baseline_gsm8k_clean_boxed_acc: float = PUBLIC_GATE_BASELINE_GSM8K_CLEAN_BOXED,
-) -> dict[str, object]:
-    """Evaluate the independent checkpoint-bound 4-suite public release gate (IFEval/GSM8K/HumanEval/MBPP)."""
-    reasons: list[str] = []
-    expected_sha = expected_checkpoint_sha256.strip().lower()
-    if not expected_sha:
-        reasons.append("expected_checkpoint_sha256 must be non-empty")
+def public_release_protocol() -> JsonObject:
+    """Identity of the strict 512-token release comparison, including the isolated verifier."""
+    base = Path(__file__).parent.parent
+    files = (
+        "train/posttrain_public_eval.py", "train/posttrain_sandbox.py", "train/posttrain_child.py",
+        "train/posttrain_rollouts.py", "data/chat_format.py", "data/ifeval_verifier.py",
+        "inference.py", "geometry.py", "layers.py", "kernels.py", "models/aro_lm.py",
+    )
+    return {
+        "runtime_sha256": stable_json_sha256({f: sha256_file(base / f) for f in files}),
+        "decode": "greedy_unconstrained", "precision": "strict_fp32", "readout_gap_version": 2,
+        "sandbox": "modal-python3.15-nobody-no-network-1cpu-512mib", "verification_rounds": 2,
+    }
 
-    if report.get("ok") is False:
-        reasons.append("public eval report marked ok=False")
-    top_scorer = report.get("scorer_version")
-    if top_scorer is not None and top_scorer != PUBLIC_EVAL_SCORER_VERSION:
-        reasons.append(f"report scorer_version {top_scorer!r} != {PUBLIC_EVAL_SCORER_VERSION!r}")
-    if "max_examples" in report:
-        max_ex = report.get("max_examples")
-        if isinstance(max_ex, bool) or not isinstance(max_ex, int) or max_ex != 0:
-            reasons.append(f"public eval report truncated with max_examples={max_ex!r} (must be 0)")
 
+def _is_hash(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{64}", value))
+
+
+def _release_inputs(  # noqa: PLR0912
+    report: Mapping[str, object], expected_sha: str, reasons: list[str]
+) -> tuple[str, Mapping[str, object] | None]:
+    if not _is_hash(expected_sha):
+        reasons.append("expected_checkpoint_sha256 must be non-empty and a valid SHA-256")
+    if report.get("ok") is not True:
+        reasons.append("public eval report marked ok=False or incomplete")
+    if report.get("scorer_version") != PUBLIC_EVAL_SCORER_VERSION:
+        reasons.append(f"report scorer_version {report.get('scorer_version')!r} != {PUBLIC_EVAL_SCORER_VERSION!r}")
+    max_ex = report.get("max_examples")
+    if isinstance(max_ex, bool) or not isinstance(max_ex, int) or max_ex != 0:
+        reasons.append(f"public eval report truncated with max_examples={max_ex!r} (must be 0)")
+    for name, value in (
+        ("tokenizer_sha256", PUBLIC_GATE_TOKENIZER),
+        ("task_shas", PUBLIC_GATE_TASK_SHAS),
+        ("posttrain_registry_sha256", posttrain_benchmark_registry_sha256()),
+        ("max_new_tokens", 512), ("protocol", public_release_protocol()), ("sandbox_qualified", True),
+    ):
+        if type(report.get(name)) is not type(value) or report.get(name) != value:
+            reasons.append(f"missing or mismatched {name}")
+    batch = report.get("batch_size")
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch <= 0:
+        reasons.append("missing or invalid batch_size")
+    if not _is_hash(report.get("predictions_sha256")):
+        reasons.append("missing prediction archive digest")
     actual_sha = ""
     model_raw = report.get("model")
     if not isinstance(model_raw, Mapping):
@@ -1176,20 +1221,66 @@ def evaluate_public_release_gate(
             reasons.append(f"checkpoint_sha256 mismatch: got {actual_sha!r}, expected {expected_sha!r}")
         if model_meta.get("checkpoint_sha256_verified") is not True:
             reasons.append("model.checkpoint_sha256_verified is not True")
-
+        if model_meta.get("checkpoint_tokenizer_sha256") != PUBLIC_GATE_TOKENIZER:
+            reasons.append("checkpoint tokenizer mismatch")
     results_raw = report.get("results")
     if not isinstance(results_raw, Mapping):
         reasons.append("report missing 'results' mapping")
-    else:
-        _check_public_suite_gates(
-            cast("Mapping[str, object]", results_raw),
-            reasons,
-            baseline_gsm8k_clean_boxed_acc=baseline_gsm8k_clean_boxed_acc,
-        )
+        return actual_sha, None
+    results = cast("Mapping[str, object]", results_raw)
+    for name in ("openai_humaneval", "mbpp"):
+        suite = results.get(name)
+        if isinstance(suite, Mapping):
+            code = cast("Mapping[str, object]", suite)
+            if (
+                code.get("verification_rounds") != 2
+                or not _is_hash(code.get("verified_scripts_sha256")) or not _is_hash(code.get("verdicts_sha256"))
+            ):
+                reasons.append(f"missing repeated code evidence for {name}")
+    return actual_sha, results
 
+
+def _matched_baseline(
+    report: Mapping[str, object], baseline: Mapping[str, object] | None, expected_sha: str, reasons: list[str]
+) -> float | None:
+    if baseline is None or not expected_sha:
+        reasons.append("a matched baseline report and its expected checkpoint SHA-256 are required")
+        return None
+    failures: list[str] = []
+    _, results = _release_inputs(baseline, expected_sha, failures)
+    if baseline.get("batch_size") != report.get("batch_size"):
+        failures.append("different batch_size")
+    metric = None
+    if results is not None:
+        for name in PUBLIC_GATE_EXPECTED_COUNTS:
+            suite = _require_suite(results, name, failures)
+            if name == "gsm8k" and suite is not None:
+                metric = _finite_number(suite, "clean_stop_boxed_acc")
+        if metric is None or not 0 <= metric <= 1:
+            failures.append("missing or invalid gsm8k.clean_stop_boxed_acc")
+    reasons.extend(f"baseline {x}" for x in failures)
+    return metric if not failures else None
+
+
+def evaluate_public_release_gate(
+    report: Mapping[str, object],
+    *,
+    expected_checkpoint_sha256: str,
+    baseline_report: Mapping[str, object] | None = None,
+    expected_baseline_sha256: str = "",
+) -> dict[str, object]:
+    """Apply absolute floors and compare GSM8K against a distinct, fully matched checkpoint."""
+    reasons: list[str] = []
+    expected_sha = expected_checkpoint_sha256.strip().lower()
+    baseline_sha = expected_baseline_sha256.strip().lower()
+    actual_sha, results = _release_inputs(report, expected_sha, reasons)
+    if actual_sha and baseline_sha == actual_sha:
+        reasons.append("baseline and candidate must be distinct checkpoints")
+    metric = _matched_baseline(report, baseline_report, baseline_sha, reasons)
+    if results is not None:
+        _check_public_suite_gates(results, reasons, baseline_gsm8k_clean_boxed_acc=metric)
     return {
-        "release": len(reasons) == 0,
-        "checkpoint_sha256": actual_sha,
-        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
+        "release": not reasons, "checkpoint_sha256": actual_sha, "baseline_sha256": baseline_sha,
+        "baseline_clean_stop_boxed_acc": metric, "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "reasons": reasons,
     }

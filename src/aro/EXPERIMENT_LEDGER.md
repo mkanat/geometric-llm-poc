@@ -247,6 +247,24 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - **Hold `pt_cd2_v7`.** A dry run admitted calibration. The blind review found 41 failures and one uncertain case among 250 random demonstrations. The estimated share of scored tokens on affected rows was 18.92–19.35%. Another six targeted examples failed. All 47 were present in the offline candidate, which had received mechanical checks without a fresh sample.
 - [Policy v11 and the v8 recipe](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) exclude the 47 known failures while retaining all 220 v7 passes in replay. Content and test eligibility screens together exclude 9,711 v7 rows (1.73% of packed scored tokens). A fresh review of the rebuilt corpus is outstanding. No model change or training benefit has been measured.
 
+## CD2 SFT v9 inventory and admissions (2026-12-27)
+
+- The [source inventory and first preview](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md) cap the proposed larger comparison at 23,068,672 scored tokens. Natural dialogue supply is binding. Keep the shorter 16,777,216-token recipe and hold both for review.
+- Two independent uncached passes on 107,667 transformed Python candidates agreed on all 107,362 resolved outcomes. Exclude 305 resource or unstable cases, including three differing outcomes. Preserve the v5 parent. No training, evaluation or scaling result follows from this check.
+- **Reject v9 preview 1.** Among 1,300 blind draws, 201 failed and 20 remain uncertain. The weighted estimates of 12.98–13.70% of rows and 14.63–16.01% of scored tokens exceed both limits. Python failed 31 of 100 despite executable checks. Replace ungrounded local updates, remove overlapping greetings, and require individual admission for Python and natural chat before a fresh sample. The [audit](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md) records the separate 44 targeted cases and sampling uncertainty.
+- Replaying the historical v8 manifest through the new loss attribution code counted 100,700,867 shifted targets across 131,872 complete windows and four simulated ranks. The 21 trailing windows stay outside the schedule. This is an offline accounting control.
+
+- The [natural dialogue census](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#natural-dialogue-after-individual-review) covered 12,041 conversations including the remaining WildChat rows in the pinned Tülu split. After exclusion, 7,708 supplied 1,703,851 scored tokens, including 150,163 in multi-turn exchanges. Keep only the 16,777,216-token arm in contention. Check actual packed exposure and blind sample quality before approval.
+
+- [Input reconciliation](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#reconciliation-before-selection) reproduced 169,622 rendered review candidates and 105,196 records shared with preview 1. Preserve distinct source identifiers for judging 523 requests shared across rewrites and summaries, then deduplicate before training. The 10,366 future records and negative controls leave 1,701,791 dialogue tokens pending final exclusions. This is a feasibility check only.
+
+## CD2 SFT v9 readout qualification (2026-12-27, CPU)
+
+- The [frozen probe](../../configs/posttrain/SFT_V9_QUALIFICATION.md) failed the strict five-transform gate on the unmodified CD2 parent at 1.680e-4. Removing the analytically common squared norm before gap subtraction brought the maximum to 7.033e-6 in FP32. QR widening alone did not fix it.
+- On 192 positions, maximum probability error against FP64 fell from 2.099e-4 to 3.481e-6 on CD2 and from 2.001e-4 to 3.211e-6 on v5. Keep readout version 2 in matched campaign controls and preserve historical checkpoints. The pre-existing large final displacement warning remains. No training or GPU qualification follows from this result.
+
+- [Retention accounting](../../configs/posttrain/SFT_V9_QUALIFICATION.md#matched-retention-inputs) reproduced exact target counts and bytes on the B01 raw, long, LAMBADA and WikiText-103 panels. The per-document receipt replay used artificial losses only. No locked predictions or SFT updates were made.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)
@@ -301,3 +319,111 @@ Canonical, compact record of every validated architectural/training gain, deferr
 | **ARO-WF P3 Large (`Z15`, L `46.23M`)** | DEV 2M / disjoint_128 | **3.5621** | **3.4219** | **30.63** | **1.3963** | **0.1902** | **26.36** / **27.60** *(cache `26.08`)* | `27,526` |
 | `GPT-L` (`46.21M`, P3 fixed-LR `0.001`*) | DEV 2M / disjoint_128 | 3.7863 | 3.5007 | 33.14 | 1.4285 | 0.3875 | 85.16 *(collapses)* | `70,379` |
 | **ARO-WF P3 M-Width 12L (`21.84M`)** | DEV 2M / Step 2 DEV | 3.5911 | 3.4601 | 31.82 | 1.4119 | 0.1776 | 27.44 / 28.40 | `34,551` |
+
+## CD2 SFT v9 evaluation rehearsal (2026-12-27, CPU)
+
+- The [transfer protocol](../../configs/posttrain/SFT_V9_TRANSFER.md) replayed the B01 prefixes and 1,952 target and foil paths on 1,856 draft prompts. A recorded-response fixture passed the entire generation and transcript round trip for 1,760 greedy comparison and intervention paths and 480 separate readiness paths in 85 batches. The fixture supplied its own test and likelihood verdicts. These counts measure protocol coverage only.
+- Keep release review pending. The draft has no candidate outputs. The worker now records distinct attempt IDs, binds production resumes to settled attempts and rejects calibration checkpoints as ancestors. Targeted tests rejected substituted histories, invalid stops, mismatched sandbox votes, duplicate dispatches, modified settlements and changed training lineage.
+
+## CD2 SFT v9 generated data checks (2026-12-27)
+
+- The [generated candidate](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#generated-candidate-checks) contains 64,098 conversations and 6,355,579 scored tokens before packing. A previously uncertain tool prompt resurfaced with a new answer. Exclude the prompt itself and check both sequential and parallel replenishment.
+- Two isolated CPU passes per suite accepted all 8,212 generated Python solutions and 1,573 generated Python tool calculations. They rejected all 5,206 program mutations and 1,573 incorrect expected tool results. Eight verification attempts reserve or account for $0.892128 in total. GPU calibration, training and model selection are still pending.
+
+## CD2 SFT v9 control review (2026-12-28 UTC)
+
+- [Transfer and readiness](../../configs/posttrain/SFT_V9_TRANSFER.md#review-of-the-control-prompts) now have independent input judgments for all 864 families. After correcting ambiguous units and a packing premise, all 13 changed families and eight retained controls passed fresh blind review. Freeze inventory `9989c892133a` and exclude all superseded variants as well.
+- The revised Python controls matched 306 expected outcomes on each of two uncached isolated CPU passes. The first launch attempt was cancelled before dispatch. The completed verification added $0.010990 to the conservative ledger, now $0.903118 total. No GPU work or measurement of checkpoint performance occurred.
+
+## CD2 SFT v9 second preview (2026-12-28 UTC)
+
+- The [second preview audit](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#blind-audit-of-preview-2) estimated 3.02–3.36% defective rows and 4.11–4.72% affected scored tokens after individual screening. The 1,280 probability draws and 30 separate targeted checks led to 122 defensive holds. Hold the candidate for a generated Python edge case and replenishment. Natural dialogue is 253 tokens short of the packing allowance after exclusions.
+- A [clean recovery](../../configs/posttrain/sft_v9/README.md) from local Git revision `8de4556` and the 50 pinned upstream shards reproduced all 12 input files, configuration, tokenizer and 177,542 preview records byte for byte. The 16,814,330 scored tokens describe a pre-packing candidate. No GPU run, full training schedule or model comparison took place.
+
+## CD2 SFT v9 third preview inputs (2026-12-28 UTC)
+
+- The [third preview](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#third-preview) draws 92,496 scored positions from 348 newly reviewed Tülu OASST1 conversations. The 10% natural dialogue allocation and 16,777,216-token goal remain unchanged. All 96 disputed OASST1 examples and prior defensive holds stayed out.
+- Two isolated CPU passes accepted 8,127 generated programs and 1,573 Python tool references, including the revised decimal handling. Both rejected all 6,779 negative controls. The two jobs added $0.232052 to the ledger, now $1.135170. The 177,418 preview records still need blind review and packing. No GPU work or model comparison took place.
+
+## CD2 SFT v9 third preview decision and reviewer controls (2026-12-28 UTC)
+
+- **Hold preview 3.** The [blind audit](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#blind-audit-of-preview-3) found 74 failures and 23 uncertainties among 1,300 probability draws. Weighted estimates were 3.51–4.31% of records and 4.66–5.80% of scored tokens. The 0.625–1.25% local range crosses 1%. Keep all 137 adverse records out. Retain the original arithmetic judgment alongside the documented correction.
+- Of 74 random failures, 71 already appeared in preview 2 without a formal audit decision. Dialogue and edits account for 62 failures. The [revised procedure](../../configs/posttrain/SFT_V9_REVIEW.md) focuses on retained approvals and generator families, verifies readers against hidden controls and requires two readers for every audit draw. Two fresh Sol medium readers jointly withheld 13 defects and two ambiguous controls and retained 17 valid examples on a small challenge. This is a procedure check only.
+- The local recovery branch at `92ffa52` reproduced all 16 preview input files and artifacts byte for byte. The unreleased CPU reservation `local05` was cancelled at zero cost. CPU accounting remains $1.135170. The 16,777,216-token arm remains unapproved. There was no GPU run, trained checkpoint or comparison with v5.
+
+## CD2 SFT v9 reviewer calibration and generator diagnosis (2026-12-28 UTC)
+
+- The [residual decision](../../configs/posttrain/SFT_V9_RESIDUAL.md) was frozen before assigning the new controls. Two independent Sol medium readings withheld all 48 historical defects and four ambiguous controls on the first panel, but also four of 24 controls keyed valid, three by joint failure. A blind Astra medium reader accepted all four challenged positives. Keep the original counts. The additional [materiality and evidence checks](../../configs/posttrain/SFT_V9_REVIEWER_CHECKS.md) were tested once on a disjoint panel. Both readers failed all 48 historical defects and withheld all four ambiguous cases. Losing three valid controls, one by shared failure, stops qualification. These challenges are enriched tests of a process, not estimates of corpus quality. Limit the next step to the prespecified diagnostic samples.
+- In the earlier exploratory generation, the new math checker recovered 662 misleading savings labels. The chat checker flagged 2,350 note sequences with missing or late antecedents and 1,103 case conflicts in quoted keywords. After generator changes, the quota-sized local rebuild passed checks on 24,871 math and 22,344 chat demonstrations. The frozen 9,801 evaluation exclusions were unchanged. This check does not cover an imported mixture or a packed schedule. No model was trained or compared.
+
+## CD2 SFT v9 bounded diagnosis and tool replay (2026-12-28 UTC)
+
+- Both Sol medium roles reviewed the fixed 1,000 prior approvals. Of 500 dialogue cases, 317 received two passes, 103 two failures, 11 two uncertainties and 69 mixed votes. Of 200 edits and 300 supplemental cases, 59 and 22 respectively lacked two passes. Preserve every first vote, including batches with failed controls. No eligibility follows from these counts. A 10% check of clean agreements surfaced two issues among 79, including one broken-link mechanism in a tool response. Independent dispute checks are separate.
+- On the five dialogue sources only 85,178 spare scored positions remain after direct exclusions. Expanding adverse votes by each source's survivor count projects 673,576 positions lost, or about 4% of the entire target. Even the sensitivity analysis removing only shared failures projects a 315,922-position shortfall. Keep the dialogue allocation fixed. Do not scale this screen.
+- The quota-sized generation with corrected problem grouping, quotes, budgets and checksum positions reproduced the same 63,738 wires and masks twice with the same 9,801 frozen exclusions. Independent checks passed 24,842 math, 22,344 chat, 3,314 tool and 5,117 grounded records. Two isolated CPU rounds each accepted 1,572 printed integers and rejected 1,572 one-off alternatives under both seeds. No disagreement or container remained. The CPU ledger reached $1.224305. No SFT or model comparison.
+
+## CD2 SFT v9 generated Python and recovery check (2026-12-28 UTC)
+
+- The [generated diagnostic](../../configs/posttrain/sft_v9/template_checks.json) binds two byte-identical replays of the same generator to 63,738 demonstrations and 6,355,802 scored positions. Against 161,109 prior import decisions and the earlier exclusions the generated rows had no duplicate groups or exact matches in the checked channels. This replay predates application of the new diagnostic holds to an imported mixture.
+- All 8,121 generated programs passed two isolated uncached CPU rounds under both seeds. Each matched negative failed. For 2,917 contract programs, the negative memorized every built-in and shown example. The additional tests were derived from prompts and included 48,432 checks on unshown inputs. The two rounds agreed on every program and test digest. The worker pool was empty after the check. Total CPU accounting is $1.384169, including $0.159864 for this stage. No GPU run, promotion or change in the model comparison.
+- Replaying the two frozen calibration panels with exact rendered-row exclusions reproduced all original votes and summaries. The second repeated no row from the first. Keep both stops. The [diagnostic evidence](../../configs/posttrain/sft_v9/second_look.json) is for recovery and diagnosis only.
+
+## CD2 SFT v9 review decision and evidence replay (2026-12-28 UTC)
+
+- The [bounded review](../../configs/posttrain/SFT_V9_DIAGNOSIS.md) stops here. Neither reader procedure qualified. OpenHermes lost 11,751 scored positions on first votes against 9,738 spare. Even all unused supply cannot cover that source. Withhold the 350 new records and all earlier exclusions. Preserve the dialogue allocation and preference and RL reservations. A revised review needs independently established control labels, additional eligible supply and a new prospective decision. No expanded review or training.
+- All 177,418 preview 3 records matched reconstructed tokens and loss masks. The historical preview contained 526 missing math checks, 660 misleading savings labels and 207 checksum prompts for which the two readings yield different answers. Keep wording risks and unsupported legacy formats separate from confirmed defects.
+- Local [recovery branches](../../configs/posttrain/sft_v9/README.md) preserve the historical version at `40d33a4` and the corrected template version at `b800cd3`. From the pinned mirror the original 16 files plus order matched all 555,489,334 bytes. The digest-only export replayed the same findings, assignments and 2,304 holds. The repaired generation replay needed only the stored draws, generator and tokenizer. All 63,738 records, their order and the template report matched. The original contained 487 held wires and the repaired allocation contained zero. These checks establish replay only. CPU accounting remains $1.384169. No change to the incumbent or comparisons.
+
+## CD2 SFT v9 dialogue supply check (2026-12-28 UTC)
+
+- The [local inventory](../../configs/posttrain/SFT_V9_DIALOGUE_SUPPLY.md) found 20,264 single-turn candidates in Dolci WildChat and 976 multi-turn candidates in original WildChat and OpenAssistant 2. Recounting the raw messages reproduced all 4,710,861 scored positions, including 188,533 in subsequent replies. The earlier preview had 95,369 subsequent-reply positions.
+- These are candidates before content review. All WildChat derivatives share an origin. Keep both failed reviewer qualifications, preview 3 holds, dialogue share and future reservations. No additional reviewers, Modal work, training, model comparison or promotion.
+
+## CD2 SFT v9 scaling supply check (2026-12-28 UTC)
+
+- The [scaling inventory](../../configs/posttrain/SFT_V9_SCALE_SUPPLY.md) found hard 33.55M deficits of at least 533,181 imported Python positions and 606,457 edit positions in the ranked pools, even with all unread rows passing. Recounting the historical Python receipts gave 3,711,390 unread positions. At 67.11M even the combined old and new dialogue ceiling falls short by 290,172 positions.
+- A prompt-only screen of 11 cached WildChat files identified 6,547 additional possible request families outside the counted demonstrations. No answers generated, rows approved, reviewers dispatched or model runs conducted. Preserve the earlier stops and all future reservations.
+
+## CD2 SFT v9 private comparison, preview audit (2026-12-28 UTC)
+
+- The [private decision](../../configs/posttrain/SFT_V9_TRIAL.md) permits one two-pass comparison with v5 using the original gross limits. The stricter release evidence remains insufficient. Keep both failed reviewer qualifications, all 2,304 prior holds and the future data reservations.
+- In the 1,300-row stratified preview, 104 examples failed and 24 were uncertain. The weighted estimates ranged from 4.95% to 6.01% of rows and 5.47% to 7.59% of scored tokens, depending on how uncertainty is counted. A separate 32 targeted examples were reviewed. Two independent Sol medium votes per item and 77 Astra medium dispute checks preceded adjudication. Retire every adverse vote, even after a favorable ruling.
+- The sample contained zero adverse decisions in 320 generated examples, two uncertain in 100 imported math examples and eight failures plus two uncertain in 100 imported Python examples. A further 100 Python examples had seven failures plus three uncertain. Both the original and combined Python readings are at the 10% ceiling. Keep the original sample denominator. Withdraw related examples involving unbounded integer roots, case comparison and recursion, and admit no new Python reserve examples.
+- The revised preview excluded 1,525 rows and used 1,360 previously screened replacements with two additional independent passes each. All 63,738 generated examples passed template checks. Of 177,112 total examples, the first packing scheduled 16,784,704 scored positions in 790 complete updates. This stage measures the inputs only. No model comparison or promotion. Modal CPU spend stays at $1.384169.
+
+## CD2 SFT v9 private comparison, packed audit (2026-12-28 UTC)
+
+- The packed draw covered 1,300 scheduled records plus 28 separate diagnostics. Two Sol medium readers per record and an independent Astra medium check of all 90 disagreements preceded adjudication. The random sample had 118 failures and 26 uncertain decisions. The weighted ranges are 5.13–6.36% by row and 6.17–8.07% by scored position. The conservative 95% row interval extends to 11.45%. Only the private point-estimate test passed. Both 1,300-row samples reproduce from their specified seeds.
+- Counting uncertainty, the sample had 0/320 generated, 8/100 imported Python, 6/100 imported math and 34/100 WildChat defects. The dialogue risk remains substantial. Retire all 196 wires with any adverse vote, including favorable adjudications. An independent double read of all 289 rows outside the first schedule held back 18 more. Three generated holds require 25 additional withdrawals to rebuild a strict subset of the tested templates.
+- Also exclude 201 possible relatives of missed recursive depth and character-by-character lowercasing errors, including three already held. This leaves 25,778 scored positions of headroom above one pass using previously screened replacements. Recheck the packing, exact exposures and charged changes before admission. No training or promotion.
+
+## CD2 SFT v9 private comparison, corrected inputs (2026-12-28 UTC)
+
+- The first rebuild stopped before packing. With the broad Python filter the code share was below 29%. The filter also matched explicit size limits and calls on entire words. Two new blind Sol medium reviews of each of these 78 potential false positives agreed to pass 70, worth 7,620 tokens. Keep the other eight on hold, including a ballot later reported as a transcription error. Preserve all 196 packed and 18 tail holds. No new Python reserve rows.
+- The builder also charged absent optional packing headroom as a required domain allocation. For scored requests, check the mandatory total, actual mixture and independent source budgets. The one-point tolerance, complete update requirement and scheduled mixture test are unchanged. Preserve the failed first build and both builder hashes. The final preview has 4,872,282 code tokens out of 16,798,972 (29.003%). Actual scheduled shares remain to be checked separately.
+- All 177,100 token and mask identities matched the preview. The independent template census checked all 63,710 generated rows. All 1,715 replacements relative to the initial preview had two positive votes, no prior negative match or held-out identity and no property failure. Recovery coordinates cover all 113,390 imported rows from 13 sources. This remains a private experiment.
+
+## CD2 SFT v9 private comparison, final schedule (2026-12-28 UTC)
+
+- The [trial results](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md) record schedule `02e45223` and manifest `2eaee7c0`. Two builds matched on all substantive contents. Rebuilding the 17 inputs from a clean Git export with the original source files matched byte for byte. Preserve the source mirror and the [recovery instructions](../../configs/posttrain/sft_v9/README.md).
+- One pass schedules 176,870 examples, 188,185 actions and 16,777,414 scored tokens. A global batch permutation repeats them once. The two passes cover 1,580 steps and 33,554,828 scored tokens. Code is 29.004% and natural dialogue is 9.790%, including 161,633 scored positions in 691 multi-user-turn conversations per pass. No scheduled wires matched the prior exclusion list or held-out examples. Shared spans include common code helpers and tool schemas.
+- Against the original packed draw, 574 examples dropped out and 621 entered the prefix. Charging all entrants and giving no credit for drops yields 6.71% by row and 8.47% by scored token. Charging the cumulative preview changes yields 6.98% and 8.95%. Both pass only the private point-estimate rule. Keep the high WildChat error rate, failed reviewer challenge and interval uncertainty visible. Independent review and GPU measurements remain open. Campaign cost is still $1.384169.
+
+## CD2 SFT v9 matched checkpoint controls (2026-12-28 UTC)
+
+- The worker's lineage and release reader accepted cooled CD2, v4 and v5 against the final trial build on CPU. Each has 717,923,913 FP32 parameters and the same B01 corpus and tokenizer identities. The historical file named `sft04` failed the digest check before loading. The actual configured v4 control at step 2,791 was retrieved from `aro-runs` and matched `9232c813`.
+- [Numerical controls](../../configs/posttrain/SFT_V9_QUALIFICATION.md) on v4 reproduced the improvement from canceling the common offset. Maximum probability error against FP64 fell from 1.354e-4 to 3.601e-6. Five-transform maximum and incremental errors were both 3.695e-6 with no incremental top-choice changes. This diagnostic adds no score to model selection. No new Modal worker charge.
+
+## CD2 SFT v9 independent review (2026-12-28 UTC)
+
+- A fresh context-free Sol medium reviewer used the shared SFT review skill at `c42662f` and approved one private comparison, conditional on measured calibration and budget and evaluation checks. Scope covers release `a7444ec0`, runtime `0fccaf96` and controller `02c7c805`. No publication authority.
+- Independent checks reproduced both draws, all 2,600 sampled and 60 targeted decisions, replacement charges and all 177,100 wires. Four serving traces matched, including observations and final turns. The 154 local fixture passes were supplemented by the two distributed cases verified in the complete Bazel test record. No blockers remain on this revision. The next steps require real hardware qualification.
+
+## CD2 SFT v9 private volume verification (2026-12-28 UTC)
+
+- Approval `5accd8fe` passed host validation. The 27-file private build under `aro-runs/posttrain/data/pt_cd2_v9_trial_01` includes the review evidence and transfer protocol. [Trial publication](https://modal.com/apps/avatraxiom/main/ap-Km2p7yYqbtUljDgQ6ZINZ3) reproduced the release from the volume and verified CD2, v4, v5, B01 and both sets of public suites on CPU. Attempt `trial-publish01` returned in 55.36 seconds. Settlement verified an empty container list and charged $0.002610, bringing total campaign accounting to $1.386779. This step made no weight updates.
+
+## CD2 SFT v9 first inference calibration (2026-12-28 UTC)
+
+- [Trial inference calibration](https://modal.com/apps/avatraxiom/main/ap-2ahJZp9VQR8UORfC5Xknxy) passed on one 80 GB H100 in strict FP32. Maximum incremental error was 5.007e-6 with zero top-choice changes. Chain, short and sampled rates were 1,209, 1,141 and 1,117 positions/s at batch 32. Warm verifiers averaged 0.981 seconds. The worker exited, teardown returned an empty list, and the $0.224993 charge brought the campaign to $1.611772.
+- The independent pricing replay stopped SFT before the optimizer trial. The full $18.596427 assessment forecast requires $26.231044 with reserves against a $15 phase limit. Generation takes 11,030 of almost 14,183 forecast H100 seconds. Prioritize exact inference speed and preserve all evaluation workloads. No v9 weights exist.

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -49,6 +50,10 @@ class BoundarySnapshot:
     executed_steps: int = 0
     recent_group_mixed: tuple[bool, ...] = ()
     lr_scale: float = 1.0
+    sft_counters: dict[str, float] = field(default_factory=dict)
+    sft_probe_sha256: str = ""
+    sft_execution: str = ""
+    sft_segment_id: str = ""
 
 
 def capture_local_rng_state(dev: torch.device) -> dict[str, object]:
@@ -197,6 +202,31 @@ def save_boundary(  # noqa: PLR0913
     )
 
 
+def _read_resume(ckpt_path: Path, expected_pointer_sha256: str | None) -> dict[str, object]:
+    """Bind the bytes opened on each rank to the checkpoint and cursor in the paid request."""
+    if expected_pointer_sha256 is None:
+        return cast("dict[str, object]", torch.load(ckpt_path, map_location="cpu", weights_only=True))
+    pointer_bytes = ckpt_path.with_name("latest_boundary.json").read_bytes()
+    if hashlib.sha256(pointer_bytes).hexdigest() != expected_pointer_sha256:
+        raise ValueError("Settled SFT pointer changed before restore")
+    pointer = cast("dict[str, object]", json.loads(pointer_bytes))
+    meta = cast("dict[str, object]", json.loads(ckpt_path.with_suffix(".meta.json").read_bytes()))
+    if (
+        pointer["path_base"] != "runs_root" or not str(pointer["resume_path"]).endswith("/" + ckpt_path.name)
+        or any(meta[k] != pointer[k] for k in ("resume_sha256", "infer_sha256", "snapshot"))
+    ):
+        raise ValueError("SFT checkpoint pair differs from settled pointer")
+    with ckpt_path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != pointer["resume_sha256"]:
+            raise ValueError("SFT resume bytes differ from settled checkpoint")
+        _ = stream.seek(0)
+        raw = cast("dict[str, object]", torch.load(stream, map_location="cpu", weights_only=True))
+    # The checkpoint stores tuples, while the published JSON pointer stores arrays.
+    if json.dumps(raw["snapshot"], sort_keys=True) != json.dumps(pointer["snapshot"], sort_keys=True):
+        raise ValueError("SFT resume snapshot differs from settled checkpoint")
+    return raw
+
+
 def resume_boundary(  # noqa: PLR0913
     ckpt_path: Path,
     model: AROLanguageModel,
@@ -208,13 +238,11 @@ def resume_boundary(  # noqa: PLR0913
     expected_parent_sha256: str | None = None,
     expected_input_sha256: str | None = None,
     expected_reference_sha256: str | None = None,
+    expected_pointer_sha256: str | None = None,
     rank: int = 0,
 ) -> BoundarySnapshot:
     """Restore model, optimizer, per-rank RNG state, and cursor from a committed boundary checkpoint."""
-    raw = cast(
-        "dict[str, object]",
-        torch.load(ckpt_path, map_location="cpu", weights_only=True),
-    )
+    raw = _read_resume(ckpt_path, expected_pointer_sha256)
     snap_raw = cast("dict[str, object]", raw["snapshot"])
     snap = BoundarySnapshot(
         stage=str(snap_raw["stage"]),
@@ -240,6 +268,10 @@ def resume_boundary(  # noqa: PLR0913
             bool(x) for x in cast("list[object]", snap_raw["recent_group_mixed"])
         ),
         lr_scale=float(str(snap_raw["lr_scale"])),
+        sft_counters=cast("dict[str, float]", snap_raw.get("sft_counters", {})),
+        sft_probe_sha256=str(snap_raw.get("sft_probe_sha256", "")),
+        sft_execution=str(snap_raw.get("sft_execution", "")),
+        sft_segment_id=str(snap_raw.get("sft_segment_id", "")),
     )
     if snap.stage != expected_stage:
         raise ValueError(f"Resume checkpoint stage {snap.stage!r} != expected {expected_stage!r}")

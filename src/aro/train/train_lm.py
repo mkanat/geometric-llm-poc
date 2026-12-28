@@ -389,6 +389,16 @@ def _householder_reflection(dim: int, dtype: torch.dtype, gen: torch.Generator) 
     return torch.eye(dim, dtype=dtype) - 2.0 * torch.outer(unit, unit)
 
 
+def sim_invariance_transforms(emb: Tensor, *, seed: int) -> tuple[Tensor, Tensor, Tensor]:
+    """Return the exact rotation, reflection and shift used by the five-transform check."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    dim = emb.size(-1)
+    rot = random_orthogonal(dim, include_reflection=False, dtype=emb.dtype, generator=gen).to(emb.device)
+    refl = _householder_reflection(dim, emb.dtype, gen).to(emb.device)
+    shift = torch.randn((1, 1, dim), dtype=emb.dtype, generator=gen).to(emb.device) * 100.0
+    return rot, refl, shift
+
+
 @torch.no_grad()
 def measure_sim_invariance_breakdown(
     model: AROLanguageModel,
@@ -404,19 +414,14 @@ def measure_sim_invariance_breakdown(
         ids = sample_ids.to(emb.device)
         base = model.forward_pure_probs(ids)
 
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        dim = model.cfg.spatial_dim
-        rot = random_orthogonal(dim, include_reflection=False, dtype=emb.dtype, generator=gen).to(
-            emb.device
-        )
+        dim = emb.size(-1)
+        rot, refl, shift = sim_invariance_transforms(emb, seed=seed)
         ortho_err = float(
             (rot @ rot.transpose(0, 1) - torch.eye(dim, device=emb.device, dtype=emb.dtype))
             .abs()
             .max()
             .item()
         )
-        refl = _householder_reflection(dim, emb.dtype, gen).to(emb.device)
-        shift = torch.randn((1, 1, dim), dtype=emb.dtype, generator=gen).to(emb.device) * 100.0
         overrides = (
             emb @ rot.T,
             emb @ refl.T,

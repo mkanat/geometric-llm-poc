@@ -13,6 +13,7 @@ from aro.data.benchmark_registry import (
     POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
     benchmark_registry_sha256,
     load_verified_posttrain_suite,
+    posttrain_benchmark_registry_sha256,
     write_verified_posttrain_suite,
 )
 from aro.data.chat_format import (
@@ -42,6 +43,7 @@ from aro.train.posttrain_public_eval import (
     score_ifeval_item,
 )
 from aro.train.posttrain_sandbox import (
+    PythonScriptResult,
     SandboxInfraError,
     SandboxRawResult,
     SubprocessSandboxBackend,
@@ -54,8 +56,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tokenizers import Tokenizer
-
-    from aro.train.posttrain_sandbox import PythonScriptResult
 
 
 def _tiny_v5_tokenizer() -> Tokenizer:
@@ -502,6 +502,7 @@ def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
         batch_size=2,
         use_compile=False,
         save_predictions=True,
+        repeat_code=True,
         progress_fn=msgs.append,
     )
     tasks = ["ifeval", "gsm8k", "openai_humaneval", "mbpp"]
@@ -510,7 +511,10 @@ def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
     assert len(msgs) == 4
     assert preds is not None
     assert [p["task"] for p in preds] == tasks
+    for name in ("mbpp", "openai_humaneval"):
+        assert results[name]["verification_rounds"] == 2
     for pred in preds:
+        assert len(cast("list[int]", pred["action_ids"])) == pred["output_tokens"]
         result = results[str(pred["task"])]
         assert result["n"] == 1
         assert 1 <= int(str(pred["output_tokens"])) <= 8
@@ -552,6 +556,18 @@ def test_code_suite_requires_working_sandbox(tmp_path: Path, monkeypatch: pytest
             sandbox_backend=_InfraFailBackend(),
             max_new_tokens=64,
             use_compile=False,
+        )
+
+    judgments = iter((True, False))
+
+    def disagree(_script: str, **_kwargs: object) -> PythonScriptResult:
+        return PythonScriptResult(ok=next(judgments), stdout="")
+
+    monkeypatch.setattr(pe, "execute_python_script", disagree)
+    with pytest.raises(SandboxInfraError, match="Unstable isolated code verdicts"):
+        _ = evaluate_posttrain_public_suite(
+            model, tok, cache_dir=tmp_path, tasks=("mbpp",), sandbox_backend=_InfraFailBackend(),
+            max_new_tokens=64, use_compile=False, repeat_code=True,
         )
 
 
@@ -837,6 +853,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
 
 
 _GOOD_SHA = "a" * 64
+_BASE_SHA = "c" * 64
 
 
 def _v5_target_report() -> dict[str, object]:
@@ -844,7 +861,16 @@ def _v5_target_report() -> dict[str, object]:
         "ok": True,
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "max_examples": 0,
+        "max_new_tokens": 512,
+        "batch_size": 32,
+        "tokenizer_sha256": pe.PUBLIC_GATE_TOKENIZER,
+        "posttrain_registry_sha256": posttrain_benchmark_registry_sha256(),
+        "task_shas": dict(pe.PUBLIC_GATE_TASK_SHAS),
+        "protocol": pe.public_release_protocol(),
+        "sandbox_qualified": True,
+        "predictions_sha256": "d" * 64,
         "model": {
+            "checkpoint_tokenizer_sha256": pe.PUBLIC_GATE_TOKENIZER,
             "checkpoint_sha256": _GOOD_SHA,
             "checkpoint_sha256_verified": True,
         },
@@ -866,6 +892,9 @@ def _v5_target_report() -> dict[str, object]:
             "openai_humaneval": {
                 "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                 "n": 164,
+                "verification_rounds": 2,
+                "verified_scripts_sha256": "7" * 64,
+                "verdicts_sha256": "8" * 64,
                 "passed": 14,
                 "pass_at_1": 14 / 164,
                 "valid_stop_rate": 154 / 164,  # 10 caps
@@ -873,6 +902,9 @@ def _v5_target_report() -> dict[str, object]:
             "mbpp": {
                 "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                 "n": 500,
+                "verification_rounds": 2,
+                "verified_scripts_sha256": "7" * 64,
+                "verdicts_sha256": "8" * 64,
                 "passed": 35,
                 "pass_at_1": 0.07,
                 "valid_stop_rate": 486 / 500,  # 14 caps -> combined 24 <= 24 (exact boundary)
@@ -885,11 +917,24 @@ def _results(rep: dict[str, object]) -> dict[str, dict[str, object]]:
     return cast("dict[str, dict[str, object]]", rep["results"])
 
 
+def _matched_report() -> dict[str, object]:
+    rep = _v5_target_report()
+    cast("dict[str, object]", rep["model"])["checkpoint_sha256"] = _BASE_SHA
+    _results(rep)["gsm8k"]["clean_stop_boxed_acc"] = 0.01
+    return rep
+
+
+def _release(rep: dict[str, object], expected: str = _GOOD_SHA) -> dict[str, object]:
+    return evaluate_public_release_gate(
+        rep, expected_checkpoint_sha256=expected, baseline_report=_matched_report(), expected_baseline_sha256=_BASE_SHA,
+    )
+
+
 def _assert_gate_rejects(
     rep: dict[str, object], *expected_reasons: str, expected_sha: str = _GOOD_SHA
 ) -> None:
     """Require exactly the named rules to fail, so an unrelated rejection cannot satisfy the test."""
-    gate = evaluate_public_release_gate(rep, expected_checkpoint_sha256=expected_sha)
+    gate = _release(rep, expected_sha)
     assert gate["release"] is False
     reasons = cast("list[str]", gate["reasons"])
     assert len(reasons) == len(expected_reasons), reasons
@@ -898,13 +943,44 @@ def _assert_gate_rejects(
 
 
 def test_release_gate_accepts_report_at_the_code_cap_boundary() -> None:
-    ok_gate = evaluate_public_release_gate(_v5_target_report(), expected_checkpoint_sha256=_GOOD_SHA)
+    ok_gate = _release(_v5_target_report())
     assert ok_gate == {
         "release": True,
+        "baseline_sha256": _BASE_SHA,
+        "baseline_clean_stop_boxed_acc": 0.01,
         "checkpoint_sha256": _GOOD_SHA,
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "reasons": [],
     }
+
+
+def test_no_implicit_zero_or_unmatched_public_baseline() -> None:
+    rep = _v5_target_report()
+    assert evaluate_public_release_gate(rep, expected_checkpoint_sha256=_GOOD_SHA)["release"] is False
+
+    def rejects(baseline: dict[str, object], reason: str, sha: str = _BASE_SHA) -> None:
+        gate = evaluate_public_release_gate(
+            rep, expected_checkpoint_sha256=_GOOD_SHA, baseline_report=baseline, expected_baseline_sha256=sha
+        )
+        assert gate["release"] is False
+        assert reason in str(gate["reasons"])
+
+    rejects(_matched_report(), "baseline checkpoint_sha256 mismatch", "f" * 64)
+    rejects(_v5_target_report(), "distinct checkpoints", _GOOD_SHA)
+    for key in ("protocol", "tokenizer_sha256", "task_shas", "max_new_tokens", "predictions_sha256", "sandbox_qualified"):
+        bad = _matched_report()
+        del bad[key]
+        rejects(bad, "baseline missing")
+        _assert_gate_rejects({**rep, key: None}, "missing")
+    rejects({**_matched_report(), "batch_size": 16}, "different batch_size")
+    bad = _matched_report()
+    _results(bad)["mbpp"]["verification_rounds"] = 1
+    rejects(bad, "missing repeated code evidence")
+    bad = _matched_report()
+    _results(bad)["gsm8k"]["clean_stop_boxed_acc"] = 0.02
+    rejects(bad, "did not improve")
+    _results(bad)["gsm8k"]["clean_stop_boxed_acc"] = -0.5
+    rejects(bad, "missing or invalid")
 
 
 def test_release_gate_binds_the_report_to_a_verified_full_run() -> None:

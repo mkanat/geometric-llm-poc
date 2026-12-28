@@ -7,7 +7,9 @@ do not contribute to prevalence. Keep the original sample after substitutions.
 
 from __future__ import annotations
 
-from collections import Counter
+import hashlib
+import heapq
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import TYPE_CHECKING, cast
@@ -18,6 +20,7 @@ from aro.train.posttrain_confirmation import (
     json_digest,
     review_hashes,
     verify_confirmation,
+    verify_trial_frames,
     vote_label,
 )
 from aro.train.posttrain_confirmation import digest as _digest
@@ -281,7 +284,7 @@ class _Audit:
                 raise ValueError("CD2 review changes do not reconcile to the original population")
             self.by_source[src].check_verdicts(cell)
 
-    def limits(self, final: _Exposure) -> _Exposure:
+    def limits(self, final: _Exposure, *, private_trial: bool = False) -> _Exposure:
         original = _Exposure()
         bad_rows = Fraction(0)
         bad_scored = Fraction(0)
@@ -322,7 +325,12 @@ class _Audit:
                 raise ValueError(f"Missing CD2 review source {group}")
             rate = Fraction(self.adverse.total(group), self.sample.total(group))
             old = original.total(group)
-            _limit(group, old * rate, old, self.added.total(group), final.total(group))
+            additions = self.added.total(group)
+            # The private protocol specifies a sample ceiling. Removing a
+            # flagged example leaves both its vote and the sample size intact.
+            # Any replacement still faces the full revised-exposure check.
+            denominator = old if private_trial and not additions else final.total(group)
+            _limit(group, old * rate, old, additions, denominator)
         return original
 
 
@@ -333,11 +341,13 @@ def _limit(name: str, bad: Fraction, old: int, added: int, final: int) -> None:
         raise ValueError(f"CD2 review exceeds {name} limit including uncertainty or replacements")
 
 
-def verify_review(
+def _verify_sample(
     document: Mapping[str, object],
     phase: str,
     digest: str,
     population: Mapping[str, object],
+    *,
+    private_trial: bool = False,
 ) -> str:
     """Check a compact vote ledger against the effective population. Return its independent audit ID."""
     if document.get("phase") != phase or document.get("population_sha256") != _digest(digest):
@@ -348,19 +358,105 @@ def verify_review(
     tokens = _counts(population.get("scores"))
     if rows.keys() != tokens.keys() or not (DIALOGUE & rows.keys()):
         raise ValueError("Incomplete CD2 review source coverage")
-    paired = {src: rows[src] for src in (DIALOGUE | EDITS) & rows.keys()}
-    if _counts(document.get("paired_screen")) != paired:
-        raise ValueError("Missing independent screening of dialogue or edits")
     _ = _digest(document.get("screen_sha256"))
     _ = _digest(document.get("generator_review_sha256"))
     review = _Audit(set(rows))
     review.read(document.get("ballots"))
     review.reconcile(document.get("changes"))
-    original = review.limits(_Exposure(Counter(rows), Counter(tokens)))
+    original = review.limits(_Exposure(Counter(rows), Counter(tokens)), private_trial=private_trial)
     audit_id = _digest(document.get("audit_id"))
     review.check_summary(document.get("summary"), audit_id, original)
+    return audit_id
+
+
+def verify_review(
+    document: Mapping[str, object],
+    phase: str,
+    digest: str,
+    population: Mapping[str, object],
+) -> str:
+    """Require a full paired screen and independent confirmation for a standard release."""
+    rows = _counts(population.get("sources"))
+    paired = {src: rows[src] for src in (DIALOGUE | EDITS) & rows.keys()}
+    if _counts(document.get("paired_screen")) != paired:
+        raise ValueError("Missing independent screening of dialogue or edits")
+    audit_id = _verify_sample(document, phase, digest, population)
     verify_confirmation(document, population)
     return audit_id
+
+
+# The private experiment is confined to the exact reviewed pool and the
+# draw frozen before the first ballot. Include source and scored length in
+# each identity. No user-supplied mode switch can change a standard review.
+_TRIAL_POOL = "e77649259896ed2aa59f658e5a34110671a92218f1b9c34b065cf193a2006314"
+_TRIAL_DRAW = "26a92e8ec9ea1f301a1fe5841581392240821824bf2a0c8c7c6efea238f86797"
+_TRIAL_HOLDS = "757acf7170f342875de71cd29efa597d9307aea07c51506493ad4673ee576db8"
+_TRIAL_EXTRA = dict.fromkeys(_MAJOR, 80)
+
+
+def trial_draw(frame: list[tuple[str, str, int]], phase: str) -> set[str]:
+    """Reproduce the skill's original per-source draw and its disjoint supplement."""
+    seed = {"preview": 451275, "scheduled": 451381}[phase]
+    cells: dict[str, list[int]] = defaultdict(list)
+    for i, (_, source, _) in enumerate(frame, 1):
+        cells[source].append(i)
+    selected: set[str] = set()
+    for source, positions in cells.items():
+        primary = set(heapq.nsmallest(
+            20, positions, key=lambda i: hashlib.sha256(f"{seed}/1:{i}".encode()).digest(),
+        ))
+        extra = heapq.nsmallest(
+            _TRIAL_EXTRA.get(source, 0), (i for i in positions if i not in primary),
+            key=lambda i: hashlib.sha256(f"{seed + 1}:1:{i}".encode()).digest(),
+        )
+        selected.update(frame[i - 1][0] for i in primary.union(extra))
+    return selected
+
+
+def verify_trial_reviews(  # noqa: PLR0913
+    eligibility: Mapping[str, object],
+    preview: Mapping[str, object],
+    scheduled: Mapping[str, object],
+    *,
+    populations: tuple[Mapping[str, object], Mapping[str, object]],
+    digests: tuple[str, str],
+    records: Iterable[tuple[str, str, int]],
+) -> None:
+    """Check both stratified audits and every actual position of the private two-pass prefix."""
+    pool = cast("list[tuple[str, str, int]]", eligibility.get("screened_pool"))
+    if json_digest(pool) != _TRIAL_POOL or preview.get("original_frame_sha256") != _TRIAL_DRAW:
+        raise ValueError("Unrecognized CD2 private trial pool or preview")
+    held = cast("list[str]", eligibility.get("historical_holds"))
+    if json_digest(held) != _TRIAL_HOLDS:
+        raise ValueError("Missing CD2 trial historical holds")
+    banned = set(held)
+    allowed = {wire: (src, n) for wire, src, n in pool}
+    seen: set[str] = set()
+    kept: set[str] = set()
+    for i, (phase, report) in enumerate((("preview", preview), ("scheduled", scheduled))):
+        audit = _verify_sample(report, phase, digests[i], populations[i], private_trial=True)
+        hashes = review_hashes(report) | review_hashes(_object(report["summary"])) | {audit}
+        if len(hashes) != 5 or not seen.isdisjoint(hashes):
+            raise ValueError("Reused CD2 trial ballots or audit")
+        seen.update(hashes)
+        original, final = verify_trial_frames(report, populations[i])
+        ballots = cast("list[tuple[str, str, str, int, str]]", report["ballots"])
+        if {key for key, kind, *_ in ballots if kind == "sample"} != trial_draw(original, phase):
+            raise ValueError("CD2 trial ballots differ from the seeded draw")
+        for wire, src, n in original + final:
+            if wire in banned or allowed.get(wire) != (src, n):
+                raise ValueError("Held or unscreened CD2 trial record")
+        if i and not kept.issuperset(w for w, _, _ in original):
+            raise ValueError("Scheduled CD2 trial exceeds reviewed preview")
+        banned.update(cast("list[str]", report["held_wires"]))
+        kept = {w for w, _, _ in final}
+        if not banned.isdisjoint(kept):
+            raise ValueError("Adverse trial record reintroduced")
+        for wire, change, _, _, _ in cast("list[tuple[str, str, str, int, str]]", report["changes"]):
+            if change == "removed" and wire not in banned:
+                raise ValueError("Missing removed trial record in exclusion list")
+    if json_digest(list(records)) != scheduled["final_frame_sha256"]:
+        raise ValueError("Trial schedule differs from reviewed order, mask or targets")
 
 
 def _membership_requirements(

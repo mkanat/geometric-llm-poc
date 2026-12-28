@@ -52,6 +52,25 @@ py_library(
 )
 
 py_library(
+    name = "modal_cd2_sft",
+    srcs = ["modal_cd2_sft.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":modal_posttrain",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:posttrain_admission",
+        "//src/aro/train:posttrain_campaign",
+        "//src/aro/train:posttrain_dispatch",
+        "//src/aro/train:posttrain_public_eval",
+        "//src/aro/train:posttrain_retention",
+        "//src/aro/train:public_eval",
+        "@pypi//modal",
+    ],
+)
+
+py_library(
     name = "modal_posttrain",
     srcs = ["modal_posttrain.py"],
     visibility = ["//tests:__pkg__"],
@@ -60,6 +79,7 @@ py_library(
         "//src/aro/data:posttrain_preferences",
         "//src/aro/data:scaling_corpus",
         "//src/aro/train:modal_train",
+        "//src/aro/train:posttrain_admission",
         "//src/aro/train:posttrain_config",
         "//src/aro/train:posttrain_worker",  # keep
         "//src/aro/train:scaling_runner",
@@ -173,6 +193,7 @@ pyright_test(
         ":basedpyright_cli",
         ":modal_build_corpus",
         ":modal_build_posttrain",
+        ":modal_cd2_sft",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
         ":modal_train_sota",

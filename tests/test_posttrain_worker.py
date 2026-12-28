@@ -57,6 +57,27 @@ def _set_single_rank_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MASTER_PORT", str(_free_port()))
 
 
+def test_private_trial_reads_each_global_batch_once_per_pass() -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    plan = posttrain_worker._sft_step_plan  # pyright: ignore[reportPrivateUsage]
+    batches = [(2048, 8)] * 6
+    once = [(2048, 8, i) for i in range(6)]
+    assert plan(batches, repeat=False) == once
+    twice = plan(batches, repeat=True)
+    assert twice == once + [once[i] for i in (4, 3, 0, 2, 5, 1)]
+    for start in (0, 5, 6, 7, 11):
+        assert plan(batches, repeat=True)[start:] == twice[start:]
+    for offset in (0, 6):
+        indices = [
+            (batch * 4 + rank) * width + row
+            for _, width, batch in twice[offset : offset + 6]
+            for rank in range(4)
+            for row in range(width)
+        ]
+        assert sorted(indices) == list(range(192))
+
+
 def _run_payload(
     payload: dict[str, object], root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[bool, dict[str, object]]:
@@ -696,11 +717,18 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
                 assert file.read_bytes() == (data_r / "eval_pref_False/dev_preference" / file.name).read_bytes()
 
     # A matching panel and checkpoint cannot authenticate changed answer text.
+    from aro.data.benchmark_registry import stable_json_sha256  # noqa: PLC0415
+
     (pref_cache,) = (
         p for p in (data_r / "posttrain/eval_cache").glob("*.json") if "dev_preference_answers_sha256" in p.read_text()
     )
     damaged = cast("dict[str, object]", json.loads(pref_cache.read_bytes()))
     cast("list[dict[str, object]]", damaged["dev_preference_answers"])[0]["content"] = "changed"
+    _ = pref_cache.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError, match="Evaluation cache digest mismatch"):
+        _ = chain.run_cli({**pref_eval_spec, "attempt_relpath": "eval_pref_damaged"}, monkeypatch)
+    del damaged["cache_sha256"]
+    damaged["cache_sha256"] = stable_json_sha256(damaged)
     _ = pref_cache.write_text(json.dumps(damaged))
     with pytest.raises(ValueError, match="Cached preference answers failed"):
         _ = chain.run_cli({**pref_eval_spec, "attempt_relpath": "eval_pref_corrupt"}, monkeypatch)
@@ -822,7 +850,7 @@ def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> Non
     def build(kind: Literal["dev", "locked"], seen: frozenset[str]) -> tuple[EvalPanel, dict[str, Task], int]:
         panel, tasks, _, chat = posttrain_worker.build_eval_panel_and_tasks(
             tok, panel_id=f"{kind}_test", panel_kind=kind, cases_per_domain=2, seed=42, max_new_tokens=8,
-            train_prompt_fingerprints=seen,
+            train_prompt_fingerprints=seen, include_fixture_raw=True,
         )
         return panel, tasks, len(chat)
 
@@ -834,7 +862,11 @@ def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> Non
     # Grounding cases come in twins, so two groups make four cases.
     grounding = [c for c in locked_panel.cases if c.domain == "grounding"]
     assert (len(grounding), len({c.group_id for c in grounding})) == (4, 2)
-    # Without a corpus, only the dev panel may fall back to synthetic raw text.
+    # Synthetic regression text requires an explicit fixture request and a dev panel.
+    no_fixture, *_ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="dev_test", panel_kind="dev", cases_per_domain=1, seed=42, max_new_tokens=8,
+    )
+    assert not no_fixture.raw_windows
     assert len(dev_panel.raw_windows) == 2
     assert len(locked_panel.raw_windows) == 0
     assert set(dev_tasks).isdisjoint(locked_tasks)
@@ -1509,6 +1541,7 @@ class _SmallRelease:
     root: Path
     monkeypatch: pytest.MonkeyPatch
     parent: AROLanguageModel
+    probe_sha: str
 
     @property
     def build_dir(self) -> Path:
@@ -1523,6 +1556,7 @@ class _SmallRelease:
 
     def run(self, stage: str, attempt: str, **overrides: object) -> dict[str, object]:
         payload: dict[str, object] = {
+            "sft_probe_sha256": self.probe_sha,
             "stage": stage,
             "attempt_relpath": attempt,
             "parent_checkpoint": str(self.parent_path),
@@ -1551,6 +1585,8 @@ def small_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SmallRele
     from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
     from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow  # noqa: PLC0415
     from aro.data.posttrain_sources import build_validated_preference_pair  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
 
     tok = train_tiny_tokenizer(["system user assistant def solve(x): return x + 1 Compute value explain step by step carefully ok"])
     tok.save(str(tmp_path / "tok.json"))
@@ -1589,7 +1625,19 @@ def small_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SmallRele
     seed_all(42)
     parent = _tiny_model(tok, max_seq_len=64)
     _ = _save_parent(tmp_path / "base.pt", parent, {"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64})
-    return _SmallRelease(tmp_path, monkeypatch, parent)
+    panel = ProbePanel(tok_sha, "dev", "bytes", 0, (7, 8, 9, 7, 8), (1, 1, 2, 1, 1), (7, 9))
+
+    def fixture_panel(_raw: Path, _lengths: Path, _tokenizer: str) -> ProbePanel:
+        return panel
+
+    monkeypatch.setattr(posttrain_worker, "load_probe_panel", fixture_panel)
+    return _SmallRelease(tmp_path, monkeypatch, parent, panel.digest())
+
+
+def test_sft_probe_identity_is_mandatory(small_release: _SmallRelease) -> None:
+    with pytest.raises(ValueError, match="diagnostic panel differs"):
+        _ = small_release.run("sft", "wrong_panel", sft_probe_sha256="e" * 64)
+    assert not (small_release.root / "wrong_panel" / "latest_boundary.json").exists()
 
 
 def test_sft_stage_fails_when_it_scores_fewer_tokens_than_requested(small_release: _SmallRelease) -> None:
@@ -2206,3 +2254,34 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
     assert py_case["failure_reason"] == expected_reason
     py_diag = cast("dict[str, object]", cast("dict[str, object]", ev_out["domain_diagnostics"])["python_tool"])
     assert py_diag["failure_reasons"] == {expected_reason: 1}
+
+
+def test_strict_sft_pins_compile_policy_and_restores_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib  # noqa: PLC0415
+
+    from aro.kernels import aro_runtime_mode, get_aro_runtime_mode  # noqa: PLC0415
+    from aro.train import posttrain_worker as worker  # noqa: PLC0415
+    from aro.train.posttrain_config import sft_execution_policy  # noqa: PLC0415
+
+    gpu = torch.device("cuda")
+    config = importlib.import_module("torch._inductor.config")
+    old_numerics = str(config.numerics)  # pyright: ignore[reportAny]
+    monkeypatch.setenv("TORCHINDUCTOR_NUMERICS", "default")
+    monkeypatch.delenv("TRITON_DEFAULT_FP_FUSION", raising=False)
+    with aro_runtime_mode("stage2b"):
+        with worker._train_numerics(gpu, fp8=False, strict=True):  # pyright: ignore[reportPrivateUsage]
+            assert get_aro_runtime_mode() == "reference"
+            assert config.numerics == "strict"  # pyright: ignore[reportAny]
+            assert os.environ["TORCHINDUCTOR_NUMERICS"] == "strict"
+            assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "0"
+            assert not config.triton.enable_fp_fusion  # pyright: ignore[reportAny]
+            assert torch.get_float32_matmul_precision() == "highest"
+        assert get_aro_runtime_mode() == "stage2b"
+    assert config.numerics == old_numerics
+    assert os.environ["TORCHINDUCTOR_NUMERICS"] == "default"
+    assert "TRITON_DEFAULT_FP_FUSION" not in os.environ
+    assert worker._sft_microbatch_rows(2048, 8, gpu, {"sft_fp8": "off"}) == 1  # pyright: ignore[reportPrivateUsage]
+    assert worker._sft_microbatch_rows(1024, 8, gpu, {"sft_fp8": "off"}) == 2  # pyright: ignore[reportPrivateUsage]
+    assert sft_execution_policy("off") != sft_execution_policy("safe")
+    with pytest.raises(ValueError, match="Strict post-training"), worker._train_numerics(gpu, fp8=True, strict=True):  # pyright: ignore[reportPrivateUsage]
+        pytest.fail("entered conflicting execution contexts")

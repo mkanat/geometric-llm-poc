@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from aro.models.aro_lm import AROLanguageModel
+    from aro.train.public_eval import LongContextScores
 
 _EVAL_POOL_WORKERS = 8
 
@@ -214,6 +215,9 @@ class StageEvalReport:
     long_context_doc_count: int = 0
     contamination_hits: int = 0
     truncated_by_deadline: bool = False
+    raw_window_nll_sums: tuple[float, ...] = ()
+    long_window_nll_sums: dict[str, tuple[float, ...]] | None = None
+    retention_sha256: str = ""
 
     @property
     def exploratory(self) -> bool:
@@ -283,28 +287,38 @@ def summarize_domain(
     )
 
 
-def _score_raw_windows_fp64(
+def score_raw_windows(
     model: AROLanguageModel,
     windows: Sequence[Sequence[int]],
     utf8_bytes: Sequence[int],
-) -> tuple[float, int, int, float]:
+) -> tuple[float, int, int, float, tuple[float, ...]]:
+    """Return unrounded FP64 losses and exact denominators for the ordered raw windows."""
     if not windows:
-        return 0.0, 0, 0, 0.0
+        if utf8_bytes:
+            raise ValueError("Raw byte counts without evaluation windows")
+        return 0.0, 0, 0, 0.0, ()
     dev = module_device(model)
-    nll_sum = 0.0
+    sums: list[float] = []
     total_targets = 0
     total_bytes = 0
     for win, n_bytes in zip(windows, utf8_bytes, strict=True):
         if len(win) < 2:
             raise ValueError("Each raw eval window must contain at least 2 tokens")
+        if n_bytes <= 0:
+            raise ValueError("Each raw eval window requires positive exact target bytes")
         ids = torch.tensor([win[:-1]], dtype=torch.long, device=dev)
         targets = torch.tensor([win[1:]], dtype=torch.long, device=dev)
         token_nll = model.forward_token_nll(ids, targets).to(torch.float64)
-        nll_sum += float(token_nll.sum().item())
+        if token_nll.shape != targets.shape or not bool(torch.all(token_nll >= 0).item()):
+            raise ValueError("Invalid raw token NLL")
+        sums.append(float(token_nll.sum().item()))
         total_targets += len(win) - 1
         total_bytes += int(n_bytes)
+    nll_sum = math.fsum(sums)
+    if not math.isfinite(nll_sum):
+        raise ValueError("Nonfinite raw token NLL")
     bpb = nll_sum / (math.log(2.0) * float(total_bytes))
-    return nll_sum, total_targets, total_bytes, bpb
+    return nll_sum, total_targets, total_bytes, bpb, tuple(sums)
 
 
 def _score_branch_sum_lp(
@@ -564,6 +578,17 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913
     return results_by_idx, False
 
 
+def _long_window_sums(scored: Sequence[LongContextScores]) -> dict[str, tuple[float, ...]]:
+    long_sums: dict[str, tuple[float, ...]] = {}
+    for scores in scored:
+        long_sums[f"intact_{scores.context_len}"] = tuple(cast("list[float]", scores.intact.tolist()))
+        if scores.corrupted is not None:
+            long_sums[f"corrupted_{scores.context_len}"] = tuple(cast("list[float]", scores.corrupted.tolist()))
+    if any(not math.isfinite(x) or x < 0 for sums in long_sums.values() for x in sums):
+        raise ValueError("Invalid long-context NLL")
+    return long_sums
+
+
 def evaluate_stage(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     panel: EvalPanel,
@@ -587,6 +612,8 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     raw_targets = 0
     raw_bytes = 0
     raw_bpb = 0.0
+    raw_sums: tuple[float, ...] = ()
+    long_sums: dict[str, tuple[float, ...]] = {}
     long_intact: dict[int, float] | None = None
     long_corrupt: dict[int, float] | None = None
 
@@ -608,7 +635,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
             )
 
             if not truncated:
-                raw_nll_sum, raw_targets, raw_bytes, raw_bpb = _score_raw_windows_fp64(
+                raw_nll_sum, raw_targets, raw_bytes, raw_bpb, raw_sums = score_raw_windows(
                     model, panel.raw_windows, panel.raw_window_utf8_bytes
                 )
             if not truncated and panel.long_docs and panel.long_context_lens:
@@ -628,6 +655,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
                     if lc_trunc:
                         truncated = True
                     else:
+                        long_sums = _long_window_sums(lc_scores)
                         long_intact = {
                             s.context_len: float(np.mean(s.intact)) / float(panel.long_target_window)
                             for s in lc_scores
@@ -664,6 +692,8 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         long_context_intact_nll=long_intact,
         long_context_corrupted_nll=long_corrupt,
         long_context_doc_count=len(panel.long_docs) if long_intact is not None else 0,
+        raw_window_nll_sums=raw_sums,
+        long_window_nll_sums=long_sums or None,
         contamination_hits=panel.contamination_hits,
         truncated_by_deadline=truncated,
     )
@@ -1056,8 +1086,8 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             reasons.append(
                 f"public macro regression {public_delta:+.4f} exceeds -{MAX_PUBLIC_MACRO_REGRESSION:.2f}"
             )
-    elif child.panel_kind == "locked":
-        reasons.append("locked promotion requires public_macro on both parent and child")
+    elif child.panel_kind == "locked" or stage == "sft":
+        reasons.append(f"{child.panel_kind} promotion requires public_macro on both parent and child")
 
     raw_bpb_rel: float | None = None
     if any(v is not None and (not math.isfinite(v) or v <= 0) for v in (parent.raw_bpb, child.raw_bpb)):
@@ -1068,8 +1098,8 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             reasons.append(
                 f"raw BPB rose by {raw_bpb_rel * 100.0:.2f}% (> {MAX_RAW_BPB_REL_RISE * 100.0:.1f}%)"
             )
-    elif child.panel_kind == "locked":
-        reasons.append("locked promotion requires raw_bpb on both parent and child")
+    elif child.panel_kind == "locked" or stage == "sft":
+        reasons.append(f"{child.panel_kind} promotion requires raw_bpb on both parent and child")
 
     for dom, d in domain_deltas.items():
         if d.delta < -MAX_PROTECTED_DOMAIN_REGRESSION - 1e-12:

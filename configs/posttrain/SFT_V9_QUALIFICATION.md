@@ -36,13 +36,13 @@ geometry, loss and precision requirements are unchanged. Checkpoints
 without a version field retain version 1. Use version 2 for all matched
 comparisons in this campaign and distinguish historical scores.
 
-| CPU control on the fixed panel | CD2 | v5 |
-|---|---:|---:|
-| Version 1 maximum probability difference from FP64, 192 positions | 2.099e-4 | 2.001e-4 |
-| Version 2 maximum probability difference from FP64, 192 positions | 3.481e-6 | 3.211e-6 |
-| Version 2 five-transform maximum, 32 positions | 7.033e-6 | 4.366e-6 |
-| Maximum incremental vs full prediction difference, last 20 positions | 2.295e-6 | 3.606e-6 |
-| Incremental top-choice changes in those positions | 0 | 0 |
+| CPU control on the fixed panel | CD2 | v4 | v5 |
+|---|---:|---:|---:|
+| Version 1 maximum probability difference from FP64, 192 positions | 2.099e-4 | 1.354e-4 | 2.001e-4 |
+| Version 2 maximum probability difference from FP64, 192 positions | 3.481e-6 | 3.601e-6 | 3.211e-6 |
+| Version 2 five-transform maximum, 32 positions | 7.033e-6 | 3.695e-6 | 4.366e-6 |
+| Maximum incremental vs full prediction difference, last 20 positions | 2.295e-6 | 3.695e-6 | 3.606e-6 |
+| Incremental top-choice changes in those positions | 0 | 0 | 0 |
 
 The final layer displacement warning is present on the original CD2
 parent, with a mean displacement of 7.16 vocabulary scales over the
@@ -52,7 +52,9 @@ CPU measurements do not establish compiled H100 parity or throughput.
 
 Private reports are under `tmp/sft9/qualification`. Preserve `d2` for
 the failed check, `ablate1` for controlled reproductions, `d3` for the
-repaired check and `parity1/{cd2,v5}` for full CPU readback. The automated
+repaired check and `parity1/{cd2,v4,v5}` for full CPU readback. Use the
+v4 checkpoint at step 2,791 with digest prefix `9232c813`. The older
+local `sft04` file belongs to a different run. The automated
 controls cover geometry, mass and denominator accounting, uncapped PPL,
 matched FP64, failure persistence, gradient equivalence on a tiny model,
 selected vs dense scoring, serialization and incremental decoding.
@@ -113,8 +115,9 @@ candidate a new public score.
 
 First follow the [CD2 corpus review procedure](SFT_V9_REVIEW.md). Approval
 covers the exact release, its independent replay, the reviewer controls and
-the two separate audits. Preview 3 is ineligible. The inference and optimizer
-trials below require a fresh independent sign-off on a repaired release.
+the two separate audits. Preview 3 is ineligible. The [private trial](SFT_V9_TRIAL.md)
+has its own decision rule and [schedule](SFT_V9_TRIAL_RESULTS.md). The inference
+and optimizer trials below require a fresh independent sign-off on a repaired release.
 
 The [CD2 controller](../../tools/modal_cd2_sft.py) uses the single
 `aro717-cd2-v9` ledger for publication, both calibrations and every attempt
@@ -137,9 +140,9 @@ The latter retains the entire authorized amount until reconciled.
    hashes, B01 tokenizer, public suites and admission evidence on CPU.
 2. Measure inference on development inputs with the same strict numerical
    policy used for comparison. Price both sides of every remaining test
-   before admitting an optimizer trial. Include all three models on dev
-   and locked, full generation budgets, ranking, intervention cases and
-   independent sandbox calls.
+   before admitting an optimizer trial. Include CD2, v4, v5 and the candidate
+   on dev, and CD2, v4 and the candidate on locked. Include full generation
+   budgets, ranking, intervention cases and independent sandbox calls.
 3. Qualify four updates on the actual schedule with four H100s. Verify
    action probabilities, gradients, parameter changes, replay, telemetry
    and reload. Keep all trial weights separate from production.
@@ -148,7 +151,12 @@ The latter retains the entire authorized amount until reconciled.
    within $60 overall. Preserve $40 for subsequent preference and RL work.
 5. Start production from the cooled CD2 parent. Accept a restart only at
    a verified production checkpoint with a matching settled request.
-   Select on development and transfer evidence before confirmation.
+   For a lost final response, verify the checkpoint pair, pointer, sidecar,
+   telemetry, snapshot and probes before recovering the result. Preserve
+   unresolved attempts. Select on development and transfer evidence before
+   confirmation. After both paid public runs, use
+   `tools/modal_cd2_sft.py public-gate ROOT BUILD` to evaluate the archived
+   evidence locally.
 
 The local controller tests exercise this sequence with artificial
 receipts and injected failures. CUDA qualification and measured rates

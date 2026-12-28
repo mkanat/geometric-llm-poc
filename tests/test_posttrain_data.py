@@ -88,7 +88,8 @@ from tests.tiny_release import build_release
 from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
+    from typing import Never
 
     from tokenizers import Tokenizer
 
@@ -2811,6 +2812,35 @@ def test_concise_python_strips_unrequested_docs_and_keeps_behavior() -> None:
     ) is None
 
 
+def test_scored_ingestion_uses_actual_mix_and_preserves_source_floors() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    cfg = _default_data_cfg()
+    tok = _tiny_v5_tokenizer()
+
+    def check(code: int, required: int | None, *, code_source: str = "import") -> None:
+        counts = {d: round(w * 10_000) for d, w in cfg.domain_shares.items()}
+        counts["chat"] += counts["code"] - code
+        counts["code"] = code
+        rows = [
+            PostTrainRow(d, d, d, code_source if d == "code" else "import", scored_tokens=n)
+            for d, n in counts.items()
+        ]
+        mbp._check_unrecoverable_ingestion_deficits(  # pyright: ignore[reportPrivateUsage]
+            rows, tok, data_cfg=cfg, target_total_scored=10_100, target_scored_req=required,
+        )
+
+    check(2900, 9990)
+    with pytest.raises(ValueError, match="code="):
+        check(2899, 9990)
+    with pytest.raises(ValueError, match="code="):
+        check(2900, None)
+    with pytest.raises(ValueError, match="code="):
+        check(2900, 9990, code_source="local_code")
+    with pytest.raises(ValueError, match="ingested 10000"):
+        check(3000, 10_001)
+
+
 def test_unrecoverable_source_deficit_fails_before_packing(tmp_path: Path) -> None:
     """Unrecoverable ingestion deficit fails closed before packing (no shard directory is written)."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
@@ -3554,6 +3584,35 @@ def test_string_transform_debug_turns_fail_with_type_or_syntax_errors() -> None:
     assert saw_two_fail
 
 
+def test_math_verification_and_visible_split_inputs() -> None:
+    """Reproduce hidden payment, reversed equality and unchecked solution examples."""
+    from aro.data.posttrain_tasks import make_primitive_math, make_word_problem  # noqa: PLC0415
+
+    cost = make_word_problem(9254)
+    assert cost.group_id == "wp_cents:5:95:5:375"
+    assert cost.prompt_turns != make_word_problem(4527, split="dev").prompt_turns
+    assert cost.private_key["expected_answer"] == "2350"
+    clock = make_word_problem(216)
+    assert "twenty-four-hour clock" in clock.prompt_turns[0].content
+    assert clock.private_key["expected_answer"] == "81"
+    equality = make_primitive_math(229, op="compare", split="locked")
+    assert equality.group_id == "prim_cmp:4:6"
+    opposite = make_primitive_math(6345, op="compare")
+    assert not opposite.prompt_turns[0].content.startswith("Is 4 == 6?")
+    assert opposite.group_id != equality.group_id
+
+    for level, seed, check in (
+        (1, 522, "-92 + 245 = 153 and 153 / 17 = 9."),
+        (2, 7, "2 * 7 + 15 * 3 = 59 = (59/21) * 21."),
+    ):
+        problem = make_math(seed, level=level, request_think=True)
+        assert problem.reference_conversation
+        final = problem.reference_conversation.turns[-1]
+        assert final.think
+        assert final.think.endswith(check)
+        assert "Verify" not in final.content
+
+
 def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:  # noqa: PLR0914, PLR0915
     """Only explicitly requested math traces are hidden. Structured JSON tasks retain separate work."""
     import json  # noqa: PLC0415
@@ -3577,7 +3636,10 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:  # n
         assert hidden.reference_conversation is not None
         requested = hidden.reference_conversation.turns[-1]
         assert requested.think
-        assert asst.content == f"{requested.think}\n{requested.content}"
+        work, _, verification = requested.think.partition("\nVerify ")
+        assert verification
+        direct = requested.think if lvl == 3 else work
+        assert asst.content == f"{direct}\n{requested.content}"
 
     # Curriculum C0-C3 + non-train rejection.
     for diff in ("c0", "c1", "c2", "c3"):
@@ -4488,6 +4550,22 @@ def test_local_build_uses_every_generator_in_each_domain(tmp_path: Path) -> None
     assert man.tools_closed_scored_tokens == man.tools_total_scored_tokens > 0
 
 
+def test_excluded_prompt_roster_pins_the_release() -> None:
+    cfg = _default_data_cfg()
+    assert "excluded_sft_prompts" not in cfg.to_dict()
+    locked = replace(cfg, excluded_sft_prompts=("0" * 64, "a" * 64))
+    assert locked.canonical_sha256() != cfg.canonical_sha256()
+    assert type(cfg).from_dict(locked.to_dict()) == locked
+    for invalid in (["A" * 64], ["b" * 64, "1" * 64], ["a" * 64] * 2, ["not a digest"]):
+        with pytest.raises(ValueError, match="exclusions"):
+            _ = type(cfg).from_dict({**cfg.to_dict(), "excluded_sft_prompts": invalid})
+    for malformed in (None, "bad", [123]):
+        with pytest.raises(TypeError, match="list of strings"):
+            _ = type(cfg).from_dict({**cfg.to_dict(), "excluded_sft_prompts": malformed})
+    with pytest.raises(ValueError, match="SFT-only"):
+        _ = replace(locked, pref_pairs=200)
+
+
 def test_serial_and_parallel_builds_preserve_admissions_and_packed_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4531,8 +4609,35 @@ def test_serial_and_parallel_builds_preserve_admissions_and_packed_targets(
             eval_exclusion_cases=4,
         )
 
+    # Use a real local prompt and a real imported prompt from this seed.
+    import json  # noqa: PLC0415
+
+    class PreviewReadyError(Exception):
+        pass
+
+    denied: set[str] = set()
+    denied_ids: set[str] = set()
+
+    def collect(rows: Sequence[PostTrainRow]) -> Never:
+        for local in (True, False):
+            first_row = next(row for row in rows if row.source.startswith("local_") == local)
+            denied.add(first_row.user_fp)
+            denied_ids.add(first_row.row_id)
+        raise PreviewReadyError
+
+    monkeypatch.setenv("ARO_BUILD_WORKERS", "1")
+    with pytest.raises(PreviewReadyError):
+        _ = mbp.build_posttrain_release(
+            data_cfg=cfg, build_id="candidate", tokenizer_path=tok_file, out_root=tmp_path / "preview",
+            public_eval_cache_dir=public, hf_loader=household_tasks, sft_scored_tokens=8192,
+            eval_exclusion_cases=4, preview=collect,
+        )
+    assert len(denied) == 2
+    assert "" not in denied
+    cfg = replace(cfg, excluded_sft_prompts=tuple(sorted(denied)))
     serial, first = build(1)
     parallel, second = build(2)
+    assert first["excluded_sft_prompts"] == second["excluded_sft_prompts"] == len(denied)
     assert serial.scored_tokens_by_source["smoltalk_constraints"] > 0
     assert serial.local_scored_tokens > 0
     quarantine = cast("dict[str, dict[str, object]]", first["quarantine"])
@@ -4544,6 +4649,9 @@ def test_serial_and_parallel_builds_preserve_admissions_and_packed_targets(
         for name in ("meta.jsonl", "ids.bin", "mask.bin"):
             shard = Path("posttrain/data/household") / f"sft_L{width}" / name
             assert (tmp_path / "1" / shard).read_bytes() == (tmp_path / "2" / shard).read_bytes()
+            if name == "meta.jsonl":
+                for line in (tmp_path / "1" / shard).read_text().splitlines():
+                    assert denied_ids.isdisjoint(cast("list[str]", json.loads(line)["record_ids"]))
 
 
 def test_quality_quarantine_replenishes_from_later_rows() -> None:
@@ -6170,3 +6278,220 @@ def test_local_build_refuses_external_hf_python_test_execution(tmp_path: Path) -
                 target_pref_pairs=0,
                 loader=loader,
             )
+
+
+def test_curated_chat_uses_only_the_pinned_subset_and_top_ratings() -> None:
+    from aro.data.posttrain_sources import adapt_curated_chat  # noqa: PLC0415
+
+    turns = [{"role": "user", "content": "Why?"}, {"role": "assistant", "content": "Because it rained."}]
+    raw: dict[str, object] = {"id": "ai2-adapt-dev/no_robots_converted_7", "messages": turns}
+    assert adapt_curated_chat("no_robots", raw)
+    assert adapt_curated_chat("tulu3_wildchat", raw) is None
+    assert adapt_curated_chat("no_robots", {**raw, "id": "ai2-adapt-dev/no_robots_converted_7_extra"}) is None
+    assert adapt_curated_chat("tulu3_wildchat", {**raw, "id": "ai2-adapt-dev/tulu_v3.9_wildchat_100k_1"})
+    assert adapt_curated_chat("tulu3_oasst1", {**raw, "id": "oasst1_42"})
+    assert adapt_curated_chat("tulu3_oasst1", raw) is None
+    assert adapt_curated_chat("tulu3_wildchat", {**raw, "id": "oasst1_42"}) is None
+    for bad in ("oasst1_", "oasst2_42", "oasst1_42_extra", "oasst1_²"):
+        assert adapt_curated_chat("tulu3_oasst1", {**raw, "id": bad}) is None
+    assert adapt_curated_chat("smoltalk2_openhermes", raw) is None
+    assert adapt_curated_chat("smoltalk2_openhermes", {**raw, "source": "OpenHermes-2.5"})
+    help_row: dict[str, object] = {"prompt": "Why?", "response": "Because it rained.", "helpfulness": 4, "correctness": 4, "coherence": 4}
+    assert adapt_curated_chat("helpsteer2", help_row)
+    for axis in ("helpfulness", "correctness", "coherence"):
+        assert adapt_curated_chat("helpsteer2", {**help_row, axis: 3}) is None
+
+
+def test_squad_evidence_is_the_complete_annotated_sentence() -> None:
+    from aro.data.posttrain_sources import adapt_curated_chat  # noqa: PLC0415
+
+    text = "The airport is near the city of Oslo. The train arrived in Oslo just after midday on Friday. It was late."
+    row: dict[str, object] = {
+        "question": "Where did the train arrive on Friday?",
+        "context": text,
+        "answers": {"text": ["Oslo"], "answer_start": [text.rindex("Oslo")]},
+    }
+    cv = adapt_curated_chat("squad_evidence", row)
+    assert cv is not None
+    assert cv.turns[-1].content == "Oslo\nThe train arrived in Oslo just after midday on Friday."
+    for answer, pos in [("Oslo", -1), ("Oslo", 99), ("Osl", text.index("Oslo")), ("", 0), ("late", True)]:
+        assert adapt_curated_chat("squad_evidence", {**row, "answers": {"text": [answer], "answer_start": [pos]}}) is None
+
+
+def test_verification_receipt_is_bound_to_emitted_program_tests_and_every_seed() -> None:
+    from tools.modal_build_posttrain import validate_python_receipt  # noqa: PLC0415
+
+    program = "def solve(x): return x + 1"
+    tests = ["assert solve(2) == 3", "assert solve(-1) == 0"]
+    receipt: dict[str, object] = {
+        "program_sha256": python_program_sha256(program),
+        "tests_sha256": python_tests_sha256(tests),
+        "verdict": True,
+        "reason": "pass",
+        "seeds": [42, 43],
+        "seed_reasons": {"42": "pass", "43": "pass"},
+    }
+    validate_python_receipt(program, tests, receipt)
+    with pytest.raises(ValueError, match="different"):
+        validate_python_receipt(program + "\n", tests, receipt)
+    with pytest.raises(ValueError, match="different"):
+        validate_python_receipt(program, tests[::-1], receipt)
+    for change in (
+        {"seeds": [42, 42]},
+        {"seed_reasons": {"42": "pass"}},
+        {"seed_reasons": {"42": "test_fail", "43": "pass"}},
+        {"seed_reasons": {"42": "pass", "43": "work_budget"}},
+        {"seed_reasons": {"42": "pass", "43": "unknown"}},
+        {"verdict": 1},
+        {"reason": "test_fail"},
+    ):
+        with pytest.raises(ValueError, match="Python verifier"):
+            validate_python_receipt(program, tests, {**receipt, **change})
+
+
+def test_verifier_work_budget_covers_single_line_loop_back_edges() -> None:
+    cases = [
+        ("def f():\n    i = 0\n    while True: i += 1", ["f()"]),
+        ("def f():\n    i = 0\n    while i < 10_000_000: i += 1", ["f()"]),
+        ("def f():\n    i = 0\n    for _ in range(1000): i += 1\n    return i", ["assert f() == 1000"]),
+    ]
+    results = verify_python_code_tests_batch_detailed(cases)
+    assert [r.reason for r in results] == ["work_budget", "work_budget", "pass"]
+
+
+def test_curated_loader_fails_closed_on_source_or_rating_change(tmp_path: Path) -> None:
+    import hashlib  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    from tools.modal_build_posttrain import make_curated_loader  # noqa: PLC0415
+
+    name = "opencodeinstruct"
+    spec = POSTTRAIN_SOURCES[name]
+    path = tmp_path / f"{name}.jsonl"
+    ec5 = {**_GOOD_RATINGS, "edge_case_consideration": {"score": 5}}
+    rows = [{"llm_judgement": ec5, "id": k} for k in (2, 1)]
+    _ = path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    pinned = make_curated_loader(tmp_path, {name: hashlib.sha256(path.read_bytes()).hexdigest()})
+    assert list(pinned(spec)) == rows
+    with pytest.raises(ValueError, match="digest"):
+        _ = list(make_curated_loader(tmp_path, {})(spec))
+    _ = path.write_text(json.dumps({"llm_judgement": _GOOD_RATINGS}), encoding="utf-8")
+    with pytest.raises(ValueError, match="digest"):
+        _ = list(pinned(spec))
+    with pytest.raises(ValueError, match="maximum ratings"):
+        _ = list(make_curated_loader(tmp_path, {name: hashlib.sha256(path.read_bytes()).hexdigest()})(spec))
+    _ = path.write_text("[]", encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON object"):
+        _ = list(make_curated_loader(tmp_path, {name: hashlib.sha256(path.read_bytes()).hexdigest()})(spec))
+
+
+def _check_brief(prompt: str, answer: str) -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Recover independent requirements from the rendered notes, including clock arithmetic."""
+    import re  # noqa: PLC0415
+    from datetime import datetime, timedelta  # noqa: PLC0415
+
+    _, notes, directions = prompt.split("\n\n")
+    fields = dict(line.split(" — ", 1) for line in notes.splitlines() if " — " in line)
+    day, rest = fields["When"].split(" at ")
+    start, duration = rest.split(" for ")
+    when = datetime.strptime(start, "%I:%M %p")  # noqa: DTZ007
+    end = (when + timedelta(minutes=int(duration.split()[0]))).strftime("%I:%M %p").lstrip("0").lower()
+    text = answer.lower().replace("*", "")
+    assert re.findall(r"\b\d+:\d+ [ap]m\b", text) == [start, end]
+    assert "minutes" not in text
+    venue, room = fields["Venue"].split(", ")
+    item = notes.split("Participants bring ")[1].splitlines()[0]
+    for target in (fields["Audience"], fields["Event"], venue, room, item, day):
+        assert target.lower() in text
+    assert text.index(fields["First activity"]) < text.index(fields["Final activity"])
+    assert "bring " + item in text
+    if "Room change" in fields:
+        old, why = fields["Room change"].removeprefix("previously the ").split(", moved because ")
+        assert "because " + why.lower() in text
+        assert text.index("instead of the " + old.lower()) > text.index(room.lower())
+    else:
+        assert "instead of" not in text
+    if "Capacity" in fields:
+        recipient = notes.split("Reserve a place by emailing ")[1].splitlines()[0]
+        assert fields["Capacity"].split()[0] + " places" in text
+        assert "email " + recipient.lower() in text
+    else:
+        assert "email " not in text
+    if "exactly two paragraphs" in directions:
+        assert len(answer.split("\n***\n")) == 2
+        assert len(answer.splitlines()) == 3
+    if "Markdown bullets" in directions:
+        assert len(answer.splitlines()) == int(directions.split(" Markdown bullets")[0].split()[-1])
+        assert all(line.startswith("- ") for line in answer.splitlines())
+    if "double angle" in directions:
+        assert answer.startswith("<<" + fields["Event"].title() + ">>\n")
+    if "Markdown bold" in directions:
+        assert re.findall(r"\*\*([^*]+)\*\*", answer) == [day, room]
+    if "Start with Dear" in directions:
+        assert answer.startswith("Dear [Name]\n")
+    if "quotation marks" in directions:
+        assert answer[0] == answer[-1] == '"'
+    if "Use the headings" in directions:
+        headings = ["When and where?", "What should I bring?", "What will we do?"]
+        if "Capacity" in fields:
+            headings.append("How do I register?")
+        assert [line for line in answer.splitlines() if line.endswith("?")] == headings
+    if "in lowercase" in directions:
+        assert answer.islower()
+    if "in uppercase" in directions:
+        assert answer.isupper()
+    if "Do not use any commas" in directions:
+        assert "," not in answer
+    if "End with the exact sentence" in directions:
+        assert answer.endswith(directions.split('End with the exact sentence "')[1].split('"')[0])
+    if "Use fewer than" in directions:
+        assert len(answer.split()) < int(directions.split("Use fewer than ")[1].split()[0])
+    keyword = directions.split('Use the word "')[1].split('"')[0]
+    assert re.search(r"\b" + re.escape(keyword.lower()) + r"\b", text)
+
+
+def test_workshop_briefs_on_rendered_dialogues_and_negative_controls() -> None:
+    from aro.data.posttrain_tasks import make_verified_if  # noqa: PLC0415
+
+    seen: dict[str, str] = {}
+    combinations: set[tuple[str, str]] = set()
+    for split in ("train", "dev", "locked"):
+        for seed in range(128):
+            task = make_verified_if(seed, category="brief", split=split)
+            assert seen.setdefault(task.group_id, split) == split
+            assert task.reference_conversation is not None
+            user, reply = task.reference_conversation.turns
+            _check_brief(user.content, reply.content)
+            combinations.add((str(task.private_key["style"]), str(task.private_key["detail"])))
+            if seed < 10:
+                with pytest.raises(AssertionError):
+                    _check_brief(user.content, reply.content.replace(":", "-"))
+                audience = user.content.split("Audience — ")[1].splitlines()[0]
+                with pytest.raises(AssertionError):
+                    _check_brief(user.content.replace(audience, "guest speakers"), reply.content)
+    assert len(combinations) == 8 * 4
+
+
+def test_format_from_notes_retains_every_fact_and_keeps_ordered_variants_together() -> None:
+    import re  # noqa: PLC0415
+
+    from aro.data.posttrain_tasks import make_format_from_notes  # noqa: PLC0415
+
+    groups: dict[tuple[str, ...], str] = {}
+    lengths: set[int] = set()
+    for split in ("train", "dev", "locked"):
+        for seed in range(200):
+            task = make_format_from_notes(seed, split=split)
+            assert task.reference_conversation
+            user, assistant = task.reference_conversation.turns
+            notes = user.content.split("\n\n")[-1].split(" / ")
+            assert groups.setdefault(tuple(sorted(notes)), split) == split
+            assert verify_compositional_chat(task, assistant.content)[0]
+            lines = assistant.content.splitlines()[-len(notes):]
+            lengths.add(len(lines))
+            for text, note in zip(lines, notes, strict=True):
+                clean = re.sub(r"^(?:\d+\.|[-*+•]) ", "", text)
+                assert clean[0].isupper()
+                assert clean.endswith(".")
+                assert clean[0].lower() + clean[1:-1] == note
+    assert lengths == set(range(1, 6))

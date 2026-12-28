@@ -12,9 +12,11 @@ Two strictly separated phases:
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -39,6 +41,7 @@ from aro.train.posttrain_public_eval import (
     PUBLIC_EVAL_SCORER_VERSION,
     evaluate_posttrain_public_suite,
     evaluate_public_release_gate,
+    public_release_protocol,
 )
 from aro.train.posttrain_sandbox import ModalSandboxBackend, qualify_sandbox_backend
 from aro.train.public_eval import (
@@ -130,6 +133,7 @@ def _fetch_posttrain_task_items(task: str) -> list[JsonObject]:  # pragma: no co
     timeout=1800,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     secrets=[_hf_secret],
     volumes={
@@ -192,12 +196,13 @@ def cache_all_eval_suites_remote(
 
 @app.function(
     image=_gpu_image,
-    gpu="H100",
+    gpu=mt.DEFAULT_MODAL_GPU,
     cpu=4.0,
-    memory=32768,
+    memory=16384,
     timeout=3600,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     single_use_containers=True,
     volumes={
@@ -219,6 +224,7 @@ def run_posttrain_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa
         str(request.get("checkpoint_sha256", "")),
         dev,
     )
+    model.cfg = replace(model.cfg, readout_gap_version=2)
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok = load_verified_tokenizer(tok_path)
     tok_sha = sha256_file(tok_path)
@@ -245,7 +251,8 @@ def run_posttrain_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa
             max_new_tokens=int(str(request.get("max_new_tokens", 512))),
             batch_size=int(str(request.get("batch_size", 32))),
             use_compile=True,
-            save_predictions=bool(request.get("save_predictions", False)),
+            save_predictions=bool(request.get("save_predictions", True)),
+            repeat_code=True,
             progress_fn=lambda msg: print(msg, flush=True),  # noqa: T201
         )
 
@@ -262,21 +269,18 @@ def run_posttrain_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa
         "posttrain_registry_sha256": posttrain_benchmark_registry_sha256(),
         "cache_dir": str(cache_dir),
         "task_shas": task_shas,
+        "protocol": public_release_protocol(),
+        "sandbox_qualified": sandbox is not None,
+        "batch_size": int(str(request.get("batch_size", 32))),
         "max_examples": int(str(request.get("max_examples", 0))),
         "max_new_tokens": int(str(request.get("max_new_tokens", 512))),
         "results": results,
         "elapsed_s": elapsed_s,
     }
-    gate_expected_sha = (
-        str(request.get("checkpoint_sha256") or "").strip().lower()
-        or str(model_meta.get("checkpoint_sha256") or "").strip().lower()
-    )
-    report["release_gate"] = evaluate_public_release_gate(
-        report,
-        expected_checkpoint_sha256=gate_expected_sha,
-    )
     if preds is not None:
-        report["predictions_jsonl_gz"] = encode_predictions_jsonl_gz(preds)
+        archive = encode_predictions_jsonl_gz(preds)
+        report["predictions_sha256"] = hashlib.sha256(archive).hexdigest()
+        report["predictions_jsonl_gz"] = archive
     return report
 
 
@@ -287,6 +291,8 @@ DEFAULT_POSTTRAIN_TASKS_CSV = ",".join(POSTTRAIN_PUBLIC_TASKS)
 def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal CLI entrypoint
     checkpoint: str = "",
     checkpoint_sha256: str = "",
+    baseline_report: str = "",
+    baseline_sha256: str = "",
     run_id: str = "posttrain-public-eval",
     tokenizer: str = DEFAULT_TOKENIZER_REL,
     tasks: str = DEFAULT_POSTTRAIN_TASKS_CSV,
@@ -295,7 +301,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal CLI entrypoint
     batch_size: int = 32,
     cache_only: bool = False,  # noqa: FBT001, FBT002
     force_cache: bool = False,  # noqa: FBT001, FBT002
-    save_predictions: bool = False,  # noqa: FBT001, FBT002
+    save_predictions: bool = True,  # noqa: FBT001, FBT002
 ) -> None:
     """Cache all eval suites on Modal (`--cache-only`) or run offline GPU post-training benchmarks."""
     if cache_only:
@@ -304,7 +310,20 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal CLI entrypoint
         return
     if not checkpoint:
         raise ValueError("--checkpoint is required unless --cache-only is set")
+    if bool(baseline_report) != bool(baseline_sha256):
+        raise ValueError("Specify both --baseline-report and --baseline-sha256 for a release comparison")
+    baseline = None
+    if baseline_report:
+        path = Path(baseline_report)
+        baseline = cast("JsonObject", json.loads(path.read_bytes()))
+        if sha256_file(path.with_name("predictions.jsonl.gz")) != baseline.get("predictions_sha256"):
+            raise ValueError("Baseline prediction archive digest mismatch")
     task_list = [t.strip() for t in tasks.split(",") if t.strip()]
+    if not task_list or set(task_list) - set(POSTTRAIN_PUBLIC_TASKS) or len(task_list) != len(set(task_list)):
+        raise ValueError("Invalid or repeated public evaluation task")
+    out_dir = RESULTS_DIR / run_id
+    if (out_dir / "posttrain_report.json").exists() or (out_dir / "predictions.jsonl.gz").exists():
+        raise FileExistsError("Use a new public evaluation run ID to preserve earlier evidence")
     req: JsonObject = {
         "checkpoint": checkpoint,
         "checkpoint_sha256": checkpoint_sha256,
@@ -317,11 +336,21 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal CLI entrypoint
         "save_predictions": save_predictions,
     }
     report = run_posttrain_public_eval_remote.remote(req)
-    out_dir = RESULTS_DIR / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     preds_gz = report.pop("predictions_jsonl_gz", None)
     if isinstance(preds_gz, bytes):
-        _ = (out_dir / "predictions.jsonl.gz").write_bytes(preds_gz)
+        pred_path = out_dir / "predictions.jsonl.gz"
+        _ = pred_path.write_bytes(preds_gz)
+        if sha256_file(pred_path) != report.get("predictions_sha256"):
+            raise ValueError("Candidate prediction archive digest mismatch")
+    elif save_predictions or "predictions_sha256" in report:
+        raise ValueError("Missing prediction archive")
+    report["release_gate"] = evaluate_public_release_gate(
+        report,
+        expected_checkpoint_sha256=checkpoint_sha256,
+        baseline_report=baseline,
+        expected_baseline_sha256=baseline_sha256,
+    )
     _ = atomic_write_json(out_dir / "posttrain_report.json", report)
     if isinstance(report.get("release_gate"), dict):
         _ = atomic_write_json(out_dir / "release_gate.json", report["release_gate"])

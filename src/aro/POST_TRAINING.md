@@ -205,6 +205,19 @@ Use the walkthrough for the stage under review alongside the corresponding skill
 
 ### Supervised fine-tuning (`$sft-review`)
 
+For the CD2 v9 candidate, follow the [SFT plan](../../configs/posttrain/SFT_PLAN.md)
+and [coordinator procedure](../../configs/posttrain/SFT_V9_REVIEW.md).
+Give blind readers only the [individual instructions](../../configs/posttrain/SFT_V9_REVIEWER.md),
+the [evidence checks](../../configs/posttrain/SFT_V9_REVIEWER_CHECKS.md),
+the assigned skill revision and their private forms. The [candidate history](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md)
+and [bounded diagnostic](../../configs/posttrain/SFT_V9_DIAGNOSIS.md)
+contain outcomes and stay with the coordinator. Both attempts at reviewer
+qualification stopped. The [residual decision](../../configs/posttrain/SFT_V9_RESIDUAL.md)
+continues to govern the strict review. The separate [private comparison](../../configs/posttrain/SFT_V9_TRIAL.md)
+uses the original gross limits for one repaired candidate. See the
+[realized schedule and results](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md).
+This exception provides no publication authority.
+
 Use the [v7 findings and v8 checks](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) for the current recipe. The data builder and trainer default to [data_v8.json](../../configs/posttrain/data_v8.json) and [campaign_v8.json](../../configs/posttrain/campaign_v8.json). Preserve earlier releases. Review the final candidate before calibration. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
 
 Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.

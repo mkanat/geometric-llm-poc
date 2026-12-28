@@ -144,6 +144,10 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
     assert rep.raw_scored_utf8_bytes == 22
     raw_nll = sum(_tail_nll(model, w, len(w) - 1) for w in panel.raw_windows)
     assert rep.raw_nll_sum == pytest.approx(raw_nll, rel=1e-5)
+    assert rep.raw_window_nll_sums == pytest.approx(
+        [_tail_nll(model, w, len(w) - 1) for w in panel.raw_windows], rel=1e-5
+    )
+    assert rep.long_window_nll_sums is not None
     assert rep.raw_bpb == pytest.approx(raw_nll / (22 * math.log(2.0)), rel=1e-5)
 
     doc_a, doc_b = panel.long_docs
@@ -156,6 +160,12 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
         intact[length] = (_tail_nll(model, win_a, 4) + _tail_nll(model, win_b, 4)) / 8
         corrupted[length] = sum(_tail_nll(model, w, 4) for w in swapped) / 8
         assert abs(intact[length] - corrupted[length]) > 1e-3
+        assert rep.long_window_nll_sums[f"intact_{length}"] == pytest.approx(
+            [_tail_nll(model, w, 4) for w in (win_a, win_b)], rel=1e-4
+        )
+        assert rep.long_window_nll_sums[f"corrupted_{length}"] == pytest.approx(
+            [_tail_nll(model, w, 4) for w in swapped], rel=1e-4
+        )
     assert rep.long_context_doc_count == 2
     assert rep.long_context_intact_nll == pytest.approx(intact, rel=1e-4)
     assert rep.long_context_corrupted_nll == pytest.approx(corrupted, rel=1e-4)
@@ -482,16 +492,15 @@ def test_locked_sft_promotion_requires_every_quota() -> None:
     _assert_blocked(_locked("sft", core_parent, core_child, core_parent), "missing required domains")
 
 
-def test_dev_sft_promotion_is_exploratory_and_allows_missing_regression_metrics() -> None:
+def test_dev_sft_promotion_is_exploratory_and_requires_matched_retention_metrics() -> None:
     parent, child = _passing_sft_pair(panel_kind="dev", n=8)
-    without_metrics = (
-        replace(parent, public_macro=None, raw_bpb=None),
-        replace(child, public_macro=None, raw_bpb=None),
-    )
-    for p, c in ((parent, child), without_metrics):
-        promo = _dev("sft", p, c, p)
-        assert promo.promote is True
-        assert promo.confirmed_claim is False
+    promo = _dev("sft", parent, child, parent)
+    assert promo.promote is True
+    assert promo.confirmed_claim is False
+    for p, c in ((replace(parent, public_macro=None), child), (parent, replace(child, public_macro=None))):
+        _assert_blocked(_dev("sft", p, c, parent), "dev promotion requires public_macro")
+    for p, c in ((replace(parent, raw_bpb=None), child), (parent, replace(child, raw_bpb=None))):
+        _assert_blocked(_dev("sft", p, c, parent), "dev promotion requires raw_bpb")
 
 
 def test_locked_rl_promotion_requires_binary_gains_in_every_verified_domain() -> None:

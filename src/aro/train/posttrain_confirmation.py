@@ -264,6 +264,30 @@ def review_hashes(section: Mapping[str, object]) -> set[str]:
     return hashes
 
 
+def verify_trial_frames(report: Mapping[str, object], population: Mapping[str, object]) -> tuple[_Frame, _Frame]:
+    """Bind the trial sample, exact edits and template checks even when repacking changes order."""
+    original = _records(report.get("original_frame"))
+    final = _records(report.get("final_frame"))
+    if digest(report.get("original_frame_sha256")) != json_digest(original):
+        raise ValueError("Wrong CD2 trial audit frame")
+    before = {wire: (src, score) for wire, src, score in original}
+    for wire, _, src, score, _ in cast("list[tuple[str, str, str, int, str]]", report["ballots"]):
+        if before.get(wire) != (src, score):
+            raise ValueError("CD2 trial ballot outside original frame")
+    remaining = before.copy()
+    for wire, kind, src, score, marks in cast("list[tuple[str, str, str, int, str]]", report["changes"]):
+        if kind == "removed" and marks == "-" and remaining.pop(wire, None) == (src, score):
+            continue
+        if kind != "added" or marks != "pp" or wire in before:
+            raise ValueError("Invalid CD2 trial substitution")
+        remaining[wire] = (src, score)
+    if remaining != {wire: (src, score) for wire, src, score in final}:
+        raise ValueError("Unreviewed CD2 trial membership change")
+    _check_final(final, report, population)
+    _check_templates(final, report)
+    return original, final
+
+
 def verify_confirmation(report: Mapping[str, object], population: Mapping[str, object]) -> None:
     """Check a complete confirmation after validating the main audit and its changes."""
     if not report.get("confirmation") or not isinstance(report["confirmation"], dict):

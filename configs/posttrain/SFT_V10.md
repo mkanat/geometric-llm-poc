@@ -1,6 +1,12 @@
 # CD2 v10 private SFT
 
-**Train the 717M model for one pass on 109,730,015 scored tokens.** Start
+**Stopped for cost on 2026-12-28 at the user's request.** The last saved
+checkpoint is step 3,120 of 4,260 with 80,384,029 supervised tokens.
+No cooled endpoint or v10 comparison exists. V5 remains the preference
+parent. See the [run ledger](../../src/aro/EXPERIMENT_LEDGER.md#cd2-v10-stopped-by-user-for-cost-2026-12-28-2242-utc).
+No further dispatch is authorized.
+
+The original plan was one pass on 109,730,015 scored tokens. Start
 from cooled CD2 at step 160,000. Challenge the configured v5 checkpoint
 using only the final cooled v10 checkpoint on the same development panel.
 Keep preference training, RL and public release separate.
@@ -124,3 +130,47 @@ the preferred research checkpoint. Keep the locked panel untouched.
 | Training plan | `a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633` |
 | Development panel | `5bd79cb2faf217884114c0a4ac8adc9a872afe9c80be285405d0c308cc2ddeac` |
 | Development driver | `4c3115ac8f56284c01b12a285dc356624972c85f5fa074f9daefcf233f4a6796` |
+
+## Independent review and recovery
+
+Two independent final reviews cleared the corrected plan for private
+qualification. Reviewers checked all six final exclusions, the unchanged
+survivors, the global loss denominator, the restore path and the development
+comparison. The first launcher had allowed a single multi-hour dispatch.
+The corrected launcher limits every training call to 1,800 seconds and
+prices every planned restart. The local tests covered the full segmented
+schedule, deadline refusal, lost responses, altered receipts, repeated
+interruptions and the evaluator.
+
+The private Modal volume `aro-runs` holds the complete training inputs at
+`posttrain/data/pt_cd2_v10`. The [CPU verifier](https://modal.com/apps/avatraxiom/main/ap-P5IQiyFtgAjQIhietKERTu)
+checked all files, the base weights, tokenizer and probe. A separate
+download into an empty directory reproduced all eight file hashes and the
+per-update mask schedule. This restores the exact training inputs without
+repeating the reviews. It depends on access to the private volume.
+
+The local Git recovery branch `recovery/aro-sft-v10-plan` preserves the
+reviewed runtime and plan at `9457a751`. A clean checkout of that commit
+with the project environment and volume access can verify the data as
+follows. Use a new working directory for the restored release.
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH=src:.
+dest=$(mktemp -d)/pt_cd2_v10
+.venv/bin/modal volume get aro-runs posttrain/data/pt_cd2_v10 "$dest"
+.venv/bin/python -B - "$dest" <<'PY'
+import sys
+from pathlib import Path
+from tmp.sft10.train import contract
+
+plan = contract.read_json(
+    Path("tmp/sft10/prod04/plan.json"),
+    expected_sha256="a84974569a5aaa66812c42c329fed2b8a45953e79e7f9aeabdb43e460222a633",
+)
+contract.verify_plan(plan)
+contract.validate_build(Path(sys.argv[1]), plan, full=True)
+print(plan["exposure"]["scored_tokens"])
+PY
+```

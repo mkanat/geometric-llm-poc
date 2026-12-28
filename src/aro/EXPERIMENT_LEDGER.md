@@ -498,3 +498,36 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - The [v10 plan and blind comparison](../../configs/posttrain/SFT_V10.md) reopen SFT at the requested full scale after the v9 result. Sixteen Sol readers flagged 36/256 v10 proposals and 85/256 v5 examples drawn by scored token. Uniform-row flags were 6/64 and 19/64. Controls recovered 31/32 observed defects and accepted 29/32 passes. These are pre-cut judgments. Python edge cases, reduced language coverage and the larger generated share remain risks.
 - The final selection removes six independently identified rows from the first reviewed pack with no additions or changed examples. Manifest `459dd8b6` has 1,128,534 conversations, 109,730,015 scored tokens and 279,183,360 packed positions in 4,260 updates. All 136,320 windows reconciled to the selection, masks and schedule. The expanded holdout check found zero exclusions and recovered 30 historical controls.
 - The first launch plan missed the 1,800-second segment rule. The revised controller uses restartable calls, 120-step checkpoints and a 540-second timer. Its budget covers 20% overhead on future work. The next gates are final independent review, private volume verification and four disposable numerical qualification updates. Only the final cooled v10 model challenges v5 on the frozen development panel.
+
+## CD2 v10 private data verified (2026-12-28 UTC)
+
+- Two independent Sol reviews checked the corrected plan `a8497456`, the six exclusions, training and evaluation runtime identities, restart checks and spending limits. Both cleared CPU publication and disposable qualification. All 29 local fixture tests passed. The local recovery branch `recovery/aro-sft-v10-plan` at `9457a751` preserves the exact launch code, plan and aggregate evidence.
+- [Private CPU verification](https://modal.com/apps/avatraxiom/main/ap-P5IQiyFtgAjQIhietKERTu) reconciled all eight files, parent, tokenizer and probe in `aro-runs`. Publication digest `a17fb382`. The first teardown check raced container shutdown. A second settlement found no containers and charged $0.032860 against the controller budget. No optimizer changes occurred in this step.
+
+## CD2 v10 GPU qualification passed (2026-12-28 UTC)
+
+- A clean export of the recovery branch and an independent download of the private release reproduced all eight input hashes and exact mask counts for every update.
+- [Disposable calibration](https://modal.com/apps/avatraxiom/main/ap-OqVwUnT3YghY759WMgQGvT) consumed 262,144 positions and 96,478 targets over four updates. All four H100 ranks passed strict FP32 checks, graph replay, diagnostic equivalence and optimizer reload. The maximum Sim(N) error was 8.494e-6. No clipping or skipped updates. Peak reserved GPU memory was 41.59 GiB. The inherited final-layer displacement warning persisted.
+- Qualification `8eccc447` measured 3.813–3.874 seconds per warm update, 109.58 seconds of startup, 32.03 seconds per checkpoint, 3.76 seconds for warm reload and 7.67 seconds for checkpoint readback. Teardown was empty. The controller charged $1.402553. The first production quote projects $107.857961 including prior charges and reserves $132.307357 with headroom. It prices 15 calls. The [first production dispatch](https://modal.com/apps/avatraxiom/main/ap-zbuTDECYoG6fCtpRghM6i4) starts fresh and must reproduce the qualifying updates.
+
+## CD2 v10 production and first restore (2026-12-28 UTC)
+
+- The [first segment](https://modal.com/apps/avatraxiom/main/ap-zbuTDECYoG6fCtpRghM6i4) reproduced the four qualification updates and committed steps 1–303. Its 7,745,318 scored tokens matched the pack. All updates ran, zero clips, maximum gradient norm 0.952 and maximum Sim(N) error 8.062e-6. The only probe warning was final displacement, present at step 0.
+- The first teardown read again preceded shutdown. A fresh read found zero containers and verified the checkpoint pair, with no replay needed. The controller charged $7.172433 for the segment, $8.607846 cumulatively with publication and calibration. The [next segment](https://modal.com/apps/avatraxiom/main/ap-f7Yet7KzQa5gY2d7sk2QKa) resumes from optimizer state `05b7f70b`. The same controller reconciles each subsequent teardown before resuming.
+
+### CD2 v10 production milestones
+
+Each row uses the committed step and its fixed probe. Every restart through the first quarter preserved the global optimizer clock and exact supervision schedule. Evaluate only the cooled endpoint.
+
+| Step | Scored tokens | Packed positions | LR | Sim(N) error | Modal segment |
+|---:|---:|---:|---:|---:|---|
+| 1,065 | 27,378,231 | 69,795,840 | 3e-5 | 8.762e-6 | [04](https://modal.com/apps/avatraxiom/main/ap-Wy1EByEIhhieH94NWBKEoF) |
+| 2,130 | 54,921,760 | 139,591,680 | 3e-5 | 1.335e-5 | [08](https://modal.com/apps/avatraxiom/main/ap-kgphtif5GzLMi3GVVkgPtp) |
+
+## CD2 v10 stopped by user for cost (2026-12-28 22:42 UTC)
+
+**Stopped. Do not resume without a new user instruction.** The [last app](https://modal.com/apps/avatraxiom/main/ap-Ehz9yO8Olm1RFbpH0yweMX) is stopped and Modal reported zero live containers. The bill for all 13 v10 apps, including publication and calibration, showed $74.94 at 22:43 UTC. The conservative elapsed-time bound was $79.05. No development assessment ran. V5 remains the preference parent.
+
+The last committed volume pointer identifies step 3,120 of 4,260 with 80,384,029 scored tokens and 204,472,320 packed positions. In `aro-runs/posttrain/aro717-cd2-v10/attempts/v10-train11` the inference digest starts `4ac731fc` and the optimizer digest starts `cee2efde`. This is a partial, uncooled checkpoint. The stopped attempt has a local reservation pending full checkpoint verification. No compute remains active. The last fully reconciled segment ended at step 2,934.
+
+The original v5 calibration and ledger in `aro-runs/posttrain/aro717_v5_c8_cd2_pt_v5_sft` show 32,912 packed positions/s per H100 in calibration and $14.98 for SFT. Its four H100s averaged about 22,236 positions/s each over the run. At `e5fe593` the v5 worker enabled selective BF16 and fused Hopper kernels even with FP8 off. The v10 strict FP32 path also reduced microbatches from 16,384 to 2,048 positions. It measured 4,267 positions/s per H100 in calibration and 3,469 over ten full app lifetimes. This 6.4× overall difference includes checkpointing and restarts. Compare actual incumbent runtime and cost before spending on further trials.

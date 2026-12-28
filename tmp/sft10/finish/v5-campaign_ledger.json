@@ -1,0 +1,11 @@
+{
+  "build_receipt_usd": 0.4924,
+  "running_by_phase": {},
+  "running_usd": 0.0,
+  "spent_by_phase": {
+    "calibration": 0.34580499624229477,
+    "eval": 0.493066787545059,
+    "sft": 14.975746636892714
+  },
+  "spent_usd": 15.81461842068007
+}

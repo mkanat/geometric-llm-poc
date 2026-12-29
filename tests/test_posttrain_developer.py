@@ -18,6 +18,7 @@ from aro.data.posttrain_developer import (
 )
 from aro.train.posttrain_sandbox import SandboxJob, SubprocessSandboxBackend, verify_one
 from tools.build_developer_sft import check_fixture
+from tools.eval_developer_sft import summarize
 
 if TYPE_CHECKING:
     from aro.data.posttrain_tasks import Task
@@ -27,6 +28,31 @@ def _answer(task: Task) -> str:
     assert task.reference_conversation is not None
     assert task.reference_conversation.turns[:-1] == task.prompt_turns
     return task.reference_conversation.turns[-1].content
+
+
+def test_diagnostic_summary_separates_pairs_samples_and_missing_python_checks() -> None:
+    tasks = developer_diagnostics()
+    greedy = {i: [i in {1, 64, 65, 66}] for i, task in enumerate(tasks) if task.domain == "chat"}
+    samples = {i: [False] * 4 for i in greedy if i < 64}
+    samples[1] = [True] * 4
+    samples[2][1] = True
+    result = summarize(tasks, greedy, samples)
+    assert result["review_48"] == 1
+    assert result["sampled_192"] == 5
+    assert result["mixed_48"] == 1
+    assert result["transfer_64"] == 3
+    assert result["both_32"] == 1
+    assert result["repairs_16"] is result["transfer_repairs_24"] is None
+    greedy[0] = [False]
+    with pytest.raises(ValueError, match="roster"):
+        _ = summarize(tasks, greedy, samples)
+    greedy.update({i: [i == 128] for i, task in enumerate(tasks) if task.domain == "code"})
+    result = summarize(tasks, greedy, samples)
+    assert result["repairs_16"] == 0
+    assert result["transfer_repairs_24"] == 1
+    samples[2] = [True]
+    with pytest.raises(ValueError, match="draw count"):
+        _ = summarize(tasks, greedy, samples)
 
 
 def test_both_proposal_orders_keep_the_same_problem_and_grade() -> None:

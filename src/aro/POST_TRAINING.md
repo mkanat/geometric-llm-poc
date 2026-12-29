@@ -109,6 +109,63 @@ Paths below are relative to the repository root. They are starting points for th
 5. **Check outcomes.** Compare development tasks in `src/aro/train/posttrain_eval.py` with `posttrain_public_eval.py`, the parser and `posttrain_sandbox.py`. Check prediction IDs, scorer version, visible output, stop and release gate. Inspect relevant `tests/test_posttrain_*.py` and their Bazel targets, including worker and public evaluation tests.
 6. **Select regression checks.** For example, for a scoring-only change start with `bazelisk test //tests:test_posttrain_public_eval`. For target accounting include data, losses, runner and worker targets. Check current target names and follow applicable repository validation instructions. A local fixture cannot certify a production GPU path.
 
+#### Reproduce maintenance SFT
+
+The model reads the whole conversation. For ordinary SFT examples the loss covers
+every assistant response, including tool calls and turn endings. User messages,
+system instructions and tool outputs are context. When the user changes a
+requirement, the first reply can still be a good answer to the original request.
+The maintenance release uses `sft_final_only_sources` for two exceptions.
+`local_repair` and `local_reproduce` deliberately show faulty code, so that draft
+is context and only the correction or regression test gets a label. RL separately
+scores actions sampled by the current policy.
+
+Use [the campaign](../../configs/posttrain/campaign_maintenance.json) and the
+[experiment ledger](EXPERIMENT_LEDGER.md#maintenance-sft-and-frozen-pilot-2026-12-29).
+The pinned build is in `aro-runs:/posttrain/data/<build_id>/`. To rebuild locally,
+use the tokenizer and `firewall_bin` from `aro-data:/scaling_v5/sota_v5_21b/b01/`
+and `aro-runs:/posttrain/data/pt_cd2_v5_pref_v3/eval_exclusions.json`. The builder
+checks the three inputs and prints the manifest hash. No transcripts are needed.
+
+```bash
+export PYTHONPATH=src:.
+config=configs/posttrain/campaign_maintenance.json
+build=$(jq -r .build_id "$config")
+mkdir -p tmp/maintenance
+.venv/bin/python tools/build_developer_sft.py --tokenizer "$B01/tokenizer.json" \
+    --firewall "$B01/firewall_bin" --exclusions "$EXCLUSIONS" --out "tmp/maintenance/$build"
+.venv/bin/modal run -m tools.modal_posttrain --config "$config" --stage sft \
+    --run-name "${RUN_NAME:?choose a fresh name}" --ledger-path "tmp/maintenance/$RUN_NAME.json" --dry-run
+```
+
+Compare the printed hash with `release_manifest_sha256`. Use the live dry run to
+resolve steps from the packed manifest. The local dry run estimates density.
+Remove `--dry-run` for authorized training. Set `CHECKPOINT` to
+`stage_outputs.sft.checkpoint` without the leading `/runs/` and `SHA` to
+`stage_outputs.sft.checkpoint_sha256`. Download the inference checkpoint from
+`aro-runs` for the CPU diagnostics. The last flag pays for isolated Python
+checks on Modal. Omit it to run only text diagnostics offline.
+
+```bash
+.venv/bin/python tools/eval_developer_sft.py --tokenizer "$B01/tokenizer.json" \
+    --checkpoint "$LOCAL_CHECKPOINT" --sha256 "$SHA" \
+    --output "tmp/maintenance/$RUN_NAME-scores.json" --with-repairs
+```
+
+For the separate development comparison with V5, keep the same roster as RL v9.
+Here `CHECKPOINT` is the volume path. Use a fresh name for each checkpoint.
+
+```bash
+jq '(.data_config, .sft_config, .pref_config, .rl_config, .eval_config) |= "../../configs/posttrain/" + .
+    | .stage="eval" | .budget_ceiling_usd=4.25 | .phase_budgets={eval:4.25}' \
+    "$config" > tmp/maintenance/eval.json
+.venv/bin/modal run -m tools.modal_posttrain --config tmp/maintenance/eval.json \
+    --run-name "${RUN_NAME}_review" --stage eval --eval-stage rl \
+    --parent "$CHECKPOINT" --parent-sha256 "$SHA" \
+    --baseline "$(jq -r .parent_path "$config")" --baseline-sha256 "$(jq -r .parent_sha256 "$config")" \
+    --ledger-path "tmp/maintenance/$RUN_NAME-review.json"
+```
+
 #### Historical accounting example
 
 - [v5 failure analysis](../../configs/posttrain/SFT_V5_FAILURE_REPORT.md) reports 100,663,296 requested, 100,675,063 scheduled and 100,701,602 packed scored tokens. It also records a loose IFEval comparison of 235 versus 224 passes that became 215 versus 224 under common scoring. Inspect both exposure and scorer identity before attributing a delta to model quality.
@@ -245,7 +302,7 @@ Against [v8](EXPERIMENT_LEDGER.md#v5-focused-rl-checks-2026-12-29), 112 of 128 p
 
 #### Developer exercises
 
-The [generator](data/posttrain_developer.py) uses synthetic code, names and records. A local review of software conversations informed the kinds of problems to generate. Reproduction needs no conversation archive. Use only `task.prompt_turns` as model input. The draft, any worked example and the user's follow-up are all context. The worker scores only the final action.
+The [generator](data/posttrain_developer.py) uses synthetic code, names and records. A local review of software conversations informed the kinds of problems to generate. Reproduction needs no conversation archive. Use only `task.prompt_turns` as model input. The draft, any worked example and the user's follow-up are all context. The RL worker scores only the final action. See [maintenance SFT](#reproduce-maintenance-sft) for the supervised labels.
 
 * `developer_repair` requires a complete Python function. The existing isolated grader checks a visible failure and hidden cases that cover working behavior and boundaries.
 * `review_reproduce`, `review_revision`, `review_checks` and `review_timing` include a worked example and two suggestions. The verifier checks the submitted result, including valid alternatives outside the suggestions. A successful test case must expose the defect. A release plan must respect dependencies, omit already-passed checks and finish the release. Independent checks may run in either order.

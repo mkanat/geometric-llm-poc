@@ -1,7 +1,7 @@
 """Seeded software maintenance exercises. Only synthetic fixtures enter the conversation.
 
-A prior assistant turn supplies code or a draft plan. The learner gets credit only for
-its response to the follow-up. Python repairs use the existing isolated code grader.
+A prior assistant turn supplies code or a draft plan. RL scores the follow-up. SFT also
+supervises correct prior replies. Python repairs use the existing isolated code grader.
 All other answers are data, never code or shell commands.
 """
 

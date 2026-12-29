@@ -758,3 +758,31 @@ Before scaling, reserve fresh diagnostic problems. Replaying the seed 42 trainin
 Two local builds reproduced identical files for `pt_cd2_maintenance_01`, manifest `3ddd4c75cde2ea5d6166b1678cd5e9cd5e3c05f581fc2016cda2d58cf6f50111`. The [live dry run](https://modal.com/apps/avatraxiom/main/ap-pTUwdop1FCWxfT9nBxbgcz) verified the release and resolved 51 steps on one H100. Use the [campaign](../../configs/posttrain/campaign_maintenance.json) with 16,384 positions per update, peak LR 0.00001 and the compiled Hopper path. Check warm throughput against the 25,000 positions/s floor after the cold step. The production reader schedules 6,767 records with 114,183 labels, leaving one partial batch of 17 records unused. Valid earlier replies stay supervised. The repair and regression-test sources contain intentionally wrong drafts, so only the final answer carries loss. All 800 Python reference functions and their negative controls went through isolated fixture checks.
 
 **Decision before training.** Use [152 unaided problems](data/posttrain_developer.py) with prompt digest `75ea63d99bd67c506bc9945c3a7c768092b0c0d1a92673c2b911b05d827c20ee`. Keep the 48 original reviews and 16 original repairs separate from the 32 new pairs and 24 new repairs. Both V5 and RL v9 scored 0/48 on greedy review generation, 0/192 on four samples each and 1/32 on both sides of the new pairs. Continue to a frozen RL pilot if the SFT has unaided greedy passes and mixed samples across at least two review types. Check the pilot and general development results before training. Repeat the v9 schedule to isolate the effect of supervised practice. Evaluate the SFT and RL checkpoints separately on the existing RL development panel and use the same protection and retention criteria against the incumbent. Report transfer on unfamiliar problems separately even if it is zero. Do not open the locked panel.
+
+## Maintenance SFT and frozen pilot (2026-12-29)
+
+[Step 51](https://modal.com/apps/avatraxiom/main/ap-SwDaC6MtTyoCBN5ZqKaJ0K) learned to answer some developer requests without hints. It failed the broader comparison below. Keep RL v9 for development.
+
+Scanned assistant headers and closed spans against the packed masks in each scheduled prefix. V5 scored all 104,093 earlier assistant replies in its 44,429 multi-turn records (10,959,492 of 100,675,063 labels). Maintenance SFT scored 4,580 earlier replies (35,846 of 114,183 labels) and masked 1,807 deliberately broken drafts. Every final reply was supervised.
+
+| Diagnostic | V5 | RL v9 | Maintenance SFT |
+| --- | ---: | ---: | ---: |
+| Original reviews, greedy | 0/48 | 0/48 | 19/48 |
+| Original reviews, four samples per prompt | 0/192 | 0/192 | 59/192 |
+| Prompts with both passing and failing samples | 0/48 | 0/48 | 25/48 |
+| New reviews, greedy | 3/64 | 3/64 | 15/64 |
+| Both sides of a changed requirement | 1/32 | 1/32 | 3/32 |
+| Original Python repairs | 4/16 | 8/16 | 10/16 |
+| New Python repairs | 0/24 | 0/24 | 7/24 |
+
+All four original review types had successes and mixed samples. The new passes were narrow. All three solved pairs involved ordering checks. All seven new repair successes involved boundary counts. Neither of the other two new Python families had a pass. The [CPU replay](../../tools/eval_developer_sft.py) reproduced all 344 sequences and grades for the SFT. Python answers ran only in isolated Modal sandboxes.
+
+- At `b98870a`, one H100 ran 51/51 updates, 835,584 packed positions and 114,183 scored tokens. The compiled selective BF16 path used FP32 masters and 8 × 2,048 positions per step. Warm throughput averaged 47,311 positions/s excluding compilation, checks and saves. Loss went from 1.658 to 0.188 on different batches and 47 updates clipped. The worker took 237.4 s and the ledger recorded $0.3304.
+- Replayed the learning rates, counts, losses and commit receipts at steps 13, 26, 39 and 51. Verified the bytes at `aro-runs:/posttrain/aro717_c8_v5_maintenance_sft01_9bb45f4e/sft/checkpoint_step_000051.pt` against SHA-256 `82a0de0d8918c5bd6e009a7f33eeccb47c9230e0844bc0c8e9ae65a5324113d3`.
+- The [frozen pilot](https://modal.com/apps/avatraxiom/main/ap-lBqXnzS4xE4jUAZfsoPdCV) matched all 512 prefixes against V5's v9 pilot and had the same 67/128 mixed groups. Successful samples fell from 285 to 255. Math fell from 88 to 63 and grounding from 55 to 19. Python tool use rose from 79 to 107. The largest first-batch replay ratio error was 0.000114. Verified the saved prompts, masks, counts and 336 deterministic scores. The pilot ran for 186.7 s, ledger $0.2699. The files are in `aro-runs:/posttrain/aro717_c8_v5_maintenance_rl01_ce467205/rl_pilot/` with samples SHA-256 `a54dac21447854be68f421fd2b79313f41609c582f9585a51c8da02ed3e4e85d`.
+
+## Maintenance SFT development decision (2026-12-29)
+
+**Stop the step 51 branch before RL.** On the [same RL development panel](https://modal.com/apps/avatraxiom/main/ap-URcrzq0O2INZjwokL2ngrI), V5 won 368/896 to 328/896. The SFT gained 11 passes and lost 51, a paired change of −4.46 points (95% interval −6.14 to −2.90). Broad Python fell by 21 net passes, warehouse tools by 11, basic Python by nine and math by three. Python tool use gained four. Both chat sections and grounding stayed at zero. Preference ranking was flat at 74/128. Every Python response stopped normally, but 14 broad Python answers lacked the expected function. Only 96/128 warehouse answers stopped normally, down from 128. Public macro stayed at 56.93%. Raw bits per byte rose from 0.841529 to 0.842271.
+
+The candidate passed the strict FP32 probe with exact graph replay. V5 came from the verified cache. Replayed the 1,152 IDs per model, domain scores, 10,000 paired resamples over 768 primary groups and retention receipts. No contamination hits. No locked or public release evaluation. The worker took 456.9 s, ledger $0.6226. See `aro-runs:/posttrain/aro717_c8_v5_maintenance_sft01_review_c6bebb36/eval/assessment.json`, SHA-256 `2454ede4ae8ed52e9e02944fabada614848cea70107dbcf281d8e3103edebc1a`.

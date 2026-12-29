@@ -5957,7 +5957,7 @@ def test_tool_preference_reasoning_format() -> None:
         assert list(good) == list(bad)
 
 
-def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa: PLR0912, PLR0914, PLR0915
     """Check realized quotas, split isolation, and the two sides of each generated constraint."""
     from collections import Counter  # noqa: PLC0415
 
@@ -6023,6 +6023,13 @@ def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa
     assert counts["stars_plain"] == counts["stars_header"] == 32
     assert counts["outputs_gaps"] == 32
     assert counts["paragraphs_prose"] == counts["outputs_prose"] == counts["outputs_extra"] == 16
+    directions = Counter(("\n" in p.chosen_turn.content, "\n" in p.rejected_turn.content) for p in pairs)
+    assert directions[(True, False)] == directions[(False, True)] == 224
+    splits = Counter(
+        p.source for p in pairs if p.chosen_turn.content == p.rejected_turn.content.replace("\n", " ")
+    )
+    assert splits == {"local_verified_inline": 80, "local_verified_prefix": 32}
+    assert sum(p.source == "local_verified_lines_cut" and "\n" in p.rejected_turn.content for p in pairs) == 64
     stars: Counter[tuple[int, int]] = Counter()
     for pair in pairs:
         kind = pair.source.removeprefix("local_verified_")
@@ -6030,8 +6037,11 @@ def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa
         prompt = pair.prompt_turns[-1].content
         if kind in {"inline", "lines"}:
             assert prompt.endswith(good)
-            assert bad.startswith(good)
-            assert len(bad) > len(good)
+            if kind == "inline" and not bad.startswith(good):
+                assert bad.replace("\n", " ") == good
+            else:
+                assert bad.startswith(good + "\n")
+                assert len(bad) > len(good)
         elif kind.endswith("_cut"):
             assert good.startswith(bad)
             assert len(good) > len(bad)
@@ -6061,7 +6071,10 @@ def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa
             assert good.splitlines()[1] != bad.splitlines()[1]
         elif kind == "prefix":
             assert good.split()[0] in prompt
-            assert bad.split()[0] not in prompt
+            if "\n" in bad:
+                assert bad.replace("\n", " ") == good
+            else:
+                assert bad.split()[0] not in prompt
         elif kind == "code":
             assert good.startswith("```python")
     assert stars == {(n, delta): count for n in range(2, 6) for delta, count in ((-n, 8), (-1, 4), (0, 28), (1, 8))}

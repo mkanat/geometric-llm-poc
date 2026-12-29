@@ -5,6 +5,8 @@ checkpoint qualified for public release. The locked comparison has not run.
 Update this guide when the selected parent, assessment protocol or decision
 changes. Preserve the original run records.
 
+The [active SimPO recipe](campaign_pref.json) is one corrective trial after [v2 failed](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results). It starts from V5 again. The training builder balances which answer contains a line break, and the peak learning rate drops from 3 × 10⁻⁶ to 5 × 10⁻⁷. The dev panel, objective, schedule and [selection rule](PREFERENCE_V2_AUDIT.md#v5-decision-rule-fixed-before-training-on-29-december) stay fixed. Compare steps 32 and 64 to the same V5 baseline and take only an eligible winner to the public benchmarks. If neither qualifies, retain V5 and end this experiment. No locked scoring or RL.
+
 ## Which evidence answers the question?
 
 | Question | Start here |

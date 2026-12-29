@@ -1,0 +1,7 @@
+{
+  "method": "simpo",
+  "pairs": 2048,
+  "batch_pairs": 32,
+  "slot_positions": 2048,
+  "lr": 5.0e-7
+}

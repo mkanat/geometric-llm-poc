@@ -1676,6 +1676,24 @@ def _make_local_pref_candidate(  # noqa: PLR0914
     )
 
 
+def _balance_training_breaks(row: Contrast, variant: int) -> Contrast:
+    """Balance multiline preference direction on accepted train rows, keeping both lengths represented."""
+    if row.kind == "inline" and variant % 4 < 2:
+        # Change only the separator on 80 notices and repeat the last sentence on its own line on 80.
+        first, _, last = row.chosen.rpartition(". ")
+        rejected = first + ".\n" + last if variant % 8 < 2 else row.chosen + "\n" + last
+        return replace(row, rejected=rejected)
+    if row.kind == "lines" and variant % 20 in {2, 3, 14, 15}:
+        # Of 160 early stops, 96 end at the first line and 64 partway through the second.
+        return replace(row, rejected=row.chosen.rsplit(" ", 2)[0])
+    if row.kind == "prefix":
+        if variant % 8 in {0, 1}:
+            return replace(row, rejected=row.chosen.replace(" ", "\n", 1))
+        if variant % 8 in {3, 6}:
+            return replace(row, rejected=row.rejected.replace(" ", "\n", 1))
+    return row
+
+
 def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -1719,6 +1737,7 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if targeted and offset < len(HARD_MIX):
             kind = HARD_MIX[offset]
             contrast = make_contrast(kind, seed, attempt, split="train", variant=variants[kind])
+            contrast = _balance_training_breaks(contrast, variants[kind])
             pair = build_validated_preference_pair(
                 (ChatTurn("user", contrast.prompt),),
                 ChatTurn("assistant", contrast.chosen),
@@ -1769,6 +1788,11 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if targeted:
         if len(pairs) != target_pairs:
             raise ValueError(f"Targeted preference stratum exhausted at pair {len(pairs)}")
+        directions = Counter(
+            ("\n" in row.chosen, "\n" in row.rejected) for row in contrasts
+        )
+        if directions[(True, False)] != 224 or directions[(False, True)] != 224:
+            raise ValueError("Targeted training must balance line-break contrasts in both directions")
         verify_contract_contrasts(contrasts, verify_python=verify_python)
     return pairs
 

@@ -130,7 +130,7 @@ Every training pair with a line break in only one answer preferred that answer (
 
 The strict FP32, readout v2 development panel with seed 42 and a 1,024-token cap has SHA-256 `6a2167192f207228db1b3eba8592e0f2669b276b2c3760248ccae7b3a8fb528d`. All three numerical and graph decode checks passed. Each model was scored once. Both comparisons used identical V5 reports and answers, verified retention evidence, 262,144 raw targets, and 10,000 paired resamples by prompt and by family. The independent grader agreed on all 384 distinct answers.
 
-[Replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) using the private training metadata above and these directories under `aro-runs:/posttrain/`. Check each `assessment.json` against its digest.
+[Replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) at revision `51052a2` using the private training metadata above and these directories under `aro-runs:/posttrain/`. Check each `assessment.json` against its digest.
 
 | Attempt | SHA-256 |
 | --- | --- |

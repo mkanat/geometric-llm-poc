@@ -1,6 +1,6 @@
 {
-  "run_name": "aro717_v5_c8_cd2_pt_v5_pref_v2",
-  "build_id": "pt_cd2_v5_pref_v2",
+  "run_name": "aro717_v5_c8_cd2_pt_v5_pref_v3",
+  "build_id": "pt_cd2_v5_pref_v3",
   "stage": "pref",
   "gpu": "H100!",
   "max_seq_len": 2048,
@@ -30,7 +30,7 @@
   },
   "data_config": "data_pref.json",
   "sft_config": "sft.json",
-  "pref_config": "pref.json",
+  "pref_config": "pref_targeted.json",
   "rl_config": "rl.json",
   "eval_config": "eval_pref.json"
 }

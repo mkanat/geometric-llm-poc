@@ -14,6 +14,7 @@ filegroup(
         "eval.json",
         "eval_pref.json",
         "pref.json",
+        "pref_targeted.json",
         "rl.json",
         "sft.json",
     ],

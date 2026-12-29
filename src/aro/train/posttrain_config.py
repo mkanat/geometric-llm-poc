@@ -272,8 +272,8 @@ class PostTrainDataConfig:
             raise ValueError(f"sft_scored_tokens must be positive, got {self.sft_scored_tokens}")
         if self.targeted_preferences and self.pref_pairs != 2048:
             raise ValueError("Targeted preferences require exactly 2048 pairs")
-        if self.targeted_preference_version != (2 if self.targeted_preferences else None):
-            raise ValueError("Targeted preferences require targeted_preference_version 2 and a fresh build")
+        if self.targeted_preference_version != (3 if self.targeted_preferences else None):
+            raise ValueError("Targeted preferences require targeted_preference_version 3 and a fresh build")
         self._validate_preference_parent()
         if self.excluded_sft_prompts and (
             self.pref_pairs

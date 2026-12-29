@@ -959,7 +959,10 @@ def test_targeted_preference_campaign() -> None:
     with pytest.raises(ValueError, match="zero SFT tokens"):
         _ = replace(cfg.data_config, sft_scored_tokens=1)
     assert cfg.data_config.targeted_preferences
-    assert cfg.data_config.targeted_preference_version == 2
+    assert cfg.data_config.targeted_preference_version == 3
+    assert cfg.spec.pref_lr == pytest.approx(5.0e-7)
+    with pytest.raises(ValueError, match="fresh build"):
+        _ = replace(cfg.data_config, targeted_preference_version=2)
     assert cfg.data_config.preference_parent_build_id == "pt_cd2_v5"
     assert cfg.data_config.preference_parent_manifest_sha256 == "dba370e3540f6197db5d2f201b15b9491339d6a48a5ce51431c5e1660ca871df"
     with pytest.raises(ValueError, match="exactly 2048 pairs"):
@@ -971,7 +974,7 @@ def test_targeted_preference_campaign() -> None:
         _ = replace(cfg.data_config, preference_parent_manifest_sha256=None)
     other = replace(cfg.data_config, preference_parent_manifest_sha256="a" * 64)
     assert cfg.data_config.canonical_sha256() != other.canonical_sha256()
-    assert cfg.spec.build_id == "pt_cd2_v5_pref_v2"
+    assert cfg.spec.build_id == "pt_cd2_v5_pref_v3"
     legacy = cfg.data_config.to_dict()
     del legacy["targeted_preference_version"]
     with pytest.raises(ValueError, match="fresh build"):

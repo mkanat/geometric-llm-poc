@@ -68,7 +68,7 @@
   },
   "local_python_tool_share": 0.01,
   "targeted_preferences": true,
-  "targeted_preference_version": 2,
+  "targeted_preference_version": 3,
   "preference_parent_build_id": "pt_cd2_v5",
   "preference_parent_manifest_sha256": "dba370e3540f6197db5d2f201b15b9491339d6a48a5ce51431c5e1660ca871df"
 }

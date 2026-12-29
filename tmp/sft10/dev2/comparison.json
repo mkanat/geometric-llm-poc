@@ -1,0 +1,2529 @@
+{
+  "cells": {
+    "chat": {
+      "losses": 0,
+      "n": 128,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    },
+    "chat/errands": {
+      "losses": 0,
+      "n": 16,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat/sequence": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat/shortlist": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat/status": {
+      "losses": 0,
+      "n": 32,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    },
+    "chat/titles": {
+      "losses": 0,
+      "n": 16,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat_broad": {
+      "losses": 0,
+      "n": 128,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat_broad/correction": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat_broad/dispatch": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat_broad/index": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "chat_broad/swap": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "code": {
+      "losses": 2,
+      "n": 128,
+      "v10": 124,
+      "v5": 121,
+      "wins": 5
+    },
+    "code/bisect_range_count": {
+      "losses": 1,
+      "n": 16,
+      "v10": 14,
+      "v5": 10,
+      "wins": 5
+    },
+    "code/itertools_pair_target": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code/math_gcd_lcm": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code/matrix_transform": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code/numeric_filter": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code/rolling_window_stat": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code/stack_bracket_depth": {
+      "losses": 1,
+      "n": 16,
+      "v10": 14,
+      "v5": 15,
+      "wins": 0
+    },
+    "code/two_seq_intersperse": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code_broad": {
+      "losses": 0,
+      "n": 128,
+      "v10": 125,
+      "v5": 112,
+      "wins": 13
+    },
+    "code_broad/broad_0": {
+      "losses": 0,
+      "n": 6,
+      "v10": 6,
+      "v5": 6,
+      "wins": 0
+    },
+    "code_broad/broad_1": {
+      "losses": 0,
+      "n": 5,
+      "v10": 2,
+      "v5": 1,
+      "wins": 1
+    },
+    "code_broad/broad_10": {
+      "losses": 0,
+      "n": 8,
+      "v10": 8,
+      "v5": 0,
+      "wins": 8
+    },
+    "code_broad/broad_11": {
+      "losses": 0,
+      "n": 8,
+      "v10": 8,
+      "v5": 8,
+      "wins": 0
+    },
+    "code_broad/broad_12": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "code_broad/broad_13": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "code_broad/broad_14": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 1,
+      "wins": 4
+    },
+    "code_broad/broad_15": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code_broad/broad_16": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "code_broad/broad_17": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "code_broad/broad_2": {
+      "losses": 0,
+      "n": 6,
+      "v10": 6,
+      "v5": 6,
+      "wins": 0
+    },
+    "code_broad/broad_3": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "code_broad/broad_4": {
+      "losses": 0,
+      "n": 8,
+      "v10": 8,
+      "v5": 8,
+      "wins": 0
+    },
+    "code_broad/broad_5": {
+      "losses": 0,
+      "n": 8,
+      "v10": 8,
+      "v5": 8,
+      "wins": 0
+    },
+    "code_broad/broad_6": {
+      "losses": 0,
+      "n": 6,
+      "v10": 6,
+      "v5": 6,
+      "wins": 0
+    },
+    "code_broad/broad_7": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "code_broad/broad_8": {
+      "losses": 0,
+      "n": 6,
+      "v10": 6,
+      "v5": 6,
+      "wins": 0
+    },
+    "code_broad/broad_9": {
+      "losses": 0,
+      "n": 5,
+      "v10": 5,
+      "v5": 5,
+      "wins": 0
+    },
+    "grounding": {
+      "losses": 0,
+      "n": 128,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    },
+    "grounding/attendance": {
+      "losses": 0,
+      "n": 26,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "grounding/invoice": {
+      "losses": 0,
+      "n": 26,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    },
+    "grounding/margin": {
+      "losses": 0,
+      "n": 24,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "grounding/transport": {
+      "losses": 0,
+      "n": 26,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "grounding/vacancies": {
+      "losses": 0,
+      "n": 26,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "grounding_answerable": {
+      "losses": 0,
+      "n": 96,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "grounding_missing": {
+      "losses": 0,
+      "n": 32,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    },
+    "math": {
+      "losses": 0,
+      "n": 128,
+      "v10": 25,
+      "v5": 22,
+      "wins": 3
+    },
+    "math/both_sides": {
+      "losses": 0,
+      "n": 11,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/fraction_difference": {
+      "losses": 0,
+      "n": 11,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/fraction_product": {
+      "losses": 0,
+      "n": 11,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/fraction_sum": {
+      "losses": 0,
+      "n": 11,
+      "v10": 7,
+      "v5": 7,
+      "wins": 0
+    },
+    "math/linear": {
+      "losses": 0,
+      "n": 11,
+      "v10": 8,
+      "v5": 5,
+      "wins": 3
+    },
+    "math/missing_score": {
+      "losses": 0,
+      "n": 10,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/multiply_subtract": {
+      "losses": 0,
+      "n": 11,
+      "v10": 10,
+      "v5": 10,
+      "wins": 0
+    },
+    "math/net_change": {
+      "losses": 0,
+      "n": 10,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/parentheses": {
+      "losses": 0,
+      "n": 11,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/portion_left": {
+      "losses": 0,
+      "n": 10,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/remainder": {
+      "losses": 0,
+      "n": 11,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "math/reverse_steps": {
+      "losses": 0,
+      "n": 10,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "preference": {
+      "losses": 20,
+      "n": 128,
+      "v10": 67,
+      "v5": 74,
+      "wins": 13
+    },
+    "preference/arithmetic": {
+      "losses": 3,
+      "n": 32,
+      "v10": 17,
+      "v5": 14,
+      "wins": 6
+    },
+    "preference/correction": {
+      "losses": 0,
+      "n": 32,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "preference/evidence": {
+      "losses": 3,
+      "n": 32,
+      "v10": 17,
+      "v5": 15,
+      "wins": 5
+    },
+    "preference/format": {
+      "losses": 14,
+      "n": 32,
+      "v10": 17,
+      "v5": 29,
+      "wins": 2
+    },
+    "python_tool": {
+      "losses": 9,
+      "n": 128,
+      "v10": 96,
+      "v5": 101,
+      "wins": 4
+    },
+    "python_tool/arith_combo": {
+      "losses": 1,
+      "n": 16,
+      "v10": 13,
+      "v5": 14,
+      "wins": 0
+    },
+    "python_tool/debug_snippet_py": {
+      "losses": 0,
+      "n": 16,
+      "v10": 16,
+      "v5": 16,
+      "wins": 0
+    },
+    "python_tool/grounded_records_py": {
+      "losses": 3,
+      "n": 16,
+      "v10": 11,
+      "v5": 13,
+      "wins": 1
+    },
+    "python_tool/prime_divisors": {
+      "losses": 0,
+      "n": 16,
+      "v10": 11,
+      "v5": 11,
+      "wins": 0
+    },
+    "python_tool/string_transform": {
+      "losses": 2,
+      "n": 16,
+      "v10": 12,
+      "v5": 14,
+      "wins": 0
+    },
+    "python_tool/structured_records_py": {
+      "losses": 0,
+      "n": 16,
+      "v10": 13,
+      "v5": 13,
+      "wins": 0
+    },
+    "python_tool/table_stats": {
+      "losses": 3,
+      "n": 16,
+      "v10": 10,
+      "v5": 10,
+      "wins": 3
+    },
+    "python_tool/word_problem_py": {
+      "losses": 0,
+      "n": 16,
+      "v10": 10,
+      "v5": 10,
+      "wins": 0
+    },
+    "tools": {
+      "losses": 4,
+      "n": 128,
+      "v10": 29,
+      "v5": 12,
+      "wins": 21
+    },
+    "tools/carrier": {
+      "losses": 0,
+      "n": 32,
+      "v10": 0,
+      "v5": 0,
+      "wins": 0
+    },
+    "tools/extended_fallback": {
+      "losses": 0,
+      "n": 32,
+      "v10": 13,
+      "v5": 0,
+      "wins": 13
+    },
+    "tools/fallback": {
+      "losses": 4,
+      "n": 32,
+      "v10": 14,
+      "v5": 12,
+      "wins": 6
+    },
+    "tools/tariff": {
+      "losses": 0,
+      "n": 32,
+      "v10": 2,
+      "v5": 0,
+      "wins": 2
+    }
+  },
+  "comparison": {
+    "confirmed_claim": false,
+    "domain_deltas": {
+      "chat": {
+        "child_mean": 0.015625,
+        "ci95_high": 0.0390625,
+        "ci95_low": 0.0,
+        "delta": 0.015625,
+        "metric": "chat",
+        "n_cases": 128,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "chat_broad": {
+        "child_mean": 0.0,
+        "ci95_high": 0.0,
+        "ci95_low": 0.0,
+        "delta": 0.0,
+        "metric": "chat_broad",
+        "n_cases": 128,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "code": {
+        "child_mean": 0.96875,
+        "ci95_high": 0.0625,
+        "ci95_low": -0.015625,
+        "delta": 0.0234375,
+        "metric": "code",
+        "n_cases": 128,
+        "n_groups": 128,
+        "n_resamples": 10000,
+        "parent_mean": 0.9453125
+      },
+      "code_broad": {
+        "child_mean": 0.9765625,
+        "ci95_high": 0.15625,
+        "ci95_low": 0.0546875,
+        "delta": 0.1015625,
+        "metric": "code_broad",
+        "n_cases": 128,
+        "n_groups": 128,
+        "n_resamples": 10000,
+        "parent_mean": 0.875
+      },
+      "grounding": {
+        "child_mean": 0.015625,
+        "ci95_high": 0.0390625,
+        "ci95_low": 0.0,
+        "delta": 0.015625,
+        "metric": "grounding",
+        "n_cases": 128,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "grounding_answerable": {
+        "child_mean": 0.0,
+        "ci95_high": 0.0,
+        "ci95_low": 0.0,
+        "delta": 0.0,
+        "metric": "grounding_answerable",
+        "n_cases": 96,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "grounding_missing": {
+        "child_mean": 0.0625,
+        "ci95_high": 0.15625,
+        "ci95_low": 0.0,
+        "delta": 0.0625,
+        "metric": "grounding_missing",
+        "n_cases": 32,
+        "n_groups": 32,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "grounding_short": {
+        "child_mean": 0.015625,
+        "ci95_high": 0.0390625,
+        "ci95_low": 0.0,
+        "delta": 0.015625,
+        "metric": "grounding_short",
+        "n_cases": 128,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.0
+      },
+      "math": {
+        "child_mean": 0.1953125,
+        "ci95_high": 0.0546875,
+        "ci95_low": 0.0,
+        "delta": 0.0234375,
+        "metric": "math",
+        "n_cases": 128,
+        "n_groups": 128,
+        "n_resamples": 10000,
+        "parent_mean": 0.171875
+      },
+      "preference": {
+        "child_mean": 0.5234375,
+        "ci95_high": 0.015625,
+        "ci95_low": -0.125,
+        "delta": -0.0546875,
+        "metric": "preference",
+        "n_cases": 128,
+        "n_groups": 64,
+        "n_resamples": 10000,
+        "parent_mean": 0.578125
+      },
+      "python_tool": {
+        "child_mean": 0.75,
+        "ci95_high": 0.015625,
+        "ci95_low": -0.09375,
+        "delta": -0.0390625,
+        "metric": "python_tool",
+        "n_cases": 128,
+        "n_groups": 128,
+        "n_resamples": 10000,
+        "parent_mean": 0.7890625
+      },
+      "tools": {
+        "child_mean": 0.2265625,
+        "ci95_high": 0.2109375,
+        "ci95_low": 0.0625,
+        "delta": 0.1328125,
+        "metric": "tools",
+        "n_cases": 128,
+        "n_groups": 128,
+        "n_resamples": 10000,
+        "parent_mean": 0.09375
+      }
+    },
+    "primary_delta": {
+      "child_mean": 0.140625,
+      "ci95_high": 0.078125,
+      "ci95_low": 0.026041666666666668,
+      "delta": 0.05208333333333333,
+      "metric": "sft_core",
+      "n_cases": 352,
+      "n_groups": 320,
+      "n_resamples": 10000,
+      "parent_mean": 0.08854166666666667
+    },
+    "primary_metric": "sft_core",
+    "promote": false,
+    "public_macro_delta": -0.0029296875,
+    "raw_bpb_rel_change": 0.004151783297345017,
+    "reasons": [
+      "protected domain 'preference' regressed by -0.0547 (> 0.02 loss)",
+      "protected domain 'python_tool' regressed by -0.0391 (> 0.02 loss)",
+      "sft 'chat' pass_rate 0.0156 < required 0.95",
+      "sft 'chat_broad' pass_rate 0.0000 < required 0.80",
+      "sft 'preference' pass_rate 0.5234 < required 0.95",
+      "sft 'python_tool' pass_rate 0.7500 < required 0.95",
+      "sft 'grounding' pass_rate 0.0156 < required 0.35",
+      "sft 'grounding_missing' pass_rate 0.0625 < required 0.95",
+      "sft 'grounding_answerable' pass_rate 0.0000 < required 0.15",
+      "sft 'math' valid_stop_rate 0.9375 < required 0.95",
+      "sft 'tools' valid_stop_rate 0.8906 < required 0.95",
+      "sft 'tools' chain_pass_rate 0.4844 < required 0.98"
+    ],
+    "reference_primary_delta": null,
+    "stage": "sft"
+  },
+  "dev_only": true,
+  "protocol": "95bdb1d12d5df28298d721c0ebc6fe8295594616515ff72e12692d228a35fe82",
+  "v10": {
+    "app": "ap-oBeZUJYycKcCuHBAYV2Amh",
+    "caps": {
+      "chat": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "errands": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.0,
+            "groups": 8,
+            "neither_passed": 8,
+            "one_passed": 0,
+            "pairs": 8,
+            "passed": 0
+          },
+          "sequence": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "shortlist": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "status": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0625,
+            "groups": 16,
+            "neither_passed": 14,
+            "one_passed": 2,
+            "pairs": 16,
+            "passed": 2
+          },
+          "titles": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.0,
+            "groups": 8,
+            "neither_passed": 8,
+            "one_passed": 0,
+            "pairs": 8,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.0125,
+        "groups": 64,
+        "neither_passed": 62,
+        "one_passed": 2,
+        "pairs": 64,
+        "passed": 2
+      },
+      "chat_broad": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "correction": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "dispatch": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "index": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "swap": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.0,
+        "groups": 64,
+        "neither_passed": 64,
+        "one_passed": 0,
+        "pairs": 64,
+        "passed": 0
+      },
+      "code": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "bisect_range_count": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 14
+          },
+          "itertools_pair_target": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "math_gcd_lcm": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "matrix_transform": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "numeric_filter": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "rolling_window_stat": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "stack_bracket_depth": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 14
+          },
+          "two_seq_intersperse": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          }
+        },
+        "family_mean": 0.96875,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 124
+      },
+      "code_broad": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "broad_0": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_1": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 0.4,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 2
+          },
+          "broad_10": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_11": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_12": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_13": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_14": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_15": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "broad_16": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "broad_17": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_2": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_3": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_4": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_5": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_6": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_7": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_8": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_9": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          }
+        },
+        "family_mean": 0.9666666666666666,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 125
+      },
+      "grounding": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "attendance": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          },
+          "invoice": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.07692307692307693,
+            "groups": 13,
+            "neither_passed": 11,
+            "one_passed": 2,
+            "pairs": 13,
+            "passed": 2
+          },
+          "margin": {
+            "both_passed": 0,
+            "cases": 24,
+            "group_mean": 0.0,
+            "groups": 12,
+            "neither_passed": 12,
+            "one_passed": 0,
+            "pairs": 12,
+            "passed": 0
+          },
+          "transport": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          },
+          "vacancies": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.015384615384615385,
+        "groups": 64,
+        "neither_passed": 62,
+        "one_passed": 2,
+        "pairs": 64,
+        "passed": 2
+      },
+      "math": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "both_sides": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_difference": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_product": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_sum": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.6363636363636364,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 7
+          },
+          "linear": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.7272727272727273,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "missing_score": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "multiply_subtract": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.9090909090909091,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          },
+          "net_change": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "parentheses": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "portion_left": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "remainder": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "reverse_steps": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.18939393939393936,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 25
+      },
+      "preference": {
+        "both_passed": 4,
+        "cases": 128,
+        "families": {
+          "arithmetic": {
+            "both_passed": 2,
+            "cases": 32,
+            "group_mean": 0.53125,
+            "groups": 16,
+            "neither_passed": 1,
+            "one_passed": 13,
+            "pairs": 16,
+            "passed": 17
+          },
+          "correction": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.5,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 16,
+            "pairs": 16,
+            "passed": 16
+          },
+          "evidence": {
+            "both_passed": 1,
+            "cases": 32,
+            "group_mean": 0.53125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 15,
+            "pairs": 16,
+            "passed": 17
+          },
+          "format": {
+            "both_passed": 1,
+            "cases": 32,
+            "group_mean": 0.53125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 15,
+            "pairs": 16,
+            "passed": 17
+          }
+        },
+        "family_mean": 0.5234375,
+        "groups": 64,
+        "neither_passed": 1,
+        "one_passed": 59,
+        "pairs": 64,
+        "passed": 67
+      },
+      "python_tool": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "arith_combo": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.8125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 13
+          },
+          "debug_snippet_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "grounded_records_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.6875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 11
+          },
+          "prime_divisors": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.6875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 11
+          },
+          "string_transform": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.75,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 12
+          },
+          "structured_records_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.8125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 13
+          },
+          "table_stats": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          },
+          "word_problem_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          }
+        },
+        "family_mean": 0.75,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 96
+      },
+      "tools": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "carrier": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "extended_fallback": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.40625,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 13
+          },
+          "fallback": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.4375,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 14
+          },
+          "tariff": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0625,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 2
+          }
+        },
+        "family_mean": 0.2265625,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 29
+      }
+    },
+    "chain": 62,
+    "chat_digest": "a5ffae8de19ea5c87b24ffc37ec82e3aed02a950bd6f2a9d0fc790c8647daca7",
+    "checkpoint": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+    "completed": {
+      "checkpoint": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+      "completed_unix": 1798508635.6733449,
+      "label": "v10",
+      "panel": "9b88ec0a49f5c37966bf6c925b264f59af01a56c9b26034fac5ffb957bc540c2",
+      "probe": "f2b374ee377606022f3e999e9822eef7843978c3eaa68a1c3d33a52791835e8e",
+      "report": "609eaef256344e1a36bba7c9b396f629fa2bf1726b5bb5912e78ca62600d2fb3",
+      "request_file_sha256": "e0134cf223acff65052b3c23a453f5978d1a7a4df69f82541b9948f8c35ced1e",
+      "retention": "0d1df26c63849ae46f810df79e178fadda037f34f82d4f5fcd3035e565498c84",
+      "sandbox_calls": 381,
+      "sandbox_usd": 0.006102
+    },
+    "domain_metrics": {
+      "chat": {
+        "domain": "chat",
+        "eligible": 128,
+        "mean_output_tokens": 31.6640625,
+        "mean_score": 0.015625,
+        "pass_rate": 0.015625,
+        "passed": 2,
+        "valid_stop_rate": 1.0
+      },
+      "chat_broad": {
+        "domain": "chat_broad",
+        "eligible": 128,
+        "mean_output_tokens": 27.390625,
+        "mean_score": 0.0,
+        "pass_rate": 0.0,
+        "passed": 0,
+        "valid_stop_rate": 1.0
+      },
+      "code": {
+        "domain": "code",
+        "eligible": 128,
+        "mean_output_tokens": 87.53125,
+        "mean_score": 0.96875,
+        "pass_rate": 0.96875,
+        "passed": 124,
+        "valid_stop_rate": 1.0
+      },
+      "code_broad": {
+        "domain": "code_broad",
+        "eligible": 128,
+        "mean_output_tokens": 97.9765625,
+        "mean_score": 0.9765625,
+        "pass_rate": 0.9765625,
+        "passed": 125,
+        "valid_stop_rate": 1.0
+      },
+      "grounding": {
+        "domain": "grounding",
+        "eligible": 128,
+        "mean_output_tokens": 32.9921875,
+        "mean_score": 0.015625,
+        "pass_rate": 0.015625,
+        "passed": 2,
+        "valid_stop_rate": 1.0
+      },
+      "math": {
+        "domain": "math",
+        "eligible": 128,
+        "mean_output_tokens": 145.15625,
+        "mean_score": 0.1953125,
+        "pass_rate": 0.1953125,
+        "passed": 25,
+        "valid_stop_rate": 0.9375
+      },
+      "preference": {
+        "domain": "preference",
+        "eligible": 128,
+        "mean_output_tokens": 6.75,
+        "mean_score": 0.5234375,
+        "pass_rate": 0.5234375,
+        "passed": 67,
+        "valid_stop_rate": 1.0
+      },
+      "python_tool": {
+        "domain": "python_tool",
+        "eligible": 128,
+        "mean_output_tokens": 101.2265625,
+        "mean_score": 0.75,
+        "pass_rate": 0.75,
+        "passed": 96,
+        "valid_stop_rate": 0.984375
+      },
+      "tools": {
+        "domain": "tools",
+        "eligible": 128,
+        "mean_output_tokens": 310.171875,
+        "mean_score": 0.2265625,
+        "pass_rate": 0.2265625,
+        "passed": 29,
+        "valid_stop_rate": 0.890625
+      }
+    },
+    "duration": 347.38607454299927,
+    "public_macro": 0.56640625,
+    "raw_bpb": 0.8450229861021714,
+    "status_dashes": {
+      "format": 2,
+      "full": 0,
+      "one_bullet": 0,
+      "two_bullets": 4,
+      "two_dash": 12
+    }
+  },
+  "v5": {
+    "app": "ap-oBeZUJYycKcCuHBAYV2Amh",
+    "caps": {
+      "chat": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "errands": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.0,
+            "groups": 8,
+            "neither_passed": 8,
+            "one_passed": 0,
+            "pairs": 8,
+            "passed": 0
+          },
+          "sequence": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "shortlist": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "status": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "titles": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.0,
+            "groups": 8,
+            "neither_passed": 8,
+            "one_passed": 0,
+            "pairs": 8,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.0,
+        "groups": 64,
+        "neither_passed": 64,
+        "one_passed": 0,
+        "pairs": 64,
+        "passed": 0
+      },
+      "chat_broad": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "correction": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "dispatch": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "index": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          },
+          "swap": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 16,
+            "neither_passed": 16,
+            "one_passed": 0,
+            "pairs": 16,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.0,
+        "groups": 64,
+        "neither_passed": 64,
+        "one_passed": 0,
+        "pairs": 64,
+        "passed": 0
+      },
+      "code": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "bisect_range_count": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          },
+          "itertools_pair_target": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "math_gcd_lcm": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "matrix_transform": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "numeric_filter": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "rolling_window_stat": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "stack_bracket_depth": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.9375,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 15
+          },
+          "two_seq_intersperse": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          }
+        },
+        "family_mean": 0.9453125,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 121
+      },
+      "code_broad": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "broad_0": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_1": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 0.2,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 1
+          },
+          "broad_10": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 0.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "broad_11": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_12": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_13": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_14": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 0.2,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 1
+          },
+          "broad_15": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "broad_16": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "broad_17": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_2": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_3": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_4": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_5": {
+            "both_passed": 0,
+            "cases": 8,
+            "group_mean": 1.0,
+            "groups": 8,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 8
+          },
+          "broad_6": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_7": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "broad_8": {
+            "both_passed": 0,
+            "cases": 6,
+            "group_mean": 1.0,
+            "groups": 6,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 6
+          },
+          "broad_9": {
+            "both_passed": 0,
+            "cases": 5,
+            "group_mean": 1.0,
+            "groups": 5,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          }
+        },
+        "family_mean": 0.8555555555555556,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 112
+      },
+      "grounding": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "attendance": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          },
+          "invoice": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          },
+          "margin": {
+            "both_passed": 0,
+            "cases": 24,
+            "group_mean": 0.0,
+            "groups": 12,
+            "neither_passed": 12,
+            "one_passed": 0,
+            "pairs": 12,
+            "passed": 0
+          },
+          "transport": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          },
+          "vacancies": {
+            "both_passed": 0,
+            "cases": 26,
+            "group_mean": 0.0,
+            "groups": 13,
+            "neither_passed": 13,
+            "one_passed": 0,
+            "pairs": 13,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.0,
+        "groups": 64,
+        "neither_passed": 64,
+        "one_passed": 0,
+        "pairs": 64,
+        "passed": 0
+      },
+      "math": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "both_sides": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_difference": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_product": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fraction_sum": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.6363636363636364,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 7
+          },
+          "linear": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.45454545454545453,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 5
+          },
+          "missing_score": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "multiply_subtract": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.9090909090909091,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          },
+          "net_change": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "parentheses": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "portion_left": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "remainder": {
+            "both_passed": 0,
+            "cases": 11,
+            "group_mean": 0.0,
+            "groups": 11,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "reverse_steps": {
+            "both_passed": 0,
+            "cases": 10,
+            "group_mean": 0.0,
+            "groups": 10,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.16666666666666666,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 22
+      },
+      "preference": {
+        "both_passed": 15,
+        "cases": 128,
+        "families": {
+          "arithmetic": {
+            "both_passed": 2,
+            "cases": 32,
+            "group_mean": 0.4375,
+            "groups": 16,
+            "neither_passed": 4,
+            "one_passed": 10,
+            "pairs": 16,
+            "passed": 14
+          },
+          "correction": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.5,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 16,
+            "pairs": 16,
+            "passed": 16
+          },
+          "evidence": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.46875,
+            "groups": 16,
+            "neither_passed": 1,
+            "one_passed": 15,
+            "pairs": 16,
+            "passed": 15
+          },
+          "format": {
+            "both_passed": 13,
+            "cases": 32,
+            "group_mean": 0.90625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 3,
+            "pairs": 16,
+            "passed": 29
+          }
+        },
+        "family_mean": 0.578125,
+        "groups": 64,
+        "neither_passed": 5,
+        "one_passed": 44,
+        "pairs": 64,
+        "passed": 74
+      },
+      "python_tool": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "arith_combo": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 14
+          },
+          "debug_snippet_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 1.0,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 16
+          },
+          "grounded_records_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.8125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 13
+          },
+          "prime_divisors": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.6875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 11
+          },
+          "string_transform": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.875,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 14
+          },
+          "structured_records_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.8125,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 13
+          },
+          "table_stats": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          },
+          "word_problem_py": {
+            "both_passed": 0,
+            "cases": 16,
+            "group_mean": 0.625,
+            "groups": 16,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 10
+          }
+        },
+        "family_mean": 0.7890625,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 101
+      },
+      "tools": {
+        "both_passed": 0,
+        "cases": 128,
+        "families": {
+          "carrier": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "extended_fallback": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          },
+          "fallback": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.375,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 12
+          },
+          "tariff": {
+            "both_passed": 0,
+            "cases": 32,
+            "group_mean": 0.0,
+            "groups": 32,
+            "neither_passed": 0,
+            "one_passed": 0,
+            "pairs": 0,
+            "passed": 0
+          }
+        },
+        "family_mean": 0.09375,
+        "groups": 128,
+        "neither_passed": 0,
+        "one_passed": 0,
+        "pairs": 0,
+        "passed": 12
+      }
+    },
+    "chain": 23,
+    "chat_digest": "36da3d403a5fa719f9d8cc431a8f624098d82fd3a4dcba8e76cecb0dca5a2738",
+    "checkpoint": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+    "completed": {
+      "checkpoint": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+      "completed_unix": 1798508285.8478305,
+      "label": "v5",
+      "panel": "9b88ec0a49f5c37966bf6c925b264f59af01a56c9b26034fac5ffb957bc540c2",
+      "probe": "e97a7fcf75d472b5e335e64e1fcae5eaea17cd996a384ba5ad963a55f261513e",
+      "report": "b1fc83277b8b868cb885bd8e075b27a125cf07df76048e923defbe199b72897a",
+      "request_file_sha256": "65f0b53f1168d3f20ebabb0b0c02b7287cee02aaaf8a0bfe7f146189731fbfe0",
+      "retention": "3cea78720779842b13bd6f6e48d5c4ead43ed9dd30d40bdf05e69a2471068872",
+      "sandbox_calls": 386,
+      "sandbox_usd": 0.006958
+    },
+    "domain_metrics": {
+      "chat": {
+        "domain": "chat",
+        "eligible": 128,
+        "mean_output_tokens": 34.40625,
+        "mean_score": 0.0,
+        "pass_rate": 0.0,
+        "passed": 0,
+        "valid_stop_rate": 1.0
+      },
+      "chat_broad": {
+        "domain": "chat_broad",
+        "eligible": 128,
+        "mean_output_tokens": 25.7421875,
+        "mean_score": 0.0,
+        "pass_rate": 0.0,
+        "passed": 0,
+        "valid_stop_rate": 1.0
+      },
+      "code": {
+        "domain": "code",
+        "eligible": 128,
+        "mean_output_tokens": 88.2265625,
+        "mean_score": 0.9453125,
+        "pass_rate": 0.9453125,
+        "passed": 121,
+        "valid_stop_rate": 1.0
+      },
+      "code_broad": {
+        "domain": "code_broad",
+        "eligible": 128,
+        "mean_output_tokens": 96.6328125,
+        "mean_score": 0.875,
+        "pass_rate": 0.875,
+        "passed": 112,
+        "valid_stop_rate": 1.0
+      },
+      "grounding": {
+        "domain": "grounding",
+        "eligible": 128,
+        "mean_output_tokens": 296.65625,
+        "mean_score": 0.0,
+        "pass_rate": 0.0,
+        "passed": 0,
+        "valid_stop_rate": 0.6328125
+      },
+      "math": {
+        "domain": "math",
+        "eligible": 128,
+        "mean_output_tokens": 186.09375,
+        "mean_score": 0.171875,
+        "pass_rate": 0.171875,
+        "passed": 22,
+        "valid_stop_rate": 0.9453125
+      },
+      "preference": {
+        "domain": "preference",
+        "eligible": 128,
+        "mean_output_tokens": 6.75,
+        "mean_score": 0.578125,
+        "pass_rate": 0.578125,
+        "passed": 74,
+        "valid_stop_rate": 1.0
+      },
+      "python_tool": {
+        "domain": "python_tool",
+        "eligible": 128,
+        "mean_output_tokens": 125.6171875,
+        "mean_score": 0.7890625,
+        "pass_rate": 0.7890625,
+        "passed": 101,
+        "valid_stop_rate": 0.96875
+      },
+      "tools": {
+        "domain": "tools",
+        "eligible": 128,
+        "mean_output_tokens": 114.8671875,
+        "mean_score": 0.09375,
+        "pass_rate": 0.09375,
+        "passed": 12,
+        "valid_stop_rate": 1.0
+      }
+    },
+    "duration": 399.74100708961487,
+    "public_macro": 0.5693359375,
+    "raw_bpb": 0.8415291394766631,
+    "status_dashes": {
+      "format": 1,
+      "full": 0,
+      "one_bullet": 0,
+      "two_bullets": 2,
+      "two_dash": 12
+    }
+  }
+}

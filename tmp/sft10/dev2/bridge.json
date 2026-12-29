@@ -1,0 +1,166 @@
+{
+  "v10": {
+    "buckets": {
+      "grounding/missing": {
+        "cases": 32,
+        "passed": 2,
+        "stops": 32
+      },
+      "grounding/normal": {
+        "cases": 64,
+        "passed": 0,
+        "stops": 64
+      },
+      "grounding/reordered": {
+        "cases": 16,
+        "passed": 0,
+        "stops": 16
+      },
+      "grounding/swapped": {
+        "cases": 16,
+        "passed": 0,
+        "stops": 16
+      },
+      "math/historical": {
+        "cases": 33,
+        "passed": 25,
+        "stops": 33
+      },
+      "math/new": {
+        "cases": 95,
+        "passed": 0,
+        "stops": 87
+      },
+      "python_tool/debug_snippet": {
+        "cases": 16,
+        "passed": 16,
+        "stops": 16
+      },
+      "python_tool/repair": {
+        "cases": 38,
+        "passed": 6,
+        "stops": 36
+      },
+      "python_tool/solve": {
+        "cases": 74,
+        "passed": 74,
+        "stops": 74
+      },
+      "tools/4 calls": {
+        "cases": 32,
+        "passed": 14,
+        "stops": 26
+      },
+      "tools/5 calls": {
+        "cases": 32,
+        "passed": 13,
+        "stops": 28
+      },
+      "tools/6 calls": {
+        "cases": 32,
+        "passed": 2,
+        "stops": 30
+      },
+      "tools/7 calls": {
+        "cases": 32,
+        "passed": 0,
+        "stops": 30
+      }
+    },
+    "retention_equal": {
+      "long_window_nll_sums": true,
+      "public_macro": true,
+      "raw_bpb": true,
+      "raw_window_nll_sums": true
+    },
+    "shared": {
+      "math": {
+        "same_output_length": 33,
+        "same_prompt": 33,
+        "same_verdict": 33
+      }
+    }
+  },
+  "v5": {
+    "buckets": {
+      "grounding/missing": {
+        "cases": 32,
+        "passed": 0,
+        "stops": 18
+      },
+      "grounding/normal": {
+        "cases": 64,
+        "passed": 0,
+        "stops": 42
+      },
+      "grounding/reordered": {
+        "cases": 16,
+        "passed": 0,
+        "stops": 10
+      },
+      "grounding/swapped": {
+        "cases": 16,
+        "passed": 0,
+        "stops": 11
+      },
+      "math/historical": {
+        "cases": 33,
+        "passed": 22,
+        "stops": 33
+      },
+      "math/new": {
+        "cases": 95,
+        "passed": 0,
+        "stops": 88
+      },
+      "python_tool/debug_snippet": {
+        "cases": 16,
+        "passed": 16,
+        "stops": 16
+      },
+      "python_tool/repair": {
+        "cases": 38,
+        "passed": 14,
+        "stops": 37
+      },
+      "python_tool/solve": {
+        "cases": 74,
+        "passed": 71,
+        "stops": 71
+      },
+      "tools/4 calls": {
+        "cases": 32,
+        "passed": 12,
+        "stops": 32
+      },
+      "tools/5 calls": {
+        "cases": 32,
+        "passed": 0,
+        "stops": 32
+      },
+      "tools/6 calls": {
+        "cases": 32,
+        "passed": 0,
+        "stops": 32
+      },
+      "tools/7 calls": {
+        "cases": 32,
+        "passed": 0,
+        "stops": 32
+      }
+    },
+    "retention_equal": {
+      "long_window_nll_sums": true,
+      "public_macro": true,
+      "raw_bpb": true,
+      "raw_window_nll_sums": true
+    },
+    "shared": {
+      "math": {
+        "same_output_length": 33,
+        "same_prompt": 33,
+        "same_verdict": 33
+      }
+    }
+  }
+}

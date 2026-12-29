@@ -1,9 +1,11 @@
 # ARO SFT capability tests
 
-**The new panel has been tested with fixtures. We have no model scores on it yet.**
-The [v10 decision](SFT_V10.md#development-decision) stands. V5 remains the
-configured preference parent. The new panel was designed after inspecting the
-old development results, so its first use should be a matched diagnostic.
+**[V5 and V10 have now been evaluated on this panel](SFT_CAPABILITY_RESULTS.md).**
+V10 improved the primary score from 8.85% to 14.06%. Neither met the
+existing promotion criteria. The [original decision](SFT_V10.md#development-decision)
+stands and V5 remains the configured preference parent. The panel was
+designed after inspecting the earlier development results, so this
+comparison is exploratory.
 
 ## Why replace the old tests
 

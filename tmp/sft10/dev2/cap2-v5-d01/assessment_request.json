@@ -1,0 +1,19 @@
+{
+  "allow_fixture": false,
+  "approval_sha256": "95bdb1d12d5df28298d721c0ebc6fe8295594616515ff72e12692d228a35fe82",
+  "campaign_attempt": "cap2-v5-d01",
+  "enforce_c8_contract": true,
+  "eval_cases_per_domain": 128,
+  "eval_grounded_cases": 128,
+  "eval_max_new_tokens": 1024,
+  "eval_panel": "dev",
+  "eval_stage": "sft",
+  "parent_checkpoint": "posttrain/aro717_v5_c8_cd2_pt_v5_sft_19ecc924/sft/checkpoint_step_003970.pt",
+  "parent_sha256": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+  "public_eval_cache_dir": "/runs/public_eval_cache/v3_099a0fa13a42",
+  "public_eval_max_examples": 128,
+  "request_sha256": "aefb76124de162d24054def573f19696154954defb196157ed96efedf5ba3ced",
+  "sandbox_backend": "modal",
+  "seed": 42,
+  "stage": "eval"
+}

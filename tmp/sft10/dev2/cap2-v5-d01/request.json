@@ -1,0 +1,10 @@
+{
+  "app_id": "ap-oBeZUJYycKcCuHBAYV2Amh",
+  "checkpoint_sha256": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+  "dispatch_unix": 1798507886.1068234,
+  "eval_attempt": "cap2-v5-d01",
+  "label": "v5",
+  "protocol_sha256": "95bdb1d12d5df28298d721c0ebc6fe8295594616515ff72e12692d228a35fe82",
+  "stop_deadline_unix": 1798508576.1068234,
+  "tag": "d01"
+}

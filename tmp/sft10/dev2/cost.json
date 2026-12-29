@@ -1,0 +1,67 @@
+{
+  "as_of": "2026-12-29T01:45:38.426939+00:00",
+  "metered": {
+    "ap-XYF5XOULxsCZA97bXfvZ80": 0.0184921,
+    "ap-oBeZUJYycKcCuHBAYV2Amh": 0.96459146
+  },
+  "total": 0.98308356,
+  "verifiers": {
+    "total": 767,
+    "finished": 767,
+    "live": 0
+  },
+  "calls": 767,
+  "elapsed": 758.0,
+  "conservative": 1.4759398,
+  "rows": [
+    {
+      "object_id": "ap-XYF5XOULxsCZA97bXfvZ80",
+      "description": "aro-posttrain-sandbox",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "CPU",
+      "cost": "0.01705022"
+    },
+    {
+      "object_id": "ap-XYF5XOULxsCZA97bXfvZ80",
+      "description": "aro-posttrain-sandbox",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "Memory",
+      "cost": "0.00144188"
+    },
+    {
+      "object_id": "ap-oBeZUJYycKcCuHBAYV2Amh",
+      "description": "aro-cd2-dev-capabilities-v2",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "Network Egress",
+      "cost": "0.00113592"
+    },
+    {
+      "object_id": "ap-oBeZUJYycKcCuHBAYV2Amh",
+      "description": "aro-cd2-dev-capabilities-v2",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "CPU",
+      "cost": "0.03956542"
+    },
+    {
+      "object_id": "ap-oBeZUJYycKcCuHBAYV2Amh",
+      "description": "aro-cd2-dev-capabilities-v2",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "Memory",
+      "cost": "0.02676730"
+    },
+    {
+      "object_id": "ap-oBeZUJYycKcCuHBAYV2Amh",
+      "description": "aro-cd2-dev-capabilities-v2",
+      "environment": "main",
+      "interval_start": "2026-12-29T01:00:00",
+      "resource": "H100",
+      "cost": "0.89712282"
+    }
+  ],
+  "teardown_verified": true
+}

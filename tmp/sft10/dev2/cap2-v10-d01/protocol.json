@@ -1,0 +1,27 @@
+{
+  "bare_panel_sha256": "cd4375992a62cd1060b0397e4f8f852d0bb9760d05cc421001415bad2c7fc3a9",
+  "bootstrap_resamples": 10000,
+  "corpus_sha256": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+  "models": {
+    "v10": [
+      "posttrain/aro717-cd2-v10-hopper2/attempts/v10-fasttrain01/checkpoint_step_004260.pt",
+      "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0"
+    ],
+    "v5": [
+      "posttrain/aro717_v5_c8_cd2_pt_v5_sft_19ecc924/sft/checkpoint_step_003970.pt",
+      "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643"
+    ]
+  },
+  "panel": "dev",
+  "panel_sha256": "9b88ec0a49f5c37966bf6c925b264f59af01a56c9b26034fac5ffb957bc540c2",
+  "precision": "strict_fp32",
+  "probe_panel_sha256": "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0",
+  "readout_gap_version": 2,
+  "retention_inputs_sha256": "92c68dbf1a1ec6067aee0ab48edde081ad37f01f8fcac50f578ed6f91dd30a0f",
+  "runtime": "2.16.0+cu132-cuda-1",
+  "runtime_sha256": "efb36ae833ff081fb5b35fb1e22fd7f008e8c48de371495cf11f3d2af9a92393",
+  "schema": "cd2-sft-capabilities-v2",
+  "seed": 42,
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "world_size": 1
+}

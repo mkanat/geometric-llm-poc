@@ -1,0 +1,19 @@
+{
+  "allow_fixture": false,
+  "approval_sha256": "95bdb1d12d5df28298d721c0ebc6fe8295594616515ff72e12692d228a35fe82",
+  "campaign_attempt": "cap2-v10-d01",
+  "enforce_c8_contract": true,
+  "eval_cases_per_domain": 128,
+  "eval_grounded_cases": 128,
+  "eval_max_new_tokens": 1024,
+  "eval_panel": "dev",
+  "eval_stage": "sft",
+  "parent_checkpoint": "posttrain/aro717-cd2-v10-hopper2/attempts/v10-fasttrain01/checkpoint_step_004260.pt",
+  "parent_sha256": "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
+  "public_eval_cache_dir": "/runs/public_eval_cache/v3_099a0fa13a42",
+  "public_eval_max_examples": 128,
+  "request_sha256": "4993d2133025f04e79516f18ce88e257a54e8f1c1aeb645453cb425ecd48769e",
+  "sandbox_backend": "modal",
+  "seed": 42,
+  "stage": "eval"
+}

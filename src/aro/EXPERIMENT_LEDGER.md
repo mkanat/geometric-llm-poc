@@ -577,3 +577,9 @@ The 23:49 UTC provider update included trailing costs and supersedes the initial
 The [chat diagnosis](../../configs/posttrain/SFT_V10_CHAT_DIAGNOSIS.md) found the one-bullet failure on all 128 cases at step 3,120 before the precision change. On 64 post hoc wording variants V5 passed 39 and V10 passed 18. The original gate stands.
 
 The [revised panel](../../configs/posttrain/SFT_CAPABILITY_EVAL.md) pairs chat, evidence and ranking cases and broadens math, Python and tool coverage. All 1,024 development reference answers passed and all 1,024 negative controls failed. The two SFT releases had zero exact user-turn matches. No checkpoint was scored on the new panel. Keep V5 configured and recompute controls for any new comparison. The [public plan](../../configs/posttrain/SFT_PUBLIC_EVAL.md) remains pending.
+
+### Matched capabilities_v2 development comparison (2026-12-29 01:45 UTC)
+
+The [development assessment](https://modal.com/apps/avatraxiom/main/ap-oBeZUJYycKcCuHBAYV2Amh) verified 1,152 cases per checkpoint. V10 scored 14.06% versus 8.85% for V5 on the primary metric. The paired gain was 5.21 points with a 95% interval from +2.60 to +7.81. The [full breakdown](../../configs/posttrain/SFT_CAPABILITY_RESULTS.md) shows gains in warehouse tools and broad Python, with lower ranking and Python tool results. Neither solved any of the 95 new math or 96 answerable grounding prompts. Both reproduced the earlier verdicts on all 33 unchanged math prompts. No promotion, locked evaluation or four-suite public generation followed. Keep V5 configured.
+
+The provider reported about $0.98 for this comparison. All 767 verifier sandboxes finished and the active container list was empty. The private attempt names are `cap2-v5-d01` and `cap2-v10-d01`. Replay scripts and aggregate receipts are under `tmp/sft10/dev2/`.

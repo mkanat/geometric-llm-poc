@@ -1,0 +1,12 @@
+{
+  "checkpoint": "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643",
+  "completed_unix": 1798508285.8478305,
+  "label": "v5",
+  "panel": "9b88ec0a49f5c37966bf6c925b264f59af01a56c9b26034fac5ffb957bc540c2",
+  "probe": "e97a7fcf75d472b5e335e64e1fcae5eaea17cd996a384ba5ad963a55f261513e",
+  "report": "b1fc83277b8b868cb885bd8e075b27a125cf07df76048e923defbe199b72897a",
+  "request_file_sha256": "65f0b53f1168d3f20ebabb0b0c02b7287cee02aaaf8a0bfe7f146189731fbfe0",
+  "retention": "3cea78720779842b13bd6f6e48d5c4ead43ed9dd30d40bdf05e69a2471068872",
+  "sandbox_calls": 386,
+  "sandbox_usd": 0.006958
+}

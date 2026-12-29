@@ -1,0 +1,278 @@
+{
+  "cap2-v10-d01": {
+    "chat": {
+      "both_passed": 0,
+      "either_passed": 2,
+      "heading_exact": 47,
+      "heading_required": 82,
+      "layout": 51,
+      "named_all_topics": 10,
+      "passed": 2,
+      "stopped": 128,
+      "total": 128
+    },
+    "chat/errands": {
+      "heading_exact": 6,
+      "heading_required": 8,
+      "layout": 9,
+      "passed": 0,
+      "stopped": 16,
+      "total": 16
+    },
+    "chat/original": {
+      "heading_exact": 32,
+      "heading_required": 41,
+      "layout": 33,
+      "named_all_topics": 2,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat/rephrased": {
+      "heading_exact": 15,
+      "heading_required": 41,
+      "layout": 18,
+      "named_all_topics": 8,
+      "passed": 2,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat/sequence": {
+      "heading_exact": 9,
+      "heading_required": 20,
+      "layout": 7,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/shortlist": {
+      "heading_exact": 9,
+      "heading_required": 14,
+      "layout": 14,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/status": {
+      "heading_exact": 19,
+      "heading_required": 32,
+      "layout": 14,
+      "named_all_topics": 10,
+      "passed": 2,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/titles": {
+      "heading_exact": 4,
+      "heading_required": 8,
+      "layout": 7,
+      "passed": 0,
+      "stopped": 16,
+      "total": 16
+    },
+    "chat_broad": {
+      "all_bindings_present": 0,
+      "both_passed": 0,
+      "either_passed": 0,
+      "heading_exact": 58,
+      "heading_required": 60,
+      "layout": 64,
+      "passed": 0,
+      "stopped": 128,
+      "total": 128,
+      "unchanged_answer": 29
+    },
+    "chat_broad/changed": {
+      "all_bindings_present": 0,
+      "heading_exact": 29,
+      "heading_required": 30,
+      "layout": 32,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat_broad/correction": {
+      "all_bindings_present": 0,
+      "heading_exact": 14,
+      "heading_required": 14,
+      "layout": 18,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/dispatch": {
+      "all_bindings_present": 0,
+      "heading_exact": 16,
+      "heading_required": 16,
+      "layout": 14,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/index": {
+      "all_bindings_present": 0,
+      "heading_exact": 14,
+      "heading_required": 16,
+      "layout": 10,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/original": {
+      "all_bindings_present": 0,
+      "heading_exact": 29,
+      "heading_required": 30,
+      "layout": 32,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat_broad/swap": {
+      "all_bindings_present": 0,
+      "heading_exact": 14,
+      "heading_required": 14,
+      "layout": 22,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    }
+  },
+  "cap2-v5-d01": {
+    "chat": {
+      "both_passed": 0,
+      "either_passed": 0,
+      "heading_exact": 51,
+      "heading_required": 82,
+      "layout": 36,
+      "named_all_topics": 13,
+      "passed": 0,
+      "stopped": 128,
+      "total": 128
+    },
+    "chat/errands": {
+      "heading_exact": 8,
+      "heading_required": 8,
+      "layout": 6,
+      "passed": 0,
+      "stopped": 16,
+      "total": 16
+    },
+    "chat/original": {
+      "heading_exact": 27,
+      "heading_required": 41,
+      "layout": 14,
+      "named_all_topics": 6,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat/rephrased": {
+      "heading_exact": 24,
+      "heading_required": 41,
+      "layout": 22,
+      "named_all_topics": 7,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat/sequence": {
+      "heading_exact": 11,
+      "heading_required": 20,
+      "layout": 7,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/shortlist": {
+      "heading_exact": 6,
+      "heading_required": 14,
+      "layout": 7,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/status": {
+      "heading_exact": 21,
+      "heading_required": 32,
+      "layout": 12,
+      "named_all_topics": 13,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat/titles": {
+      "heading_exact": 5,
+      "heading_required": 8,
+      "layout": 4,
+      "passed": 0,
+      "stopped": 16,
+      "total": 16
+    },
+    "chat_broad": {
+      "all_bindings_present": 0,
+      "both_passed": 0,
+      "either_passed": 0,
+      "heading_exact": 44,
+      "heading_required": 60,
+      "layout": 19,
+      "passed": 0,
+      "stopped": 128,
+      "total": 128,
+      "unchanged_answer": 35
+    },
+    "chat_broad/changed": {
+      "all_bindings_present": 0,
+      "heading_exact": 22,
+      "heading_required": 30,
+      "layout": 8,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat_broad/correction": {
+      "all_bindings_present": 0,
+      "heading_exact": 12,
+      "heading_required": 14,
+      "layout": 2,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/dispatch": {
+      "all_bindings_present": 0,
+      "heading_exact": 12,
+      "heading_required": 16,
+      "layout": 4,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/index": {
+      "all_bindings_present": 0,
+      "heading_exact": 6,
+      "heading_required": 16,
+      "layout": 9,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    },
+    "chat_broad/original": {
+      "all_bindings_present": 0,
+      "heading_exact": 22,
+      "heading_required": 30,
+      "layout": 11,
+      "passed": 0,
+      "stopped": 64,
+      "total": 64
+    },
+    "chat_broad/swap": {
+      "all_bindings_present": 0,
+      "heading_exact": 14,
+      "heading_required": 14,
+      "layout": 4,
+      "passed": 0,
+      "stopped": 32,
+      "total": 32
+    }
+  }
+}

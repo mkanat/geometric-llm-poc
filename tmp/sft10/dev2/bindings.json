@@ -1,0 +1,22 @@
+{
+  "v10": {
+    "all_together": 54,
+    "all_words_anywhere": 57,
+    "cases": 128,
+    "dispatch": 27,
+    "index": 20,
+    "one_pair_each_in_order": 6,
+    "some_together": 85,
+    "swap": 7
+  },
+  "v5": {
+    "all_together": 60,
+    "all_words_anywhere": 62,
+    "cases": 128,
+    "dispatch": 22,
+    "index": 18,
+    "one_pair_each_in_order": 0,
+    "some_together": 93,
+    "swap": 20
+  }
+}

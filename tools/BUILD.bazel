@@ -10,6 +10,16 @@ py_binary(
 )
 
 py_library(
+    name = "build_context_panel",
+    srcs = ["build_context_panel.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:scaling_corpus",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
     name = "build_developer_sft",
     srcs = ["build_developer_sft.py"],
     visibility = ["//tests:__pkg__"],
@@ -230,6 +240,7 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":basedpyright_cli",
+        ":build_context_panel",
         ":build_developer_sft",
         ":eval_developer_sft",
         ":modal_build_corpus",

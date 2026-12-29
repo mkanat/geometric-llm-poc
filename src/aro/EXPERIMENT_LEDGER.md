@@ -832,3 +832,40 @@ Reproduced the decision with 10,000 paired resamples and verified the strict FP3
 The [frozen v9 pilot](https://modal.com/apps/avatraxiom/main/ap-bJAIk1E5B7zu7ksKOtvnZG) passed the reward diversity check. V5 and both maintenance candidates each produced 67/128 groups with at least one pass and one failure. They had 285, 255 and 301 successes out of 512 respectively. Relative to V5, step 88 gained 29 successes in Python tool use and lost 16 in math. Every successful assisted review across the three pilots (17, 18 and 16 of 48) matched one of the suggested answers verbatim after trimming whitespace. The pilot therefore gives limited evidence of unaided transfer.
 
 Verified all 512 prefixes and masks, 336 deterministic scores and 69 tool calls. The largest first-batch replay ratio error was 0.000070. The worker took 185.5 s (ledger $0.2663). The files are in `aro-runs:/posttrain/aro717_c8_v5_maintenance_rl02_ff40b1cb/rl_pilot/`, report SHA-256 `ebd38072edad21e4cccfaf174822743bfe40631360d998cd369947b9d92614e3` and samples SHA-256 `37ebec14b8679fda5ab36a2668ef53d1a9448fc2e9a06cf0d3294b84d65eea61`. Modal reported $2.94 across the nine maintenance apps and $0.06 for the shared verifier sandbox in the two billing hours. All seven run ledgers had zero outstanding reservations and the container list was empty.
+
+## 717M base context feasibility (2026-12-29)
+
+**Use the same targets and preceding text for every model.** The earlier WikiText-103 reports score 32 tokens after a tokenizer-specific prefix. At 1,024 tokens, neither Qwen report shares a single exact target with CD2 at the same index across 58 rows. Dividing by bytes alone cannot repair that comparison. Keep [LFM2-700M](https://huggingface.co/LiquidAI/LFM2-700M) separate because its model card identifies the checkpoint as post-trained.
+
+The [panel builder](../../tools/build_context_panel.py) verifies all 50 pinned PG-19 validation books against the original B01 prefix IDs. The local excerpts end at 8,192 tokens. The full books support 50 matched targets through 8K, 45 through 16K and 29 through 32K. Of the 50 books, 41 have enough ARO tokens for the longest window. Qwen3's 32,768 input limit excludes 12 of these with the selected target positions. Keep the same 29 indices from `complete_indices` at each length when measuring the full curve. They contain 5,709 target bytes. This is an exploratory English book panel. The validation split is separate from the PG-19 training split. Cross-source duplication and public model training overlap remain unknown.
+
+Each book has one fixed continuation. Use Python character offsets in NFC-normalized text. Slice each context from its start to `target.start` and score from there to `stop`, with no added tokens, chat template or truncation. The builder checks round trips, target boundaries and input budgets. Contexts start at spaces near each nominal ARO length. At the 2K reference the complete input including the preceding continuation tokens fits in 2,043–2,048 positions. Longer points measure extrapolation. Compute BPB as total target NLL in nats divided by the total target UTF-8 bytes times ln(2). Pair by book and resample books together across lengths and models. The models differ in training data and budgets.
+
+### Reproduce the matching check
+
+Obtain `validation.parquet` from [the pinned split](https://huggingface.co/datasets/emozilla/pg19/blob/d2f3c93e25bc848bd62bec2aa27a6bec14f4faf4/data/validation-00000-of-00001-0f92e2337f79aeac.parquet), SHA-256 `81680529564d4ead1c0e3859509a62d86c7126c32afc95dce6bd98e729e491ef`. Use tokenizer.json from [Qwen3-0.6B-Base](https://huggingface.co/Qwen/Qwen3-0.6B-Base/tree/da87bfb608c14b7cf20ba1ce41287e8de496c0cd) and [Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/tree/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68). Set B01 to the local copy of `aro-data:/scaling_v5/sota_v5_21b/b01` and Q3 and Q35 to the two tokenizer directories. Run the conversion with PyArrow available, then use the project environment.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+import pyarrow.parquet as pq
+
+texts = pq.read_table("validation.parquet", columns=["text"])["text"].to_pylist()
+Path("books.json").write_bytes(json.dumps(texts, ensure_ascii=False, separators=(",", ":")).encode())
+PY
+PYTHONPATH=src .venv/bin/python tools/build_context_panel.py --books books.json \
+    --excerpts "$B01/eval/pg19_eval.json" --aro "$B01/tokenizer.json" \
+    --qwen3 "$Q3/tokenizer.json" --qwen35 "$Q35/tokenizer.json" --out panel.json
+sha256sum panel.json
+```
+
+The expected digest is `cec8d11787809fae67a49b2611821e32d033fa21fdcbfedd85176425c06f0776` with tokenizers 0.23.3. Compared the 424 contexts with the initial selection. Only the 2K reference changed.
+
+### Checkpoint and scoring checks
+
+- Verified the 717M CD2 pretrain checkpoint SHA-256 `c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200`. Both training and configured length are 2,048. The strict FP32 [tail scoring path](inference.py#L497) uses [tiled causal attention](layers.py#L389) and can score longer inputs without changing the model. The separate generation API checks capacity.
+- Verified both Qwen safetensors digests against the pinned repositories. Transformers 5.27.1 in FP32, SDPA, `use_kernels=False`, `use_cache=False`, text only. Use `Qwen3ForCausalLM` and `Qwen3_5ForConditionalGeneration`. Pass the joint IDs except the last token. Set `logits_to_keep` to the model's continuation length and sum negative log-softmax at the continuation IDs. For ARO use `score_long_context` with the same input length and target count, one sequence at a time.
+- Book 3 at the native reference has 7,743 context bytes and a 200-byte target with SHA-256 `892d89e8ea388ba8f7229471c5a7d2c812344c891ee874e2a536949a49a3b146`. The three systems in manifest order had 2,048 / 2,046 / 2,099 input positions and 60 / 58 / 60 labels. FP32 target NLL sums were 192.291918 / 158.215770 / 167.865945. These are single-example replay checks. No model ranking or inference about architectural quality.
+- The longest matched prefix on book 3 spans 132,011 bytes. The Qwen3 and Qwen3.5 CPU checks produced finite normalized distributions on 32,591 and 33,307 input positions respectively. The context before the first target accounts for 32,534 and 33,248 tokens. Both loaded without missing, extra or mismatched weights. The SHA-256 digests of the safetensors files are `cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba` and `c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c`.
+- Separately tested ARO with one intact B01 development document. Read `eval/dev.bin` (SHA-256 `d636bf1e2429250497aff9c368563ead23929ecd770682fd9eccd1a6574768d1`) as little-endian uint16 and split at EOD 0. Keep the longest span (34,661 tokens). Fix its final 32 targets. For each L in 2,048, 4,096, 8,192, 16,384 and 32,768 use `StaticInferenceSession.forward_tail_log_probs` on `ids[:, -L-32:-1]` with `n_tail=32`. All distributions were finite, with maximum absolute log normalizer below 0.000004 on FP64 readback. Mean total variation across the 32 predictions was 0.00387 between 16K and 32K. The 32K probe took 1,519 s on 12 CPU threads and peak process RSS reached 11.1 GiB. These checks demonstrate execution and sensitivity on one document. They do not establish gains from long context, GPU throughput or long-form generation quality. No paid runs.

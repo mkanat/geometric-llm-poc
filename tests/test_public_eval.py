@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 
 from aro.data.benchmark_registry import BENCHMARK_SPECS_BY_TASK, stable_json_sha256
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
+from tools.build_context_panel import checked_span
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -47,6 +48,25 @@ def _byte_level() -> Tokenizer:
     tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     return tok
+
+
+def test_matched_context_boundaries() -> None:
+    """A split may look valid to one tokenizer while another merges across it."""
+    plain = _byte_level()
+    plain.decoder = decoders.ByteLevel()
+    merged = Tokenizer(models.BPE(vocab={"t": 0, "h": 1, "th": 2}, merges=[("t", "h")]))
+    merged.decoder = decoders.Fuse()
+    span = checked_span((plain, merged), "th", 0)
+    assert span.utf8_bytes == 2
+    assert span.tokens == (2, 1)
+    assert checked_span((plain,), _CAFE, 4).utf8_bytes == 5
+    with pytest.raises(ValueError, match="boundary"):
+        _ = checked_span((plain, merged), "t", 0, "h")
+    with pytest.raises(ValueError, match="round trip"):
+        _ = checked_span((plain, merged), _CAFE, 0)
+    _ = plain.add_special_tokens(["<control>"])  # pyright: ignore[reportUnknownMemberType]
+    with pytest.raises(ValueError, match="round trip"):
+        _ = checked_span((plain,), "<control>", 0)
 
 
 @pytest.fixture(scope="module")

@@ -890,6 +890,7 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/train:posttrain_worker",
         "//src/aro/train:public_eval",
+        "//tools:build_context_panel",
         "@pypi//pytest",
         "@pypi//tokenizers",
         "@pypi//torch",

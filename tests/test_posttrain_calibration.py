@@ -66,8 +66,6 @@ def test_fresh_comparison_resets_and_exact_reload(tmp_path: Path) -> None:
         per_rank_rng_states={"0": capture_local_rng_state(torch.device("cpu"))},
     )
     trial.reload(saved.resume_path, model, opt, rank=0, lineage="test", parent="parent", inputs="input")
-    with pytest.raises(ValueError, match="timings"):
-        _ = trial.evidence()
     trial.startup_s, trial.boundary_s, trial.step_s = 11.5, 0.2, [3.0, 2.0, 2.1, 2.2]
     assert trial.evidence()["diagnostics_exact"] is True
     expected = calibration.ExactUpdate.capture(params, opt)

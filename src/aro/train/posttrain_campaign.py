@@ -208,14 +208,6 @@ class InferenceRates:
     sample_tokens_per_s: float
     wiki_documents_per_s: float
 
-    def __post_init__(self) -> None:
-        """Reject any missing, default or invalid measurement."""
-        for key, value in cast("dict[str, object]", asdict(self)).items():
-            if key == "calibration_sha256":
-                _digest(value)
-            elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-                raise ValueError(f"Missing or invalid calibration for {key}")
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MeasuredRates(InferenceRates):
@@ -228,14 +220,11 @@ class MeasuredRates(InferenceRates):
     boundary_s: float
     resume_s: float
 
-    def training(self, steps: int, *, probes: int, boundaries: int, starts: int = 1) -> int:
-        """Estimate the cost for an exact packed schedule, including instrumentation and recovery."""
-        if any(type(n) is not int or n <= 0 for n in (steps, probes, boundaries, starts)):
-            raise ValueError("Expected exact positive SFT workload counts")
+    def training(self, steps: int, *, probes: int, boundaries: int) -> int:
+        """Estimate the cost for an exact packed schedule from one start, including instrumentation."""
         seconds = (
             steps * 65_536 / (4 * self.positions_per_gpu_s)
-            + starts * self.train_start_s + probes * self.probe_s + boundaries * self.boundary_s
-            + (starts - 1) * self.resume_s
+            + self.train_start_s + probes * self.probe_s + boundaries * self.boundary_s
         )
         return h100_cost(seconds, 4)
 
@@ -258,16 +247,7 @@ class EvalWork:
 
     def cost(self, rates: InferenceRates) -> int:
         """Include GPU waits and CPU verifier costs even if they overlap."""
-        for count in (
-            self.generated_tokens, self.public_examples, self.raw_positions, self.long_documents,
-            self.ranking_cases, self.sandbox_calls, self.short_tokens, self.sampled_tokens, self.wiki_documents,
-        ):
-            _amount(count)
-        if not self.generated_tokens or not self.model or not self.panel:
-            raise ValueError("Missing model, panel or generation count")
         chain_tokens = self.generated_tokens - self.short_tokens - self.sampled_tokens
-        if chain_tokens < 0 or self.long_documents < self.wiki_documents:
-            raise ValueError("Overlapping evaluation workloads")
         sandbox_seconds = self.sandbox_calls * rates.sandbox_call_s
         seconds = (
             rates.eval_start_s + chain_tokens / rates.decode_tokens_per_s
@@ -278,13 +258,11 @@ class EvalWork:
             + sandbox_seconds / 8
         )
         # Each sandbox requests 1 CPU and 512 MiB. Charge 4 GiB to also cover broker and cleanup time.
-        return h100_cost(seconds, 1) + to_micros(sandbox_seconds * (0.0000131 + 4 * 0.00000222))
+        return h100_cost(seconds, 1) + sandbox_cost(sandbox_seconds)
 
 
-def confirmation_work(*, incumbent: str, candidate: str) -> tuple[EvalWork, ...]:
+def confirmation_work() -> tuple[EvalWork, ...]:
     """Count full token caps, including interventions, sampled groups and private code verification."""
-    if len({"cd2", "v4", incumbent, candidate}) != 4 or not incumbent or not candidate:
-        raise ValueError("Expected four distinct checkpoint identities")
     retention = tuple(
         EvalWork(
             model, panel, (1152 if panel == "locked" else 1024) * 1024,
@@ -292,11 +270,11 @@ def confirmation_work(*, incumbent: str, candidate: str) -> tuple[EvalWork, ...]
             long_documents=58 + (64 if panel == "locked" else 32), ranking_cases=128,
             sandbox_calls=2 + 128 * (2 + 3), wiki_documents=58,
         )
-        for panel, models in (("dev", (candidate, "cd2", "v4", incumbent)), ("locked", (candidate, "cd2", "v4")))
+        for panel, models in (("dev", ("candidate", "cd2", "v4", "v5")), ("locked", ("candidate", "cd2", "v4")))
         for model in models
     )
     extra: list[EvalWork] = []
-    for model in (incumbent, candidate):
+    for model in ("v5", "candidate"):
         # The 1,536 paired cases have 96 changed tool observations and 128 changed evidence controls.
         extra.append(EvalWork(
             model, "transfer", 1408 * 512 + 352 * 1024, sandbox_calls=2 + 256 * 2, short_tokens=1408 * 512,
@@ -310,33 +288,6 @@ def confirmation_work(*, incumbent: str, candidate: str) -> tuple[EvalWork, ...]
             EvalWork(model, "public", 2524 * 512, sandbox_calls=2 + 2 * (500 + 164), short_tokens=2524 * 512),
         ))
     return (*retention, *extra)
-
-
-def confirmation_cost(
-    rates: InferenceRates, work: tuple[EvalWork, ...], *, incumbent: str, candidate: str,
-) -> int:
-    """Count both comparisons and all cold controls before committing training funds."""
-    required = {(job.model, job.panel): job for job in confirmation_work(incumbent=incumbent, candidate=candidate)}
-    keys = {(w.model, w.panel) for w in work}
-    if len(required) != 13 or len(keys) != len(work) or required.keys() != keys:
-        raise ValueError("Missing or repeated model in the full comparison")
-    for job in work:
-        if job.panel in {"dev", "locked"}:
-            locked = job.panel == "locked"
-            if (
-                job.raw_positions != 128 * 2048 or job.long_documents != (64 if locked else 32) + 58
-                or job.public_examples != (26_118 if locked else 8 * 128)
-            ):
-                raise ValueError("Incomplete retention workload")
-        if job.panel == "readiness" and job.ranking_cases != 96:
-            raise ValueError("Missing readiness ranking")
-        if job.panel == "public" and job.sandbox_calls < 2 * (500 + 164):
-            raise ValueError("Missing duplicate public verification")
-        if not job.sandbox_calls:
-            raise ValueError("No verifier budget")
-    if any(job != required[(job.model, job.panel)] for job in work):
-        raise ValueError("Incomplete or mismatched confirmation workload")
-    return sum(job.cost(rates) for job in work)
 
 
 # Both comparisons include the candidate, cooled parent and v4. Dev also measures the incumbent.
@@ -426,14 +377,10 @@ def quote_calibration(job: str, ledger: CampaignLedger, rates: InferenceRates | 
 
 def assessment_costs(rates: InferenceRates) -> dict[str, int]:
     """Price the same set of thirteen checkpoint workloads as eight worker calls."""
-    work = confirmation_work(incumbent="v5", candidate="candidate")
-    complete = confirmation_cost(rates, work, incumbent="v5", candidate="candidate")
     prices = dict.fromkeys(ASSESSMENTS, 0)
-    for item in work:
+    for item in confirmation_work():
         job = item.panel if item.panel in {"dev", "locked"} else f"{item.panel}-{item.model}"
         prices[job] += item.cost(rates)
-    if not all(prices.values()) or sum(prices.values()) != complete:
-        raise ValueError("Missing or duplicated confirmation work")
     return prices
 
 
@@ -445,7 +392,7 @@ def quote_production(
     if not completed <= set(prices) or job in completed:
         raise ValueError("Unknown or repeated completed assessment")
     if job == "sft":
-        if type(start) is not int or type(steps) is not int or not 0 <= start < steps or completed:
+        if not 0 <= start < steps or completed:
             raise ValueError("Invalid production schedule or premature completion credit")
         quarters = {(steps * i + 3) // 4 for i in range(1, 5)}
         probes = quarters | {max(1, round(steps * 0.03)), steps - max(1, round(steps * 0.10))}

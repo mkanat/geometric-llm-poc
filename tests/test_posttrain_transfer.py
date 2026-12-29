@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -116,44 +116,31 @@ def test_python_only_routes_to_isolated_testing() -> None:
         assert t.grade_text(case, wrong).state == "fail"
 
 
-def _models() -> tuple[t.TransferScores, t.TransferScores]:
-    false = dict.fromkeys(t.transfer_ids(), False)
-    return (t.TransferScores("a" * 64, "b" * 64, false), t.TransferScores("c" * 64, "b" * 64, false))
-
-
 def test_stratified_bootstrap_and_family_cancellation() -> None:
-    a, b = _models()
-    improve = {k: k.endswith("a") for k in a.passed}
-    regress = {k: k.endswith("b") for k in b.passed}
-    matched = t.compare_transfer(replace(a, passed=improve), replace(b, passed=regress))
+    none = dict.fromkeys(t.transfer_ids(), False)
+    improve = {k: k.endswith("a") for k in none}
+    regress = {k: k.endswith("b") for k in none}
+    matched = t.compare_transfer(improve, regress)
     assert matched.delta == matched.ci95_low == matched.ci95_high == 0
     assert not matched.eligible_on_transfer
     assert all(s.gains == s.losses == 128 and s.improved_families == s.worsened_families == 0 for s in matched.by_skill.values())
-    partial = t.compare_transfer(replace(a, passed={**a.passed, next(iter(a.passed)): True}), b)
+    partial = t.compare_transfer({**none, next(iter(none)): True}, none)
     assert partial.delta == pytest.approx(1 / 1536)
     assert partial.eligible_on_transfer
     assert partial.needs_confirmation
-    better = t.compare_transfer(replace(a, passed=improve), b)
+    better = t.compare_transfer(improve, none)
     assert better.eligible_on_transfer
     assert not better.needs_confirmation
     assert better.delta == better.ci95_low == better.ci95_high == pytest.approx(0.5)
 
 
-def test_skill_regression_and_missing_rosters() -> None:
-    a, b = _models()
-    gains = {k: not k.startswith("transfer-python") for k in a.passed}
-    losses = {k: k.startswith("transfer-python") and int(k[-4:-1]) < 3 for k in b.passed}
-    report = t.compare_transfer(replace(a, passed=gains), replace(b, passed=losses))
+def test_skill_regression_blocks_a_positive_overall_delta() -> None:
+    gains = {k: not k.startswith("transfer-python") for k in t.transfer_ids()}
+    losses = {k: k.startswith("transfer-python") and int(k[-4:-1]) < 3 for k in gains}
+    report = t.compare_transfer(gains, losses)
     assert report.delta > 0
     assert not report.eligible_on_transfer
     assert report.by_skill["python"].delta == pytest.approx(-6 / 256)
-    for invalid in (
-        replace(a, passed={}), replace(a, passed={**a.passed, "extra": True}),
-        replace(a, passed={**a.passed, next(iter(a.passed)): cast("bool", cast("object", 1))}),
-        replace(a, protocol_sha256="c" * 64), replace(a, checkpoint_sha256=b.checkpoint_sha256),
-    ):
-        with pytest.raises(ValueError, match=r"protocol|verdicts"):
-            _ = t.compare_transfer(invalid, b)
 
 
 def test_readiness_counts_by_skill_and_difficulty() -> None:

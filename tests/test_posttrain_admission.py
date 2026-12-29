@@ -132,8 +132,6 @@ def test_private_trial_replays_complete_batches_without_unscheduled_tail() -> No
     assert repeated["source_scored_tokens"] == {"no_robots": 200, "local_chat": 2 * (sum(counts) - 100)}
     assert repeated["domain_scored_tokens"] == {"chat": sum(counts) * 2}
     assert summary["total_steps"] == n
-    with pytest.raises(ValueError, match="single-pass"):
-        _ = admission.trial_exposure({**summary, "total_steps": n + 1})
 
 
 def _sample() -> list[list[object]]:

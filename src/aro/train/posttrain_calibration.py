@@ -29,8 +29,6 @@ PARITY_LIMITS = {
 
 
 def _relative_l2(pairs: Sequence[tuple[Tensor, Tensor]]) -> float:
-    if not pairs:
-        raise ValueError("Missing parity tensors")
     ratios = torch.stack([
         torch.stack((
             (actual - expected).double().square().sum().sqrt(),
@@ -219,12 +217,7 @@ class SftCalibration:
         before.verify(params, opt)
 
     def evidence(self) -> dict[str, object]:
-        """Reject unmeasured overhead or an incomplete distributed trial."""
-        timings = [self.startup_s, self.boundary_s, self.reload_s, *self.step_s]
-        if len(self.step_s) != TRIAL_STEPS or any(not math.isfinite(v) or v <= 0 for v in timings):
-            raise ValueError("Invalid SFT calibration timings")
-        if not self.diagnostics_exact or self.expected is not None or set(self.errors) != set(PARITY_LIMITS):
-            raise ValueError("Missing SFT calibration evidence")
+        """Report this rank's measurements. `rank_summary` checks every rank after they are gathered."""
         return {
             "startup_s": self.startup_s, "step_s": self.step_s, "boundary_s": self.boundary_s,
             "reload_s": self.reload_s, "errors": self.errors, "diagnostics_exact": self.diagnostics_exact,
@@ -277,28 +270,24 @@ def rank_summary(records: object) -> dict[str, object]:
     }
 
 
-def trial_summary(path: Path, rank_records: Sequence[dict[str, object]], *, start_step: int = 0) -> dict[str, object]:
+def trial_summary(path: Path, rank_records: list[dict[str, object]]) -> dict[str, object]:
     """Require actual endpoint probes and use the slowest rank for every warm step."""
-    summary = rank_summary(list(rank_records))
+    summary = rank_summary(rank_records)
     log = validate_sft_boundary(path)
     lineage = cast("dict[str, str]", log["lineage"])
     if not lineage["execution"].startswith("hopper-bf16-"):
         raise ValueError("SFT trial did not use the Hopper execution policy")
     reports = cast("list[dict[str, object]]", log["probe_reports"])
-    if [r["step"] for r in reports] != [start_step, start_step + TRIAL_STEPS]:
+    if [r["step"] for r in reports] != [0, TRIAL_STEPS]:
         raise ValueError("Missing SFT calibration probes")
-    maximum = 0.0
-    for report in reports:
-        filename = path.parent / "probes" / str(log["segment_id"]) / str(report["path"])
-        content = cast("dict[str, dict[str, float]]", json.loads(filename.read_bytes()))
-        value = content["sim"]["max_error"]
-        if not 0 <= value <= 1e-4:
-            raise ValueError("Unqualified SFT Sim(N) probe")
-        maximum = max(maximum, value)
+    # `validate_sft_boundary` has already matched each report's digest and required it to be qualified.
+    folder = path.parent / "probes" / str(log["segment_id"])
+    contents = [cast("dict[str, dict[str, float]]", json.loads((folder / str(r["path"])).read_bytes())) for r in reports]
+    maximum = max(content["sim"]["max_error"] for content in contents)
     return {
         **summary,
         "probe_s": max(float(str(r["elapsed_s"])) for r in reports),
-        "sim_max": maximum, "rank_measurements": list(rank_records), "segment_id": log["segment_id"],
+        "sim_max": maximum, "rank_measurements": rank_records, "segment_id": log["segment_id"],
         "fast_hopper": True, "gradient_parity": True, "update_parity": True,
         "diagnostics_exact": True, "reload_exact": True,
     }

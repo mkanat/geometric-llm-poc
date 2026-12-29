@@ -3436,7 +3436,7 @@ def _calibrate_cd2_eval(  # noqa: PLR0913
         stop_deadline_unix=stop, timings=timings,
     ) is None:
         raise ValueError("Missing CD2 public retention timing")
-    result.update(price_public_work(timings, POSTTRAIN_PUBLIC_EVAL_TASKS))
+    result.update(price_public_work(timings))
     backend = _MeteredSandboxBackend(ModalSandboxBackend())
     qualify_sandbox_backend(backend)
     cold = backend.total_wall_s

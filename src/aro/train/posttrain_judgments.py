@@ -7,7 +7,11 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, cast
 
 from aro.data.benchmark_registry import stable_json_sha256
-from aro.data.scaling_corpus import load_verified_tokenizer, sha256_file
+from aro.data.scaling_corpus import (
+    load_verified_tokenizer,
+    sha256_file,
+    token_id_byte_table,
+)
 from aro.train import posttrain_transfer as grading
 from aro.train import posttrain_transfer_run as runner
 
@@ -67,7 +71,7 @@ def adjudicate(keys: set[str], votes: Votes) -> dict[str, bool]:
     return result
 
 
-def blind_item(task: Record, transcript: Record) -> Record:
+def blind_item(task: Mapping[str, object], transcript: Record) -> Record:
     """Reveal the actual prompt, earned observations, visible reply and grading criteria only."""
     turns = cast("list[Record]", transcript["turns"])
     if (
@@ -122,29 +126,24 @@ class Matched:
             raise ValueError("Expected a distinct pair on the same panel")
         tok = load_verified_tokenizer(directory / "tokenizer.json", expected_sha256=tok_sha)
         digest = runner.protocol_digest(directory)
-        panel = runner.load_panel(directory, tok)
-        tasks: dict[str, Record] = {}
-        with (directory / "panel/tasks.jsonl").open("rb") as rows:
-            for row in rows:
-                task = cast("Record", json.loads(row))
-                tasks[str(task["case_id"])] = task
+        table = token_id_byte_table(tok)
+        panel = runner.load_panel(directory, tok, table)
         pair = cls(digest, panel, {}, {}, {}, {})
         for arm in _ARMS:
             archive = archives[arm]
             body = pair.bodies[arm] = archive.read()
             pair.decisions[arm] = runner.replay_results(
-                tok, panel, body, digest=digest, checkpoint=archive.checkpoint, which=which,
+                tok, table, panel, body, digest=digest, checkpoint=archive.checkpoint, which=which,
             )
             pair.assignments[arm] = {}
             records = cast("dict[str, Record]", body["results"])
             for key, decision in pair.decisions[arm].items():
                 if decision is None:
-                    problem = blind_item(tasks[key.split("/")[0]], records[key])
+                    problem = blind_item(panel[key.split("/")[0]].task, records[key])
                     ref = stable_json_sha256(problem)
                     pair.assignments[arm][key] = ref
                     # Identical visible responses to the exact same task get identical treatment.
-                    if pair.items.setdefault(ref, problem) != problem:
-                        raise ValueError("Content judgment collision")
+                    pair.items[ref] = problem
         return pair
 
     def order(self, reader: str, conflict: set[str] | None = None) -> list[str]:
@@ -168,14 +167,10 @@ class Matched:
 
     def comparison(self, results: Mapping[str, Record]) -> grading.TransferComparison:
         """Compare the two matched sets of paired transfer outcomes."""
-        def scores(arm: str) -> grading.TransferScores:
-            body = self.bodies[arm]
-            if body["panel"] != "transfer":
-                raise ValueError("Readiness cannot qualify a candidate")
-            return grading.TransferScores(
-                str(body["checkpoint_sha256"]), self.digest, cast("dict[str, bool]", results[arm]["passed"]),
-            )
-        return grading.compare_transfer(scores("candidate"), scores("v5"))
+        if any(body["panel"] != "transfer" for body in self.bodies.values()):
+            raise ValueError("Readiness cannot qualify a candidate")
+        candidate, incumbent = (cast("dict[str, bool]", results[arm]["passed"]) for arm in ("candidate", "v5"))
+        return grading.compare_transfer(candidate, incumbent)
 
     def selection(self, votes: Votes, *, approval: str, dev: str, archives: Mapping[str, Archive]) -> Record:
         """Bind the actual paired estimate, uncertainty and individual evidence to one confirmation."""

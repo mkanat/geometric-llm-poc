@@ -77,14 +77,13 @@ def test_qualification_must_exercise_replay_and_preserve_all_probabilities(monke
 
 
 def test_price_retention_uses_full_suite_weights() -> None:
-    roster = tuple(public_case_counts())
-    times = dict.fromkeys(roster, 2.0)
-    result = price_public_work(times, roster)
+    times = dict.fromkeys(public_case_counts(), 2.0)
+    result = price_public_work(times)
     assert result["choice_examples_per_s"] == pytest.approx(64.0)
     assert result["wiki_documents_per_s"] == pytest.approx(29.0)
     times["hellaswag"] = 130.0
-    result = price_public_work(times, roster)
+    result = price_public_work(times)
     assert result["choice_examples_per_s"] == pytest.approx(26_118 / (26_118 / 64 + 10_042))
     del times["piqa"]
     with pytest.raises(ValueError, match="suite timing"):
-        _ = price_public_work(times, roster)
+        _ = price_public_work(times)

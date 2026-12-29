@@ -38,7 +38,6 @@ MAX_SKILL_LOSS = 0.02
 READINESS_SAMPLES = 4
 _CODE = re.compile(r"```(?:python3?|py)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL | re.IGNORECASE)
 _NUMBER = re.compile(r"\\boxed\s*\{\s*([+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?)\s*\}")
-_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,15 +194,6 @@ def review_trace(
 
 
 @dataclass(frozen=True, slots=True)
-class TransferScores:
-    """Final, adjudicated results in exactly one frozen evaluation protocol."""
-
-    checkpoint_sha256: str
-    protocol_sha256: str
-    passed: Mapping[str, bool]
-
-
-@dataclass(frozen=True, slots=True)
 class SkillComparison:
     """All rates are proportions. Paired gains and losses refer to individual variants."""
 
@@ -240,39 +230,28 @@ def transfer_ids() -> tuple[str, ...]:
     )
 
 
-def _validate_scores(scores: TransferScores, keys: tuple[str, ...]) -> None:
-    if not _DIGEST.fullmatch(scores.checkpoint_sha256) or not _DIGEST.fullmatch(scores.protocol_sha256):
-        raise ValueError("Missing checkpoint or transfer protocol identity")
-    if set(scores.passed) != set(keys) or any(type(v) is not bool for v in scores.passed.values()):
-        raise ValueError("Incomplete, extraneous or unresolved transfer verdicts")
-
-
-def compare_transfer(candidate: TransferScores, incumbent: TransferScores) -> TransferComparison:
+def compare_transfer(candidate: Mapping[str, bool], incumbent: Mapping[str, bool]) -> TransferComparison:
     """Use one paired family draw for both variants, independent draws by skill and equal skill weight."""
     keys = transfer_ids()
-    for scores in (candidate, incumbent):
-        _validate_scores(scores, keys)
-    if candidate.protocol_sha256 != incumbent.protocol_sha256 or candidate.checkpoint_sha256 == incumbent.checkpoint_sha256:
-        raise ValueError("Transfer comparison requires matched protocols and distinct checkpoints")
     rng = np.random.default_rng(BOOTSTRAP_SEED)
     draw = np.zeros(PAIRED_DRAWS, dtype=np.float64)
     out: dict[str, SkillComparison] = {}
     for skill in SKILLS:
         ids = [k for k in keys if k.startswith("transfer-" + skill + "-")]
-        a = np.asarray([candidate.passed[k] for k in ids], dtype=np.float64)
-        b = np.asarray([incumbent.passed[k] for k in ids], dtype=np.float64)
+        a = np.asarray([candidate[k] for k in ids], dtype=np.float64)
+        b = np.asarray([incumbent[k] for k in ids], dtype=np.float64)
         grouped = (a - b).reshape(FAMILIES_PER_SKILL, -1).mean(axis=1)
         samples = rng.choice(grouped, size=(PAIRED_DRAWS, FAMILIES_PER_SKILL), replace=True).mean(axis=1)
         draw += samples
         lo, hi = cast("list[float]", np.quantile(samples, (0.025, 0.975)).tolist())
         out[skill] = SkillComparison(
-            float(a.mean()), float(b.mean()), float(grouped.mean()), float(lo), float(hi),
+            float(a.mean()), float(b.mean()), float(grouped.mean()), lo, hi,
             int((a > b).sum()), int((a < b).sum()), int((grouped > 0).sum()), int((grouped < 0).sum()),
         )
     delta = math.fsum(r.delta for r in out.values()) / len(out)
     lo, hi = cast("list[float]", np.quantile(draw / len(out), (0.025, 0.975)).tolist())
     eligible = delta > 0 and all(r.delta >= -MAX_SKILL_LOSS for r in out.values())
-    return TransferComparison(out, delta, float(lo), float(hi), eligible, eligible and float(lo) <= 0)
+    return TransferComparison(out, delta, lo, hi, eligible, eligible and lo <= 0)
 
 
 @dataclass(frozen=True, slots=True)

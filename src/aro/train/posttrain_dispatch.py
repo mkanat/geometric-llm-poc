@@ -58,8 +58,7 @@ class Review:
         manifest, sha = verify_build_with_sha(directory, require_complete=True, verify_masks=True)
         approval = directory / "admission"
         key = sha256_file(approval / "approval.json")
-        receipt = _read(directory / "build_receipt.json")
-        identity = admission.release_identity(directory, manifest, sha, int(str(receipt["sft_scored_tokens_target"])))
+        identity = admission.release_identity(directory, manifest, sha)
         _ = admission.verify_approval(approval, identity, key)
         if sha256_file(approval / "tokenizer.json") != admission.TOK_SHA:
             raise ValueError("Missing matched B01 tokenizer for offline replay")

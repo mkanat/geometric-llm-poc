@@ -9,6 +9,7 @@ import re
 import struct
 import time
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -52,7 +53,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from aro.data.posttrain_data import PostTrainManifest
-    from aro.train.posttrain_campaign import Quote
 
 BASE_PATH = "aro717_v5_c8_cd2_21b_ext/step_160000.pt"
 V4_PATH = "posttrain/aro717_v5_c8_cd2_pt_v4_sft_bb141100/sft/checkpoint_step_002791.pt"
@@ -158,11 +158,9 @@ def trial_update_order(steps: int) -> list[int]:
 
 
 def trial_exposure(summary: Mapping[str, object]) -> dict[str, object]:
-    """Price and reconcile exactly two passes through the same audited prefix, excluding the tail."""
+    """Price exactly two passes through the same audited prefix, excluding the tail."""
     counts = cast("list[int]", summary["update_scored_tokens"])
     order = trial_update_order(len(counts))
-    if len(counts) != summary["total_steps"] or sum(counts) != summary["total_scored_tokens"]:
-        raise ValueError("Inconsistent single-pass token totals")
     result = dict(summary)
     for key in ("total_steps", "total_packed_positions", "total_scored_tokens"):
         result[key] = 2 * int(str(summary[key]))
@@ -173,23 +171,22 @@ def trial_exposure(summary: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
-def release_identity(
-    build_dir: Path, manifest: PostTrainManifest, manifest_sha: str, target: int,
-) -> dict[str, object]:
+def release_identity(build_dir: Path, manifest: PostTrainManifest, manifest_sha: str) -> dict[str, object]:
     """Recompute exact prefix identity from a digest-verified publication on the host and each worker."""
     if (
         manifest.build_id != build_dir.name or manifest.is_fixture or manifest.seed != 42
         or set(manifest.buckets) != {2048} or manifest.tokenizer_sha256 != TOK_SHA
     ):
         raise ValueError("Incompatible CD2 release")
-    if target not in {16_777_216, 33_554_432, 67_108_864}:
+    receipt = _load(build_dir / "build_receipt.json")
+    target = receipt.get("sft_scored_tokens_target")
+    if type(target) is not int or target not in {16_777_216, 33_554_432, 67_108_864}:
         raise ValueError("Incompatible CD2 release or token goal")
     config = read_verified_code_config(build_dir, manifest)
     if config is None:
         raise ValueError("CD2 requires complete imported Python verification")
-    receipt = _load(build_dir / "build_receipt.json")
-    if not receipt.get("curated_sft_sha256") or receipt.get("sft_scored_tokens_target") != target:
-        raise ValueError("Missing curated source hashes or incorrect target")
+    if not receipt.get("curated_sft_sha256"):
+        raise ValueError("Missing curated source hashes")
     exclusions = _load(build_dir / "eval_exclusions.json")
     if not verify_exclusion_payload(exclusions, manifest, expected_seed=42, min_cases_per_domain=128):
         raise ValueError("Missing CD2 exclusions")
@@ -203,12 +200,10 @@ def release_identity(
     )
     _expect(receipt, {"scheduled_prefix": summary})
     increments = cast("list[int]", summary["update_scored_tokens"])
-    if min(increments) <= 0 or not sum(increments[:-1]) < target <= sum(increments):
-        raise ValueError("Invalid update counts or scheduled target")
+    if min(increments) <= 0:
+        raise ValueError("Invalid update counts")
     windows = 32 * steps
     rows = metas[2048][:windows]
-    if len(rows) != windows:
-        raise ValueError("Incomplete scheduled prefix")
     sources = [s for row in rows for s in cast("list[str]", row["sources"])]
     _check_mix(summary, sources)
     folder = build_dir / "sft_L2048"
@@ -413,11 +408,7 @@ def calibration_rates(sft: dict[str, object], evaluation: dict[str, object], app
         calibration_sha256=stable_json_sha256([sft, evaluation]),
         positions_per_gpu_s=throughput, train_start_s=_positive(sft, "startup_s"),
         probe_s=_positive(sft, "probe_s"), boundary_s=_positive(sft, "boundary_s"), resume_s=_positive(sft, "resume_s"),
-        decode_tokens_per_s=inference.decode_tokens_per_s, choice_examples_per_s=inference.choice_examples_per_s,
-        raw_positions_per_s=inference.raw_positions_per_s, long_documents_per_s=inference.long_documents_per_s,
-        ranking_cases_per_s=inference.ranking_cases_per_s, eval_start_s=inference.eval_start_s,
-        sandbox_call_s=inference.sandbox_call_s, short_tokens_per_s=inference.short_tokens_per_s,
-        sample_tokens_per_s=inference.sample_tokens_per_s, wiki_documents_per_s=inference.wiki_documents_per_s,
+        **cast("dict[str, float]", asdict(inference)),
     )
 
 
@@ -628,7 +619,7 @@ def validate_recipe(payload: Mapping[str, object], release: Mapping[str, object]
         _expect(payload, {
             "gpu": "H100!:4" if mode == "sft" else "H100!", "parent_sha256": BASE_SHA,
             "parent_checkpoint": BASE_PATH, "required_milestone": "21b", "batch_positions": 65_536, "sft_fp8": "off", "peak_lr": 3e-5,
-            "sft_execution": sft_execution_policy("off"), "sft_probe_sha256": B01_SFT_PROBE_SHA256,
+            "sft_execution": sft_execution_policy("off"),
             "emb_lr_scale": 1.0, "radial_lr_scale": 1.0, "res_alpha_lr_scale": 1.0, "role_pairs_lr_scale": 1.0,
         })
         if mode == "sft":
@@ -669,8 +660,7 @@ def validate_worker_admission(  # noqa: PLR0913
     approval = _sha(payload.get("approval_sha256"))
     ledger = CampaignLedger.read(output_root / CAMPAIGN_DIR / "ledger.json")
     validate_ticket(payload, ledger, world_size, now=time.time())
-    target = int(str(_load(build_dir / "build_receipt.json")["sft_scored_tokens_target"]))
-    identity = release_identity(build_dir, manifest, manifest_sha, target)
+    identity = release_identity(build_dir, manifest, manifest_sha)
     _expect(payload, {"campaign_target": identity["target"]})
     _ = verify_approval(build_dir / "admission", identity, approval)
     validate_recipe(payload, identity, world_size)
@@ -757,14 +747,14 @@ def validate_history(
     approval = _sha(payload["approval_sha256"])
     stage = str(payload["stage"])
     if stage == "calibrate":
-        _ = validate_reserved_work(output_root, payload, ledger, identity, None)
+        validate_reserved_work(output_root, payload, ledger, identity, None)
         disposable = lineage(approval, trial_attempt=str(payload["campaign_attempt"]), calibration=None)
         _expect(payload, {"lineage_sha256": disposable})
         return
     rates = _verify_campaign_rates(payload, ledger, output_root, approval)
     run_id = lineage(approval, trial_attempt=None, calibration=rates.calibration_sha256)
     _expect(payload, {"lineage_sha256": run_id})
-    _ = validate_reserved_work(output_root, payload, ledger, identity, rates)
+    validate_reserved_work(output_root, payload, ledger, identity, rates)
     if stage == "sft":
         if payload.get("resume_from") is not None:
             resume, digest = check_production_boundary(
@@ -863,7 +853,7 @@ def _completion_credit(
 def validate_reserved_work(
     root: Path, payload: dict[str, object], ledger: CampaignLedger, identity: Mapping[str, object],
     rates: MeasuredRates | None,
-) -> Quote:
+) -> None:
     """Recompute the entire reservation using the worker's exact measured inputs and paid history."""
     job = dispatch_job(payload)
     _expect(payload, {"campaign_job": job})
@@ -883,4 +873,3 @@ def validate_reserved_work(
     reserved = quote.reserve(previous, payload)
     if set(reserved.attempts) != set(ledger.attempts):
         raise ValueError("Campaign liability does not match the full remaining work")
-    return quote

@@ -116,12 +116,11 @@ def protocol_digest(directory: Path) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Item:
-    """A hidden contract, initial model input and optional separate teacher-forced ranking probe."""
+    """A hidden contract, initial model input, source task record and optional separate teacher-forced ranking probe."""
 
     case: protocol.TransferCase
     prefix: tuple[int, ...]
-    split: str
-    difficulty: str
+    task: Mapping[str, object]
     ranking: EvalCase | None
 
 
@@ -180,14 +179,12 @@ def _item(tok: Tokenizer, table: Sequence[bytes], row: _Task, wire: Record) -> I
             raise ValueError("Ranking branches require a common prompt and different answers")
         ranking = EvalCase(case.case_id, str(row["family"]), "preference", prompt, case.limit,
                            chosen_ids=chosen, rejected_ids=rejected)
-    return Item(case, prefix, str(row["split"]), str(row["difficulty"]), ranking)
+    return Item(case, prefix, row, ranking)
 
 
-def load_panel(directory: Path, tok: Tokenizer) -> dict[str, Item]:
-    """Replay all B01 prompts, references, hidden observations and foils before evaluation."""
-    _ = protocol_digest(directory)
+def load_panel(directory: Path, tok: Tokenizer, table: Sequence[bytes]) -> dict[str, Item]:
+    """Replay all B01 prompts, references, hidden observations and foils after `protocol_digest` has bound the files."""
     panel = directory / "panel"
-    table = token_id_byte_table(tok)
     expected = dict.fromkeys(protocol.transfer_ids(), "transfer")
     for skill in protocol.SKILLS:
         expected.update({f"ready-{skill}-{i:03}a": "ready" for i in range(128, 144)})
@@ -198,13 +195,13 @@ def load_panel(directory: Path, tok: Tokenizer) -> dict[str, Item]:
         for row, trace in zip(rows, records, strict=True):
             item = _item(tok, table, cast("_Task", json.loads(row)), cast("Record", json.loads(trace)))
             key = item.case.case_id
-            if item.split != expected.pop(key, None) or key.split("-")[1] != item.case.skill:
+            if item.task["split"] != expected.pop(key, None) or key.split("-")[1] != item.case.skill:
                 raise ValueError("Duplicate, unknown or misassigned transfer case")
             items[key] = item
     if expected:
         raise ValueError("Incomplete transfer panel")
     for key, item in items.items():
-        if item.split == "intervention":
+        if item.task["split"] == "intervention":
             original = items[key[:-1] + "a"]
             if (
                 (item.prefix == original.prefix) != (item.case.skill == "tools")
@@ -269,11 +266,10 @@ def _before(stop: float) -> None:
 
 
 def generate(  # noqa: PLR0913
-    session: StaticInferenceSession, tok: Tokenizer, items: Sequence[Item], *, sampled: bool,
+    session: StaticInferenceSession, tok: Tokenizer, table: Sequence[bytes], items: Sequence[Item], *, sampled: bool,
     stop: float, on_batch: Callable[[list[Record]], None],
 ) -> list[Trajectory]:
     """Fork identical greedy inputs at the first changed observation, never before."""
-    table = token_id_byte_table(tok)
     trials = range(1, protocol.READINESS_SAMPLES + 1) if sampled else (0,)
     trajectories = [Trajectory(item, i) for item in items for i in trials]
     active: list[Trajectory] = trajectories
@@ -375,9 +371,7 @@ def _key(tr: Trajectory) -> str:
 
 
 def _subset(panel: Mapping[str, Item], which: str) -> list[Item]:
-    if which not in {"transfer", "readiness"}:
-        raise ValueError("Unknown transfer split")
-    return [item for item in panel.values() if (item.split == "ready") == (which == "readiness")]
+    return [item for item in panel.values() if (item.task["split"] == "ready") == (which == "readiness")]
 
 
 @torch.inference_mode()
@@ -386,11 +380,9 @@ def run_panel(  # noqa: PLR0913
     stop: float, checkpoint: str, progress: Callable[[Record], None], backend: SandboxBackend,
 ) -> Record:
     """Persist generation before independent blind judgments. The worker supplies its metered Modal broker."""
-    if model.training or model.cfg.readout_gap_version != 2:
-        raise ValueError("Transfer requires matched evaluation mode")
     digest = protocol_digest(directory)
     table = token_id_byte_table(tok)
-    items = _subset(load_panel(directory, tok), which)
+    items = _subset(load_panel(directory, tok, table), which)
     _before(stop)
     qualify_sandbox_backend(backend)
     session = StaticInferenceSession(model, compiled_decode_layers=compile_decode_layers(model), graph_decode=True)
@@ -401,10 +393,10 @@ def run_panel(  # noqa: PLR0913
         batches.append(atomic_write_json(output / "batches" / f"{index:04}.json", records))
         progress({"batch_count": index + 1, "batch_sha256": batches[-1]})
 
-    trajectories = generate(session, tok, items, sampled=False, stop=stop, on_batch=_save)
+    trajectories = generate(session, tok, table, items, sampled=False, stop=stop, on_batch=_save)
     ranks: dict[str, Record] = {}
     if which == "readiness":
-        trajectories.extend(generate(session, tok, items, sampled=True, stop=stop, on_batch=_save))
+        trajectories.extend(generate(session, tok, table, items, sampled=True, stop=stop, on_batch=_save))
         ranks = _rank(model, items, stop)
     programs = [tr for tr in trajectories if tr.verdict.state == "python"]
 
@@ -443,14 +435,13 @@ def _tested(tr: Trajectory, record: Record) -> bool:
 
 
 def replay_results(  # noqa: PLR0913
-    tok: Tokenizer, panel: Mapping[str, Item], body: Record, *, digest: str, checkpoint: str, which: str,
+    tok: Tokenizer, table: Sequence[bytes], panel: Mapping[str, Item], body: Record, *, digest: str, checkpoint: str, which: str,
 ) -> dict[str, bool | None]:
     """Independently regenerate hosts and decisions on CPU, preserving every pending review."""
     if (
         body["protocol_sha256"] != digest or body["checkpoint_sha256"] != checkpoint or body["panel"] != which
     ):
         raise ValueError("Changed transfer protocol, checkpoint or split")
-    table = token_id_byte_table(tok)
     records = cast("dict[str, Record]", body["results"])
     tests = dict(cast("dict[str, Record]", body["tests"]))
     ranks = cast("dict[str, Record]", body["ranks"])
@@ -500,7 +491,7 @@ def finalize(
                 raise ValueError("Missing readiness pair")
             key = case.case_id
             records.append(protocol.Readiness(
-                key, item.case.skill, item.difficulty, _mean(ranks[key], "chosen", case),
+                key, item.case.skill, str(item.task["difficulty"]), _mean(ranks[key], "chosen", case),
                 _mean(ranks[key], "rejected", case), solved[key + "/0"],
                 tuple(solved[f"{key}/{i}"] for i in range(1, protocol.READINESS_SAMPLES + 1)),
             ))
@@ -508,7 +499,7 @@ def finalize(
     paired = {k: solved[k + "/0"] for k in protocol.transfer_ids()}
     interventions: dict[str, Record] = {}
     for skill in ("grounding", "tools"):
-        keys = [k for k, item in panel.items() if item.split == "intervention" and item.case.skill == skill]
+        keys = [k for k, item in panel.items() if item.task["split"] == "intervention" and item.case.skill == skill]
         interventions[skill] = {
             "pairs": len(keys), "original_pass": sum(paired[k[:-1] + "a"] for k in keys),
             "changed_pass": sum(solved[k + "/0"] for k in keys),

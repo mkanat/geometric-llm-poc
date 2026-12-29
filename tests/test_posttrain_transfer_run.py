@@ -60,14 +60,14 @@ def _tools() -> list[run.Item]:
         run.Item(
             t.TransferCase(f"transfer-tools-000{side}", "tools", "exact", day, steps=(
                 t.ExpectedCall("next", {"a": 1}, {"day": day}),
-            )), (EOD_ID, 120), "transfer" if side == "a" else "intervention", "easy", None,
+            )), (EOD_ID, 120), {"split": "transfer" if side == "a" else "intervention"}, None,
         ) for side, day in zip("ac", ("Monday", "Thursday"), strict=True)
     ]
 
 
 def _generate(canned: _Canned, tok: Tokenizer, items: list[run.Item], *, sampled: bool = False) -> list[run.Trajectory]:
     return run.generate(
-        cast("StaticInferenceSession", cast("object", canned)), tok, items, sampled=sampled,
+        cast("StaticInferenceSession", cast("object", canned)), tok, token_id_byte_table(tok), items, sampled=sampled,
         stop=_STOP, on_batch=lambda _: None,
     )
 
@@ -93,7 +93,7 @@ def test_hidden_observations_and_replay(tok: Tokenizer) -> None:
 
     def replay() -> dict[str, bool | None]:
         panel = {i.case.case_id: i for i in items}
-        return run.replay_results(tok, panel, body, digest="p", checkpoint="c", which="transfer")
+        return run.replay_results(tok, table, panel, body, digest="p", checkpoint="c", which="transfer")
 
     assert set(replay()) == set(records)
     records["transfer-tools-000c/0"]["hosts"] = ()
@@ -112,7 +112,7 @@ def test_no_earned_host_or_reference_leak(tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="post-stop"):
         _ = _generate(_Canned([(33,)]), tok, _tools())
     with pytest.raises(TimeoutError):
-        _ = run.generate(Mock(), tok, _tools(), sampled=False, stop=0, on_batch=lambda _: None)
+        _ = run.generate(Mock(), tok, (), _tools(), sampled=False, stop=0, on_batch=lambda _: None)
 
 
 def test_sampled_streams_matched_and_separate(tok: Tokenizer) -> None:
@@ -129,7 +129,7 @@ def test_sampled_streams_matched_and_separate(tok: Tokenizer) -> None:
 
 def test_repeat_and_require_completion_on_program(tok: Tokenizer) -> None:
     case = t.TransferCase("x", "python", "python", "x", signature="x(a)", checks=("assert x(0) == 0",))
-    tr = run.Trajectory(run.Item(case, (EOD_ID,), "transfer", "easy", None), 0)
+    tr = run.Trajectory(run.Item(case, (EOD_ID,), {"split": "transfer"}, None), 0)
     tr.advance(tok, token_id_byte_table(tok), _answer(tok, "```python\ndef x(a):\n    return a\n```"))
     good = PythonScriptResult(ok=True, stdout="")
     bad = PythonScriptResult(ok=False, stdout="")

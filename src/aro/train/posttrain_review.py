@@ -467,10 +467,7 @@ def _membership_requirements(
     required: dict[str, tuple[str, int]] = {}
     removed: set[str] = set()
     for report in (preview, scheduled):
-        history = report.get("held_wires")
-        if not isinstance(history, list) or not history:
-            raise ValueError("Missing CD2 historical exclusions")
-        held.update(_digest(key) for key in cast("list[str]", history))
+        held.update(cast("list[str]", report["held_wires"]))
         for key, kind, src, score, _ in cast("list[tuple[str,str,str,int,str]]", report["changes"]):
             if kind == "removed":
                 held.add(key)

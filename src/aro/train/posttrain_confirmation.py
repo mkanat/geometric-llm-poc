@@ -293,7 +293,7 @@ def verify_confirmation(report: Mapping[str, object], population: Mapping[str, o
     if not report.get("confirmation") or not isinstance(report["confirmation"], dict):
         raise ValueError("Missing independent CD2 confirmation")
     evidence = cast("dict[str, object]", report["confirmation"])
-    frame = _records(evidence.get("frame"))
+    frame = cast("_Frame", evidence.get("frame"))
     draws = confirmation_draws(frame, str(report["phase"]))
     if (
         evidence.get("phase") != report["phase"]

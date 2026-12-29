@@ -21,6 +21,7 @@ from aro.data.posttrain_data import (
     scheduled_prefix_stats,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_eval_tasks import PANEL_SOURCES
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import posttrain_judgments as judgments
 from aro.train.posttrain_calibration import TRIAL_STEPS, rank_summary
@@ -94,6 +95,7 @@ def runtime_identity() -> str:
     """Bind the reviewed worker, optimizer, kernels, wire format and scoring implementations."""
     root = Path(__file__).parent.parent
     files = (
+        *PANEL_SOURCES,
         "geometry.py", "inference.py", "kernels.py", "layers.py", "nn_utils.py",
         "models/aro_lm.py", "models/checkpoint.py", "data/benchmark_registry.py", "data/ifeval_verifier.py",
         "data/chat_format.py", "data/posttrain_data.py", "data/posttrain_tasks.py",

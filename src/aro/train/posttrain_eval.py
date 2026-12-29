@@ -259,14 +259,14 @@ class PromotionReport:
 
 def is_tools_chain_ok(case: EvalCaseResult) -> bool:
     """Return True when a warehouse `tools` case completed its multi-turn tool chain without chain errors."""
-    if case.passed:
-        return True
+    if not case.valid_stop:
+        return False
     fr = case.failure_reason
     if fr is None:
         return True
     return not (
         fr in {"invalid_intermediate_tool_call", "expected_final_answer"}
-        or fr.startswith(("transition_sequence_mismatch", "bad_stop:"))
+        or fr.startswith(("invalid_intermediate_tool_call:", "transition_sequence_mismatch", "bad_stop:"))
     )
 
 
@@ -338,18 +338,23 @@ def _score_branch_sum_lp(
     return value
 
 
-def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.device) -> EvalCaseResult:
-    """Rank two complete continuations, including their stops, using the same prefix."""
+def _preference_branches(case: EvalCase) -> tuple[tuple[int, ...], tuple[int, ...]]:
     if case.chosen_ids is None or case.rejected_ids is None:
         raise ValueError("Preference case requires both branches")
-    if min(len(case.chosen_ids), len(case.rejected_ids)) <= len(case.prompt_ids):
+    if not case.prompt_ids or min(len(case.chosen_ids), len(case.rejected_ids)) <= len(case.prompt_ids):
         raise ValueError("Preference branch must extend non-empty prompt_ids")
     if any(ids[:len(case.prompt_ids)] != case.prompt_ids for ids in (case.chosen_ids, case.rejected_ids)):
         raise ValueError("Preference case has inconsistent prompts")
+    return case.chosen_ids, case.rejected_ids
+
+
+def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.device) -> EvalCaseResult:
+    """Rank two complete continuations, including their stops, using the same prefix."""
+    chosen, rejected = _preference_branches(case)
     prefix = len(case.prompt_ids)
-    c_lp = _score_branch_sum_lp(model, prefix, case.chosen_ids, dev)
-    r_lp = _score_branch_sum_lp(model, prefix, case.rejected_ids, dev)
-    passed = c_lp / (len(case.chosen_ids) - prefix) > r_lp / (len(case.rejected_ids) - prefix)
+    c_lp = _score_branch_sum_lp(model, prefix, chosen, dev)
+    r_lp = _score_branch_sum_lp(model, prefix, rejected, dev)
+    passed = c_lp / (len(chosen) - prefix) > r_lp / (len(rejected) - prefix)
     return EvalCaseResult(
         case_id=case.case_id,
         group_id=case.group_id,
@@ -357,7 +362,7 @@ def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.de
         passed=passed,
         score=1.0 if passed else 0.0,
         valid_stop=True,
-        output_tokens=len(case.chosen_ids) - len(case.prompt_ids),
+        output_tokens=len(chosen) - prefix,
         failure_reason=None if passed else "rejected_preferred",
         context_budget=case.context_budget,
         chosen_sum=c_lp,
@@ -673,18 +678,13 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
                 _ = model.train()
 
     results = [results_by_idx[i] for i in sorted(results_by_idx)]
-
-    by_domain: dict[str, list[EvalCaseResult]] = {}
-    for res in results:
-        by_domain.setdefault(res.domain, []).append(res)
-    domain_metrics = {dom: summarize_domain(dom, by_domain[dom]) for dom in sorted(by_domain)}
     return StageEvalReport(
         stage=stage,
         checkpoint_sha256=checkpoint_sha256,
         panel_id=panel.panel_id,
         panel_sha256=panel.sha256() if panel_sha256 is None else panel_sha256,
         panel_kind=panel.panel_kind,
-        domains=domain_metrics,
+        domains=_summarize_cases(results),
         cases=tuple(results),
         public_macro=public_macro,
         raw_bpb=raw_bpb if raw_targets > 0 else None,
@@ -748,19 +748,61 @@ def _bootstrap_group_arrays(
     )
 
 
+def _summarize_cases(results: Sequence[EvalCaseResult]) -> dict[str, DomainMetrics]:
+    by_domain: dict[str, list[EvalCaseResult]] = {}
+    for res in results:
+        by_domain.setdefault(res.domain, []).append(res)
+    return {dom: summarize_domain(dom, by_domain[dom]) for dom in sorted(by_domain)}
+
+
+def _validate_summaries(report: StageEvalReport) -> None:
+    if sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
+        raise ValueError("Evaluation roster disagrees with scored case count")
+    if report.domains != _summarize_cases(report.cases):
+        raise ValueError("Evaluation roster and domain summaries disagree")
+
+
 def _index_cases_strict(cases: Sequence[EvalCaseResult]) -> dict[str, EvalCaseResult]:
     out: dict[str, EvalCaseResult] = {}
     for c in cases:
         if c.case_id in out:
             raise ValueError(f"Duplicate case_id {c.case_id!r} in evaluation report")
+        if not 0 <= c.score <= 1 or c.passed != (c.score > 0) or (c.passed and c.failure_reason is not None):
+            raise ValueError(f"Invalid evaluation verdict on {c.case_id}")
+        if c.passed and not c.valid_stop:
+            raise ValueError(f"Case {c.case_id} passed without a valid stop")
+        if c.output_tokens < 0 or (c.valid_stop and not c.output_tokens):
+            raise ValueError(f"Invalid output token count on {c.case_id}")
         out[c.case_id] = c
     return out
+
+
+def _validate_case_output(case: EvalCase, row: EvalCaseResult) -> None:
+    if case.domain != "preference":
+        if row.output_tokens > case.max_new_tokens:
+            raise ValueError(f"Output exceeds generation budget on {case.case_id}")
+        if row.chosen_sum is not None or row.rejected_sum is not None:
+            raise ValueError(f"Unexpected ranking evidence on {case.case_id}")
+        return
+
+    chosen, rejected = _preference_branches(case)
+    n_chosen = len(chosen) - len(case.prompt_ids)
+    n_rejected = len(rejected) - len(case.prompt_ids)
+    if row.chosen_sum is None or row.rejected_sum is None or any(
+        not math.isfinite(lp) or lp > 0 for lp in (row.chosen_sum, row.rejected_sum)
+    ):
+        raise ValueError(f"Invalid preference log probability sums on {case.case_id}")
+    passed = row.chosen_sum / n_chosen > row.rejected_sum / n_rejected
+    if not row.valid_stop or row.output_tokens != n_chosen or row.passed != passed or row.score not in {0.0, 1.0}:
+        raise ValueError(f"Inconsistent preference result on {case.case_id}")
 
 
 def validate_eval_roster(panel: EvalPanel, report: StageEvalReport) -> None:
     """Require one result per case, with the original grouping."""
     if report.panel_id != panel.panel_id or report.panel_kind != panel.panel_kind:
         raise ValueError("Evaluation roster belongs to a different panel")
+    if report.panel_sha256 != panel.sha256() or report.contamination_hits != panel.contamination_hits:
+        raise ValueError("Evaluation roster disagrees with frozen panel digest or contamination count")
     expected = {c.case_id: c for c in panel.cases}
     if len(expected) != len(panel.cases):
         raise ValueError("Duplicate case_id in frozen evaluation panel")
@@ -769,31 +811,28 @@ def validate_eval_roster(panel: EvalPanel, report: StageEvalReport) -> None:
     extra = actual.keys() - expected.keys()
     if extra or (missing and not report.truncated_by_deadline):
         raise ValueError(f"Evaluation roster mismatch: {len(missing)} missing, {len(extra)} unexpected")
-    groups: dict[str, list[EvalCaseResult]] = {}
     for case in panel.cases:
         row = actual.get(case.case_id)
         if row is None:
             continue
         if (case.group_id, case.domain, case.context_budget) != (row.group_id, row.domain, row.context_budget):
             raise ValueError(f"Evaluation roster metadata mismatch on {case.case_id}")
-        groups.setdefault(case.domain, []).append(row)
-    if not report.truncated_by_deadline and report.domains != {
-        dom: summarize_domain(dom, rows) for dom, rows in groups.items()
-    }:
-        raise ValueError("Evaluation roster and domain summaries disagree")
+        _validate_case_output(case, row)
+    _validate_summaries(report)
 
 
 def _pair_cases_by_cell(
     parent: StageEvalReport,
     child: StageEvalReport,
 ) -> dict[str, _GroupArrays]:
+    if parent.panel_kind != child.panel_kind or parent.panel_id != child.panel_id:
+        raise ValueError("Mismatched evaluation panel kind or ID")
     p_map = _index_cases_strict(parent.cases)
     c_map = _index_cases_strict(child.cases)
     if p_map.keys() != c_map.keys():
         raise ValueError("Parent and child scored different case subsets")
-    for report in (parent, child):
-        if not report.truncated_by_deadline and sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
-            raise ValueError("Evaluation roster disagrees with scored case count")
+    _validate_summaries(parent)
+    _validate_summaries(child)
     shared_ids = sorted(p_map)
 
     p_by_cell: dict[str, dict[str, list[float]]] = {}
@@ -1000,8 +1039,6 @@ def _check_preference_generations(report: StageEvalReport, reasons: list[str]) -
     generations = [c for c in report.cases if c.domain == "preference_generation"]
     if len(generations) != len(ranks) or {c.group_id for c in generations} != ranks:
         reasons.append("preference promotion requires a generation for every ranked prompt")
-    if any(c.passed and not c.valid_stop for c in generations):
-        reasons.append("preference generation passed without a valid stop")
 
 
 def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
@@ -1040,8 +1077,6 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         _check_preference_generations(parent, reasons)
         _check_preference_generations(child, reasons)
     if child.panel_kind == "locked":
-        if set(parent.domains.keys()) != set(child.domains.keys()):
-            reasons.append("locked promotion has mismatched evaluated domains between parent and child")
         if parent.raw_scored_targets < 131_072:
             reasons.append(f"locked parent raw_scored_targets {parent.raw_scored_targets} < required 131072")
         if child.raw_scored_targets < 131_072:

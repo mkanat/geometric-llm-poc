@@ -85,6 +85,7 @@ from aro.data.posttrain_data import (
     verify_build_with_sha,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_eval_tasks import panel_exclusions
 from aro.data.posttrain_preferences import (
     HARD_MIX,
     TARGETED_SOURCE_COUNTS,
@@ -1464,6 +1465,8 @@ def build_frozen_eval_exclusions(  # noqa: PLR0914
     """Freeze complete dev & locked evaluation panels (4-to-8 call tool worlds + all grounding budgets/variants)."""
     fps: set[str] = set()
     has_long = any(b >= 4096 for b in grounded_budgets)
+    # Keep historical benchmarks out of future training releases too.
+    fps.update(panel_exclusions(tok, seed=seed, count=cases_per_domain, include_long=has_long))
     panels: tuple[tuple[Literal["dev", "locked"], int], ...] = (
         ("dev", _DEV_EVAL_SEED_OFFSET),
         ("locked", _LOCKED_EVAL_SEED_OFFSET),

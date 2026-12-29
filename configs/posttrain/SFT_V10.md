@@ -6,6 +6,8 @@ score from 89.32% to 93.23%. It missed the chat gate.** V5 remains the
 checkpoint for research. No preference training, RL, locked comparison
 or public release evaluation followed this trial.
 
+See the [chat diagnosis](SFT_V10_CHAT_DIAGNOSIS.md), [revised capability tests](SFT_CAPABILITY_EVAL.md) and [public evaluation plan](SFT_PUBLIC_EVAL.md).
+
 The model started from cooled CD2 at pretraining step 160,000. The first
 3,120 updates used strict FP32. The user stopped training over cost, then
 authorized finishing on the optimized Hopper path after a cheap pilot.

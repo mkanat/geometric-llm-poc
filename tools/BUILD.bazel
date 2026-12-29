@@ -36,6 +36,7 @@ py_library(
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_eval_tasks",
         "//src/aro/data:posttrain_preferences",
         "//src/aro/data:posttrain_quality",
         "//src/aro/data:posttrain_sources",

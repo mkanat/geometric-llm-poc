@@ -55,6 +55,7 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
+        "//src/aro/data:posttrain_eval_tasks",
         ":posttrain_calibration",
         ":posttrain_campaign",
         ":posttrain_config",
@@ -307,6 +308,7 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
+        "//src/aro/data:posttrain_eval_tasks",
         ":posttrain_eval",
         ":public_eval",
         "//src/aro/data:benchmark_registry",
@@ -457,6 +459,9 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
+        "//src/aro/data:posttrain_chat_eval",
+        "//src/aro/data:posttrain_eval_tasks",
+        "//src/aro/data:posttrain_ranking_eval",
         ":distributed",
         ":distributed_worker",
         ":modal_train",

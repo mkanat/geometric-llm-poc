@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 
 from aro.data.benchmark_registry import benchmark_registry_sha256, stable_json_sha256
 from aro.data.chat_format import EOD_ID
+from aro.data.posttrain_eval_tasks import PANEL_SOURCES
 from aro.data.scaling_corpus import (
     atomic_write_json,
     sha256_file,
@@ -47,6 +48,7 @@ _PUBLIC = {
 }
 _WIKI_LENGTHS = (128, 256, 512, 1024)
 _EVAL_SOURCES = (
+    *PANEL_SOURCES,
     "train/posttrain_worker.py", "train/posttrain_eval.py", "train/posttrain_retention.py",
     "train/posttrain_rollouts.py", "train/posttrain_sandbox.py", "train/posttrain_rewards.py",
     "train/public_eval.py", "data/chat_format.py", "data/posttrain_tasks.py", "data/scaling_corpus.py",

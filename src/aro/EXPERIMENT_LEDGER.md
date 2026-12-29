@@ -571,3 +571,9 @@ The [one-checkpoint development evaluation](https://modal.com/apps/avatraxiom/ma
 All 128 status notes used the correct heading and one bullet where two were required. They are variants of a single template. Rescoring all 256 chat transcripts matched the formal verdicts. V10 passed 51/62 broader bullet tasks, compared with 53/62 for v5. Preserve the fixed result. V5 remains configured for preference training. No locked evaluation, release, preference training or RL followed.
 
 The 23:49 UTC provider update included trailing costs and supersedes the initial training estimate. Before the stop $74.94, transition checks $1.19, remaining training $4.09, development $0.51 including 386 finished verifier sandboxes. Total $80.73, of which $5.79 followed the stop. Conservative bounds were $85.91 total and $6.86 after the stop. The final Modal container list was empty. Local recovery branch `recovery/aro-sft-v10-trained` at `4dffa26f` reproduced the 4,260-step audit, verified inference reload and training cost reconciliation. The matched scoring evidence is preserved separately on `recovery/aro-sft-v10-final`.
+
+### SFT evaluation audit (2026-12-29)
+
+The [chat diagnosis](../../configs/posttrain/SFT_V10_CHAT_DIAGNOSIS.md) found the one-bullet failure on all 128 cases at step 3,120 before the precision change. On 64 post hoc wording variants V5 passed 39 and V10 passed 18. The original gate stands.
+
+The [revised panel](../../configs/posttrain/SFT_CAPABILITY_EVAL.md) pairs chat, evidence and ranking cases and broadens math, Python and tool coverage. All 1,024 development reference answers passed and all 1,024 negative controls failed. The two SFT releases had zero exact user-turn matches. No checkpoint was scored on the new panel. Keep V5 configured and recompute controls for any new comparison. The [public plan](../../configs/posttrain/SFT_PUBLIC_EVAL.md) remains pending.

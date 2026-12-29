@@ -1,0 +1,128 @@
+{
+  "domains": {
+    "chat": {
+      "cases": 128,
+      "digit_folded": 1,
+      "duplicates_pass": 128,
+      "groups": 128,
+      "unique": 128
+    },
+    "chat_broad": {
+      "canonical": 128,
+      "cases": 128,
+      "controls": {
+        "negated_owner_pass": 128,
+        "valid_alternate_rejected": 27,
+        "valid_alternate_selection": 27
+      },
+      "digit_folded": 128,
+      "family": {
+        "dev_bare_numbered": 40,
+        "dev_header_star_bullets": 31,
+        "dev_kv_bare_subject_owner": 26,
+        "dev_multiturn_dash_to_star": 31
+      },
+      "groups": 128,
+      "unique": 128
+    },
+    "code": {
+      "canonical": 128,
+      "cases": 128,
+      "digit_folded": 23,
+      "groups": 128,
+      "unique": 128
+    },
+    "code_broad": {
+      "canonical": 128,
+      "cases": 128,
+      "category": {
+        "boundary_loops": 19,
+        "debugging": 22,
+        "dicts": 18,
+        "multi_function": 1,
+        "sliding_window": 21,
+        "sorting_dedup": 23,
+        "strings": 24
+      },
+      "digit_folded": 54,
+      "groups": 128,
+      "unique": 128
+    },
+    "grounding": {
+      "canonical": 64,
+      "cases": 128,
+      "digit_folded": 96,
+      "groups": 64,
+      "groups_answer_change": 64,
+      "questions": 1,
+      "unique": 128,
+      "variant": {
+        "missing": 32,
+        "normal": 32,
+        "reordered": 32,
+        "swapped": 32
+      }
+    },
+    "math": {
+      "answer_format": {
+        "integer": 85,
+        "reduced_rational": 43
+      },
+      "canonical": 128,
+      "cases": 128,
+      "digit_folded": 6,
+      "groups": 128,
+      "level": {
+        "1": 43,
+        "2": 43,
+        "3": 42
+      },
+      "unique": 128
+    },
+    "preference": {
+      "always_python": 128,
+      "cases": 128,
+      "digit_folded": 25,
+      "groups": 128,
+      "matches_code_prompt": 1,
+      "unique": 128
+    },
+    "python_tool": {
+      "answer_format": {
+        "integer": 128
+      },
+      "canonical": 128,
+      "cases": 128,
+      "digit_folded": 58,
+      "family": {
+        "arith_combo": 25,
+        "debug_snippet_py": 23,
+        "grounded_records_py": 18,
+        "prime_divisors": 15,
+        "string_transform": 15,
+        "structured_records_py": 9,
+        "table_stats": 12,
+        "word_problem_py": 11
+      },
+      "groups": 128,
+      "has_debug_turn": {
+        "False": 91,
+        "True": 37
+      },
+      "unique": 128
+    },
+    "tools": {
+      "absolutebudgetgap": 10,
+      "canonical": 128,
+      "cases": 128,
+      "digit_folded": 1,
+      "groups": 128,
+      "lengths": {
+        "4": 128
+      },
+      "quote_only": 0,
+      "unique": 128
+    }
+  },
+  "panel": "15ded07969abf26160d5c390f13559f1a50fc1f30dda951a8695b192682ca98f"
+}

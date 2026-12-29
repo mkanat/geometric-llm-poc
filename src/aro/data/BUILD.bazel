@@ -60,6 +60,33 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_chat_eval",
+    srcs = ["posttrain_chat_eval.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":posttrain_tasks",
+    ],
+)
+
+py_library(
+    name = "posttrain_code_eval",
+    srcs = ["posttrain_code_eval.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":chat_format",
+        ":posttrain_contract_probes",
+        ":posttrain_python_probes",
+        ":posttrain_tasks",
+    ],
+)
+
+py_library(
     name = "posttrain_contract_probes",
     srcs = ["posttrain_contract_probes.py"],
     imports = ["../.."],
@@ -82,6 +109,27 @@ py_library(
         "@pypi//numpy",
         "@pypi//tokenizers",
         "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_eval_tasks",
+    srcs = ["posttrain_eval_tasks.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_chat_eval",
+        ":posttrain_code_eval",
+        ":posttrain_data",
+        ":posttrain_quant_eval",
+        ":posttrain_ranking_eval",
+        ":posttrain_tasks",
+        ":posttrain_tool_eval",
+        "@pypi//tokenizers",
     ],
 )
 
@@ -135,6 +183,28 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_quant_eval",
+    srcs = ["posttrain_quant_eval.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":chat_format",
+        ":posttrain_tasks",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "posttrain_ranking_eval",
+    srcs = ["posttrain_ranking_eval.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+)
+
+py_library(
     name = "posttrain_sources",
     srcs = ["posttrain_sources.py"],
     imports = ["../.."],
@@ -162,6 +232,17 @@ py_library(
     deps = [
         ":chat_format",
         ":ifeval_verifier",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "posttrain_tool_eval",
+    srcs = ["posttrain_tool_eval.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":posttrain_tasks",
         "@pypi//tokenizers",
     ],
 )
@@ -260,14 +341,20 @@ pyright_test(
         ":data",
         ":ifeval_verifier",
         ":local_tool_fixtures",
+        ":posttrain_chat_eval",
+        ":posttrain_code_eval",
         ":posttrain_contract_probes",
         ":posttrain_data",
+        ":posttrain_eval_tasks",
         ":posttrain_preferences",
         ":posttrain_python_checks",
         ":posttrain_python_probes",
         ":posttrain_quality",
+        ":posttrain_quant_eval",
+        ":posttrain_ranking_eval",
         ":posttrain_sources",
         ":posttrain_tasks",
+        ":posttrain_tool_eval",
         ":scaling_corpus",
         ":sota_corpus",
         ":v5_packer",

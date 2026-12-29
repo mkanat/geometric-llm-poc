@@ -9023,6 +9023,7 @@ def make_broad_code(
     *,
     split: TaskSplit = "train",
     family: int | None = None,
+    eval_v2: bool = False,
 ) -> Task:  # noqa: PLR0914
     """Generate a diverse split-partitioned Python coding task across 8 categories (18 families) with unit tests."""
     if family is not None and not 0 <= family < 18:
@@ -9042,7 +9043,8 @@ def make_broad_code(
         p1 = rng.randint(0, 9999)
         p2 = rng.randint(0, 9999)
         category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(
-            fam, p1, p2, rng, expanded=expanded
+            # The original 12..17 have too few distinct prompts to fill both held-out splits.
+            fam, p1, p2, rng, expanded=expanded or (eval_v2 and fam >= 12), train_simple=eval_v2
         )
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"broad_code:{category}:{fn_name}:{p_digest}"
@@ -9051,7 +9053,7 @@ def make_broad_code(
     else:  # pragma: no cover - unreachable with 512 draws
         raise RuntimeError(f"Failed to generate broad Python code task for split={split!r}, seed={seed}")
 
-    if split == "train" and fam in _BROAD_CLARIFICATIONS:
+    if (split == "train" or eval_v2) and fam in _BROAD_CLARIFICATIONS:
         # Preserve the pre-clarification split key and the frozen evaluation prompts.
         question, fence, code = prompt.partition("\n\n```python")
         prompt = f"{question} {_BROAD_CLARIFICATIONS[fam]}{fence}{code}"

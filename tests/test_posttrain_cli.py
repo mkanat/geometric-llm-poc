@@ -25,11 +25,14 @@ from aro.data.posttrain_data import (
     PostTrainManifest,
     PostTrainRow,
     build_receipt_digest,
+    matches_exclusion_fingerprints,
+    normalize_fingerprint,
     read_verified_code_config,
     resolve_steps_for_scored_target,
     verify_build,
 )
 from aro.data.posttrain_preferences import TARGETED_SOURCE_COUNTS
+from aro.data.posttrain_ranking_eval import make_ranking_eval
 from aro.data.posttrain_tasks import (
     make_tool_world,
     make_tool_world_reference_conversation,
@@ -2181,6 +2184,35 @@ def test_frozen_exclusions_cover_the_locked_eval_panel(tmp_path: Path) -> None:
     assert len(lk_math) == 128
     assert len({str(t.private_key["canonical_key"]) for t in lk_math}) == 128
     assert sum(1 for t in lk_math if task_prompt_fingerprint(t) in frozen_128) == 128
+
+
+@pytest.mark.parametrize("width", [2048, 8192])
+def test_exclusions_cover_the_actual_evaluation_requests(tmp_path: Path, width: int) -> None:
+    tok = load_verified_tokenizer(_write_tiny_tokenizer(tmp_path / "tok_pt.json"))
+    budgets = (256, 4096, 7168) if width >= 8192 else (256,)
+    n = 16
+    excluded = build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=n, grounded_budgets=budgets)
+    splits: tuple[Literal["dev", "locked"], ...] = ("dev", "locked")
+    for split in splits:
+        panel, tasks, _, _ = build_eval_panel_and_tasks(
+            tok, panel_id=split, panel_kind=split, cases_per_domain=n, seed=42,
+            max_new_tokens=1024, model_max_seq_len=width,
+        )
+        assert len(panel.cases) == len(tasks) + n
+        assert all(task_prompt_fingerprint(t) in excluded for t in tasks.values())
+        for task in tasks.values():
+            users = [turn.content for turn in task.prompt_turns if turn.role == "user"]
+            assert normalize_fingerprint("\n".join(users)) in excluded
+            for user in users:
+                turn_fp = normalize_fingerprint(user)
+                assert turn_fp in excluded
+                if len(users) > 1:
+                    conv = ChatConversation((*task.prompt_turns, ChatTurn("assistant", "done")))
+                    assert matches_exclusion_fingerprints(
+                        conv, normalize_fingerprint("\n".join(users)), frozenset({turn_fp}),
+                    )
+        for i in range(n):
+            assert normalize_fingerprint(make_ranking_eval(42, i, split=split).prompt) in excluded
 
 
 def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path) -> None:

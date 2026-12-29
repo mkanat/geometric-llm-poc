@@ -21,6 +21,7 @@ from aro.train.posttrain_eval import (
     VerificationVerdict,
     evaluate_stage,
     promotion_report,
+    summarize_domain,
     validate_eval_roster,
 )
 
@@ -245,6 +246,11 @@ def _make_report(  # noqa: PLR0913
     )
 
 
+def _with_cases(report: StageEvalReport, cases: Sequence[EvalCaseResult]) -> StageEvalReport:
+    domains = {dom: summarize_domain(dom, [c for c in cases if c.domain == dom]) for dom in report.domains}
+    return replace(report, cases=tuple(cases), domains=domains)
+
+
 def _full_sft_scores(n: int = 256, default: float = 1.0) -> dict[str, list[float]]:
     return {dom: [default] * n for dom in _SFT_DOMAINS}
 
@@ -442,6 +448,31 @@ def test_bootstrap_resamples_whole_groups() -> None:
     assert delta.ci95_high == pytest.approx(1.0)
 
 
+def test_sft_bootstrap_keeps_ranking_reversals_and_grounding_twins_together() -> None:
+    parent, child = _passing_sft_pair(panel_kind="dev", n=8)
+
+    def paired(report: StageEvalReport, winner: int) -> StageEvalReport:
+        cases: list[EvalCaseResult] = []
+        for i, row in enumerate(report.cases):
+            if row.domain in {"preference", "grounding"}:
+                passed = i % 2 == winner
+                cases.append(replace(row, passed=passed, score=float(passed)))
+            else:
+                cases.append(row)
+        return _with_cases(report, cases)
+
+    paired_parent = paired(parent, 0)
+    paired_child = paired(child, 1)
+    result = _dev("sft", paired_parent, paired_child)
+    for domain in ("preference", "grounding"):
+        delta = result.domain_deltas[domain]
+        assert (delta.n_cases, delta.n_groups) == (8, 4)
+        assert (delta.delta, delta.ci95_low, delta.ci95_high) == pytest.approx((0, 0, 0))
+    assert (result.primary_delta.n_cases, result.primary_delta.n_groups) == (22, 12)
+    shuffled = replace(paired_child, cases=paired_child.cases[::-1])
+    assert _dev("sft", paired_parent, shuffled) == result
+
+
 def test_locked_sft_promotion_requires_every_quota() -> None:
     parent, base_child = _passing_sft_pair(panel_kind="locked")
     child = replace(base_child, public_macro=0.595, raw_bpb=0.91)
@@ -535,6 +566,8 @@ def test_locked_long_extension_promotion_requires_every_quota() -> None:
     assert promo.confirmed_claim is True
 
     extra_domain = {**child.domains, "chat": DomainMetrics("chat", 0, 0, 0.0, 0.0, 0.0, 0.0)}
+    with pytest.raises(ValueError, match="domain summaries disagree"):
+        _ = _locked("long_extension", parent, replace(child, domains=extra_domain))
     for bad_parent, bad_child, reason in (
         (replace(parent, raw_scored_targets=1000), child, "parent raw_scored_targets 1000"),
         (
@@ -542,7 +575,6 @@ def test_locked_long_extension_promotion_requires_every_quota() -> None:
             replace(child, long_context_doc_count=16),
             "matched long windows on parent (16) and child (16)",
         ),
-        (parent, replace(child, domains=extra_domain), "mismatched evaluated domains"),
         (
             *_passing_long_ext_pair(panel_kind="locked", n_short=32, n_long=32),
             "'grounding' independent groups 32",
@@ -567,9 +599,9 @@ def test_short_grounding_gain_does_not_excuse_flat_long_grounding() -> None:
 def test_long_grounding_gain_does_not_conceal_short_grounding_regression() -> None:
     parent, child = _passing_long_ext_pair(panel_kind="dev", n_short=64, n_long=64)
     assert _dev("long_extension", parent, child).promote is True
-    regressed = replace(
+    regressed = _with_cases(
         child,
-        cases=tuple(
+        tuple(
             replace(c, passed=False, score=0.0) if c.context_budget == 256 and idx < 16 else c
             for idx, c in enumerate(child.cases)
         ),
@@ -642,6 +674,10 @@ def test_promotion_rejects_incomparable_reports() -> None:
         _ = promotion_report("sft", parent, child, reference_report=parent, n_resamples=10)
     with pytest.raises(ValueError, match="different case subsets"):
         _ = _dev("sft", parent, replace(child, cases=child.cases[1:]), parent)
+    with pytest.raises(ValueError, match="panel kind or ID"):
+        _ = _dev("sft", replace(parent, panel_kind="locked"), child, parent)
+    with pytest.raises(ValueError, match="panel kind or ID"):
+        _ = _dev("sft", parent, child, replace(parent, panel_id="other"))
     regrouped = tuple(replace(c, group_id=f"other_{c.group_id}") for c in child.cases)
     with pytest.raises(ValueError, match="Group ID"):
         _ = _dev("sft", parent, replace(child, cases=regrouped), parent)
@@ -712,6 +748,18 @@ def test_preference_cases_rank_branches_by_mean_log_prob() -> None:
     rep = evaluate_stage(
         model, EvalPanel("prefs", "dev", cases), _ok_verify, stage="pref", checkpoint_sha256="a" * 64
     )
+    panel = EvalPanel("prefs", "dev", cases)
+    validate_eval_roster(panel, rep)
+    first, second = rep.cases
+    for invalid in (
+        replace(first, chosen_sum=None),
+        replace(first, rejected_sum=float("-inf")),
+        replace(first, chosen_sum=0.01),
+        replace(first, output_tokens=2),
+        replace(first, passed=not first.passed, score=float(not first.passed), failure_reason=None),
+    ):
+        with pytest.raises(ValueError, match="preference"):
+            validate_eval_roster(panel, _with_cases(rep, [invalid, second]))
     assert [c.passed for c in rep.cases] == [short_mean > long_mean, long_mean > short_mean]
     assert rep.domains["preference"].passed == 1
     assert rep.cases[0].chosen_sum == pytest.approx(short_mean, rel=1e-5)
@@ -943,13 +991,17 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
     r_no_ans = promotion_report("sft", only_missing_p, only_missing_c, reference_report=only_missing_p, n_resamples=200)
     _assert_blocked(r_no_ans, "missing required core cells: ['grounding_answerable']")
 
-    # Single-fault: low valid_stop_rate (< 0.95) on generative domains (`chat` and `code`) flips promote True -> False.
-    for dom_name, bad_stop in (("chat", 0.92), ("code", 0.0)):
-        bad_domains = dict(full_pass.domains)
-        bad_domains[dom_name] = DomainMetrics(dom_name, 32, 32, 1.0, 1.0, bad_stop, 16.0)
-        low_stop_child = replace(full_pass, domains=bad_domains)
-        r_stop = promotion_report("sft", base_zero, low_stop_child, reference_report=base_zero, n_resamples=200)
-        _assert_blocked(r_stop, f"{dom_name!r} valid_stop_rate {bad_stop:.4f}")
+    # Losing two stops is enough to fail independently of the broad domain pass floors.
+    for dom_name in ("chat_broad", "code_broad"):
+        cases = [
+            replace(c, passed=False, score=0.0, valid_stop=False) if c.case_id in {f"{dom_name}_0", f"{dom_name}_1"}
+            else c for c in full_pass.cases
+        ]
+        low_stop_child = _with_cases(full_pass, cases)
+        _assert_blocked(_dev("sft", base_zero, low_stop_child, base_zero), f"{dom_name!r} valid_stop_rate 0.9375")
+        forged = replace(low_stop_child.domains[dom_name], valid_stop_rate=1.0)
+        with pytest.raises(ValueError, match="domain summaries disagree"):
+            _ = _dev("sft", base_zero, replace(low_stop_child, domains={**low_stop_child.domains, dom_name: forged}), base_zero)
 
 
 def test_compiled_and_batched_multiturn_eval_parity() -> None:
@@ -1080,7 +1132,7 @@ def test_sft_promotion_requires_passes_at_every_math_level() -> None:
                     failure_reason=None if passed else "wrong_answer",
                 )
             )
-        return replace(rep, cases=tuple(new_cases))
+        return _with_cases(rep, new_cases)
 
     p_lvl = _with_math_levels(base_dev)
     c_all_lvls = _with_math_levels(child_dev)
@@ -1107,10 +1159,11 @@ def test_sft_promotion_counts_only_chain_errors_against_tool_chain_rate() -> Non
                 new_cases.append(replace(c, passed=False, score=0.0, valid_stop=True, failure_reason=reason))
             else:
                 new_cases.append(c)
-        return replace(rep, cases=tuple(new_cases))
+        return _with_cases(rep, new_cases)
 
     for reason in (
         "invalid_intermediate_tool_call",
+        "invalid_intermediate_tool_call:invalid_args",
         "expected_final_answer",
         "transition_sequence_mismatch:[]",
         "bad_stop:max_tokens",
@@ -1226,19 +1279,21 @@ def test_preference_promotion_requires_matched_generations_and_protects_them() -
         bad = replace(last, group_id="other") if change == "mismatch" else replace(last, valid_stop=False)
         return replace(report, cases=(*report.cases[:-1], bad))
 
-    for change, reason in (
-        ("mismatch", "generation for every ranked prompt"),
-        ("invalid", "passed without a valid stop"),
-    ):
-        _assert_blocked(_dev("pref", _broken(parent, change), _broken(candidate, change)), reason, reason)
+    _assert_blocked(
+        _dev("pref", _broken(parent, "mismatch"), _broken(candidate, "mismatch")),
+        *["generation for every ranked prompt"] * 2,
+    )
+    with pytest.raises(ValueError, match="passed without a valid stop"):
+        _ = _dev("pref", parent, _broken(candidate, "invalid"))
 
 
 def test_frozen_roster_rejects_shared_omissions() -> None:
     """A missing case on both sides must not turn a tie into a gain."""
-    parent = _make_report("pref", {"preference": [0.0, 1.0]}, panel_kind="dev")
+    parent = _make_report("sft", {"chat": [0.0, 1.0]}, panel_kind="dev")
     panel = EvalPanel(parent.panel_id, "dev", tuple(
-        EvalCase(c.case_id, c.group_id, c.domain, (0, 4), 0) for c in parent.cases
+        EvalCase(c.case_id, c.group_id, c.domain, (0, 4), 16) for c in parent.cases
     ))
+    parent = replace(parent, panel_sha256=panel.sha256())
     validate_eval_roster(panel, parent)
     a, b = parent.cases
     for cases, error in (
@@ -1246,9 +1301,19 @@ def test_frozen_roster_rejects_shared_omissions() -> None:
         ((a, a), "Duplicate case_id"),
         ((a, replace(b, case_id="unknown")), "1 missing, 1 unexpected"),
         ((a, replace(b, group_id="wrong")), "metadata mismatch"),
+        ((a, replace(b, output_tokens=17)), "generation budget"),
+        ((a, replace(b, output_tokens=0)), "output token count"),
+        ((a, replace(b, valid_stop=False)), "without a valid stop"),
+        ((a, replace(b, score=0.0)), "Invalid evaluation verdict"),
+        ((a, replace(b, score=float("nan"))), "Invalid evaluation verdict"),
+        ((a, replace(b, failure_reason="bad_stop")), "Invalid evaluation verdict"),
     ):
         with pytest.raises(ValueError, match=error):
             validate_eval_roster(panel, replace(parent, cases=cases))
+    with pytest.raises(ValueError, match="panel digest"):
+        validate_eval_roster(replace(panel, verifier_version="changed"), parent)
+    with pytest.raises(ValueError, match="contamination count"):
+        validate_eval_roster(replace(panel, contamination_hits=1), parent)
     short = replace(parent, cases=(a,))
     with pytest.raises(ValueError, match="roster disagrees with scored case count"):
         _ = promotion_report("pref", short, short)

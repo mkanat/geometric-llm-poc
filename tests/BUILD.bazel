@@ -381,6 +381,16 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_chat_eval",
+    size = "small",
+    srcs = ["test_posttrain_chat_eval.py"],
+    deps = [
+        "//src/aro/data:posttrain_chat_eval",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_cli",
     size = "small",
     srcs = ["test_posttrain_cli.py"],
@@ -393,6 +403,7 @@ py_test(
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_preferences",
+        "//src/aro/data:posttrain_ranking_eval",
         "//src/aro/data:posttrain_sources",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
@@ -410,6 +421,16 @@ py_test(
         "//tools:modal_posttrain",
         "@pypi//pytest",
         "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_code_eval",
+    size = "small",
+    srcs = ["test_posttrain_code_eval.py"],
+    deps = [
+        "//src/aro/data:posttrain_code_eval",
+        "//src/aro/data:posttrain_tasks",
     ],
 )
 
@@ -637,6 +658,30 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_quant_eval",
+    size = "small",
+    srcs = ["test_posttrain_quant_eval.py"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_quant_eval",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/train:posttrain_rewards",
+        ":tiny_tokenizer",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_ranking_eval",
+    size = "small",
+    srcs = ["test_posttrain_ranking_eval.py"],
+    deps = [
+        "//src/aro/data:posttrain_ranking_eval",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_retention",
     size = "small",
     srcs = ["test_posttrain_retention.py"],
@@ -731,6 +776,23 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_tool_eval",
+    size = "small",
+    srcs = ["test_posttrain_tool_eval.py"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/data:posttrain_tool_eval",
+        "//src/aro/train:posttrain_rewards",
+        "//src/aro/train:posttrain_rollouts",
+        "//src/aro/train:posttrain_sandbox",
+        ":tiny_tokenizer",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
     name = "test_posttrain_transfer",
     size = "small",
     srcs = ["test_posttrain_transfer.py"],
@@ -776,6 +838,7 @@ py_test(
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_ranking_eval",
         "//src/aro/data:posttrain_sources",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
@@ -1091,7 +1154,9 @@ pyright_test(
         ":test_posttrain_calibration",
         ":test_posttrain_campaign",
         ":test_posttrain_chat_contracts",
+        ":test_posttrain_chat_eval",
         ":test_posttrain_cli",
+        ":test_posttrain_code_eval",
         ":test_posttrain_config",
         ":test_posttrain_data",
         ":test_posttrain_dispatch",
@@ -1107,12 +1172,15 @@ pyright_test(
         ":test_posttrain_public_eval",
         ":test_posttrain_python_checks",
         ":test_posttrain_quality",
+        ":test_posttrain_quant_eval",
+        ":test_posttrain_ranking_eval",
         ":test_posttrain_retention",
         ":test_posttrain_rewards",
         ":test_posttrain_rollouts",
         ":test_posttrain_runner",
         ":test_posttrain_sandbox",
         ":test_posttrain_template_splits",
+        ":test_posttrain_tool_eval",
         ":test_posttrain_transfer",
         ":test_posttrain_transfer_run",
         ":test_posttrain_worker",

@@ -1,0 +1,45 @@
+{
+  "cases": 1152,
+  "max_action": {
+    "chat": 31,
+    "chat_broad": 25,
+    "code": 155,
+    "code_broad": 159,
+    "grounding": 36,
+    "math": 452,
+    "python_tool": 243,
+    "tools": 220
+  },
+  "max_sequence": {
+    "chat": 154,
+    "chat_broad": 153,
+    "code": 269,
+    "code_broad": 307,
+    "grounding": 243,
+    "math": 489,
+    "python_tool": 850,
+    "tools": 1018
+  },
+  "panel": "cd4375992a62cd1060b0397e4f8f852d0bb9760d05cc421001415bad2c7fc3a9",
+  "positive_and_negative": {
+    "chat": 128,
+    "chat_broad": 128,
+    "code": 128,
+    "code_broad": 128,
+    "grounding": 128,
+    "math": 128,
+    "python_tool": 128,
+    "tools": 128
+  },
+  "reversed_rank_pairs": 64,
+  "v10": {
+    "hits": 0,
+    "manifest": "459dd8b645ecaca7d5e8b0b3a2221c305f237021c3bcdf38d0431997407ad048",
+    "turns": 1170279
+  },
+  "v5": {
+    "hits": 0,
+    "manifest": "dba370e3540f6197db5d2f201b15b9491339d6a48a5ce51431c5e1660ca871df",
+    "turns": 823088
+  }
+}

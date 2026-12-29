@@ -4,6 +4,8 @@ For the completed smaller trial, see the [v9 results](SFT_V9_TRIAL_RESULTS.md).
 The [v10 run record](SFT_V10.md) covers the subsequent one-pass SFT,
 its updated data and the optimized continuation.
 
+See the [chat diagnosis](SFT_V10_CHAT_DIAGNOSIS.md), [revised capability tests](SFT_CAPABILITY_EVAL.md) and [public evaluation plan](SFT_PUBLIC_EVAL.md).
+
 ## Historical planning baseline
 
 Planning baseline `cfd254a` · 2026-12-27 · No candidate has cleared review.

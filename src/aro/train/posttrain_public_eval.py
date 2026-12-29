@@ -1074,6 +1074,8 @@ def _check_gate_min(
     val = _finite_number(suite, key)
     if val is None:
         reasons.append(f"{suite_name} missing numeric {key!r}")
+    elif not 0.0 <= val <= 1.0:
+        reasons.append(f"{suite_name}.{key} outside [0, 1]")
     elif val + 1e-12 < threshold:
         reasons.append(f"{suite_name}.{key} {val:.4f} < required {threshold:.4f}")
 
@@ -1084,6 +1086,8 @@ def _check_gate_max(
     val = _finite_number(suite, key)
     if val is None:
         reasons.append(f"{suite_name} missing numeric {key!r}")
+    elif not 0.0 <= val <= 1.0:
+        reasons.append(f"{suite_name}.{key} outside [0, 1]")
     elif val - 1e-12 > threshold:
         reasons.append(f"{suite_name}.{key} {val:.4f} > allowed {threshold:.4f}")
 
@@ -1094,6 +1098,28 @@ def _suite_code_caps(suite: Mapping[str, object]) -> float | None:
     if n_val is None or n_val <= 0.0 or vsr is None or not (0.0 <= vsr <= 1.0):
         return None
     return (1.0 - vsr) * n_val
+
+
+def _pass_count_error(suite: Mapping[str, object], name: str) -> str | None:
+    """Cross-check the reported accuracy against the exact count of successful generations."""
+    n = PUBLIC_GATE_EXPECTED_COUNTS[name]
+    passed = suite.get("passed")
+    if not isinstance(passed, int) or isinstance(passed, bool):
+        return f"{name} missing integer 'passed'"
+    if not 0 <= passed <= n:
+        return f"{name}.passed outside [0, {n}]"
+    metric = "acc" if name == "gsm8k" else "pass_at_1"
+    rate = _finite_number(suite, metric)
+    if rate is None:
+        return f"{name} missing numeric {metric!r}"
+    if abs(rate - passed / n) > 1e-12:
+        return f"{name}.{metric} disagrees with {passed} passes out of {n}"
+    if name == "gsm8k":
+        clean = _finite_number(suite, "clean_stop_boxed_acc")
+        stops = _finite_number(suite, "valid_stop_rate")
+        if clean is not None and (clean > rate + 1e-12 or (stops is not None and clean > stops + 1e-12)):
+            return "gsm8k.clean_stop_boxed_acc exceeds correct answers or valid stops"
+    return None
 
 
 def _require_suite(
@@ -1112,6 +1138,9 @@ def _require_suite(
     actual_n = suite.get("n")
     if isinstance(actual_n, bool) or not isinstance(actual_n, int) or actual_n != expected_n:
         reasons.append(f"{suite_name}.n {actual_n!r} != required full suite count {expected_n}")
+    elif suite_name != "ifeval" and (error := _pass_count_error(suite, suite_name)):
+        reasons.append(error)
+        return None
     return suite
 
 
@@ -1145,9 +1174,7 @@ def _check_public_suite_gates(
     he_suite = _require_suite(results, "openai_humaneval", reasons)
     if he_suite is not None:
         he_passed = _finite_number(he_suite, "passed")
-        if he_passed is None:
-            reasons.append("openai_humaneval missing numeric 'passed'")
-        elif he_passed + 1e-12 < PUBLIC_GATE_MIN_HUMANEVAL_PASSED:
+        if he_passed is not None and he_passed + 1e-12 < PUBLIC_GATE_MIN_HUMANEVAL_PASSED:
             reasons.append(
                 f"openai_humaneval.passed {he_passed:.0f} < required {PUBLIC_GATE_MIN_HUMANEVAL_PASSED}"
             )

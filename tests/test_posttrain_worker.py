@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import multiprocessing
 import os
@@ -764,7 +765,7 @@ def test_preference_generation_cases_accept_only_the_chosen_answer_with_a_valid_
             for stopped in (True, False):
                 verdict = posttrain_worker._verify_eval_case(  # pyright: ignore[reportPrivateUsage]
                     gen, answer if stopped else answer[:-1],
-                    task_map=pref_tasks, chat_constraints={}, bt=bt, sandbox_backend=SubprocessSandboxBackend(),
+                    task_map=pref_tasks, bt=bt, sandbox_backend=SubprocessSandboxBackend(),
                 )
                 assert verdict.content_passed == correct
                 assert verdict.valid_stop == stopped
@@ -840,6 +841,34 @@ def test_score_task_ids_verifies_each_rl_domain() -> None:
         )
 
 
+def test_eval_code_requires_the_requested_single_python_block() -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="dev", panel_kind="dev", cases_per_domain=1, seed=42, max_new_tokens=1024,
+    )
+    table = token_id_byte_table(tok)
+    for case in panel.cases:
+        if case.domain not in {"code", "code_broad"}:
+            continue
+        task = tasks[case.case_id]
+        source = str(task.private_key["golden_solution"])
+        block = f"```python\n{source}\n```"
+        for answer, reason in (
+            (block, None),
+            (source, "python_block_required"),
+            ("Intro\n" + block, "python_block_required"),
+            (block + "\nExtra", "python_block_required"),
+            (block.replace("```python", "```java"), "python_block_required"),
+            (block + "\n" + block, "ambiguous_code_fences"),
+        ):
+            assert posttrain_worker.score_task_ids(
+                task, _encode_turn(tok, answer), None, byte_table=table, sandbox_backend=SubprocessSandboxBackend(),
+            ) == (float(reason is None), reason)
+
+
 def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> None:
     from aro.data.chat_format import EOD_ID  # noqa: PLC0415
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
@@ -848,11 +877,12 @@ def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> Non
     tok = train_tiny_tokenizer([_BASIC_TEXT])
 
     def build(kind: Literal["dev", "locked"], seen: frozenset[str]) -> tuple[EvalPanel, dict[str, Task], int]:
-        panel, tasks, _, chat = posttrain_worker.build_eval_panel_and_tasks(
+        panel, tasks, _, families = posttrain_worker.build_eval_panel_and_tasks(
             tok, panel_id=f"{kind}_test", panel_kind=kind, cases_per_domain=2, seed=42, max_new_tokens=8,
             train_prompt_fingerprints=seen, include_fixture_raw=True,
         )
-        return panel, tasks, len(chat)
+        assert set(families) == {case.case_id for case in panel.cases}
+        return panel, tasks, sum(c.domain == "chat" for c in panel.cases)
 
     dev_panel, dev_tasks, n_dev_chat = build("dev", frozenset())
     locked_panel, locked_tasks, _ = build("locked", frozenset())
@@ -878,6 +908,36 @@ def test_dev_and_locked_panels_share_no_prompts_and_count_contamination() -> Non
     assert build("dev", planted)[0].contamination_hits == 1
 
 
+def test_panel_checks_packed_user_turns_for_rankings_and_chat_revisions() -> None:
+    from aro.data.chat_format import encode_literal  # noqa: PLC0415
+    from aro.data.posttrain_data import SftUserIndex  # noqa: PLC0415
+    from aro.data.posttrain_ranking_eval import make_ranking_eval  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+
+    def build(users: SftUserIndex | None) -> tuple[EvalPanel, dict[str, Task]]:
+        panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+            tok, panel_id="dev", panel_kind="dev", cases_per_domain=4,
+            seed=42, max_new_tokens=1024, sft_users=users,
+        )
+        return panel, tasks
+
+    panel, tasks = build(None)
+    assert panel.contamination_hits == 0
+    revision = next(tasks[c.case_id] for c in panel.cases if c.domain == "chat_broad")
+    assert len(revision.prompt_turns) == 3
+    ids = (
+        encode_literal(tok, revision.prompt_turns[0].content),
+        encode_literal(tok, revision.prompt_turns[-1].content),
+        encode_literal(tok, make_ranking_eval(42, 0, split="dev").prompt),
+    )
+    hashes = [hashlib.sha256(np.asarray(row, dtype="<u2").tobytes()).digest() for row in ids]
+    assert build(SftUserIndex(1, frozenset(hashes[1:2])))[0].contamination_hits == 1
+    # Two exposed turns in the same conversation count as one affected case.
+    assert build(SftUserIndex(3, frozenset(hashes)))[0].contamination_hits == 2
+
+
 def test_eval_stage_scores_scripted_warehouse_and_chat_answers(  # noqa: PLR0914
     chain: _Chain, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -887,7 +947,7 @@ def test_eval_stage_scores_scripted_warehouse_and_chat_answers(  # noqa: PLR0914
     tok = chain.tok
     ckpt_p = chain.root / "parent_4k.pt"
     ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok, max_seq_len=4096))
-    panel, _, worlds, constraints = posttrain_worker.build_eval_panel_and_tasks(
+    panel, tasks, worlds, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok, panel_id="dev", panel_kind="dev", cases_per_domain=4, seed=42, max_new_tokens=1024,
         model_max_seq_len=4096,
     )
@@ -898,23 +958,22 @@ def test_eval_stage_scores_scripted_warehouse_and_chat_answers(  # noqa: PLR0914
         fail_case.prompt_ids: [_encode_call(tok, "c0", "lookup_inventory", {"sku": fail_w.sku, "extra": 1})],
     }
     expected: dict[str, tuple[bool, str | None]] = {
-        pass_case.case_id: (True, None), fail_case.case_id: (False, "invalid_intermediate_tool_call")
+        pass_case.case_id: (True, None), fail_case.case_id: (False, "invalid_intermediate_tool_call:extra_arg:extra")
     }
     chat_cases = [c for c in panel.cases if c.domain == "chat"]
     assert len(chat_cases) == 4
-    for case, (template, reason) in zip(
-        chat_cases,
-        (
-            # A blank line after the header and a trailing newline are both allowed.
-            ("{tag}\n\n- first item\n- second item\n", None),
-            ("{tag}\n- {forbidden}\n- second item", "forbidden_word_present"),
-            ("{tag}\n- a\n- b\nextra trailing prose", "wrong_line_count"),
-            ("{tag}\n- \n- second item", "invalid_bullet_1"),
-        ),
-        strict=True,
-    ):
-        tag, forbidden = constraints[case.case_id]
-        script[case.prompt_ids] = [_encode_turn(tok, template.format(tag=tag, forbidden=forbidden))]
+    for index, case in enumerate(chat_cases):
+        task = tasks[case.case_id]
+        assert task.reference_conversation is not None
+        text = task.reference_conversation.turns[-1].content
+        reason = None
+        if index == 1:
+            text += "\nextra line"
+            reason = "line_count"
+        elif index == 2:
+            text = text.replace(cast("list[str]", task.private_key["items"])[0], "wrong")
+            reason = "selection"
+        script[case.prompt_ids] = [_encode_turn(tok, text)]
         expected[case.case_id] = (reason is None, reason)
 
     sampler = _ScriptedSampler(script)
@@ -977,10 +1036,7 @@ def test_preference_diagnostics_separate_ranking_wins_from_generation_passes(
 
 def _winning_warehouse_turns(tok: Tokenizer, w: ToolWorldState) -> list[tuple[int, ...]]:
     return [
-        _encode_call(tok, "c0", "lookup_inventory", {"sku": w.sku}),
-        _encode_call(tok, "c1", "check_warehouse", {"warehouse": w.primary_warehouse}),
-        _encode_call(tok, "c2", "check_warehouse", {"warehouse": w.backup_warehouse}),
-        _encode_call(tok, "c3", "quote_shipment", {"warehouse": w.backup_warehouse, "quantity": w.quantity}),
+        *(_encode_call(tok, f"c{i}", name, dict(args)) for i, (_, name, args) in enumerate(w.required_call_sequence())),
         _encode_turn(
             tok,
             json.dumps(
@@ -1857,7 +1913,7 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     seed_all(42)
     ckpt_sha = _save_parent(ckpt_p, _tiny_model(tok, max_seq_len=4096))
 
-    # Build the exact dev panel (3 cases/domain + 10 grounding cases covering all 4 variants) to script deterministic outputs.
+    # Build the exact dev panel (3 cases/domain + 8 grounding cases covering all 4 variants) to script deterministic outputs.
     panel, task_map, world_map, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok,
         panel_id="aro_eval_dev_42",
@@ -1865,7 +1921,7 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
         cases_per_domain=3,
         seed=42,
         max_new_tokens=1024,
-        grounded_cases=10,
+        grounded_cases=8,
         model_max_seq_len=4096,
     )
 
@@ -1889,11 +1945,11 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
             var = str(task.private_key["variant"])
             if var == "missing":
                 script[c.prompt_ids] = [_enc(json.dumps({"answer": "INSUFFICIENT_EVIDENCE", "evidence_ids": []}))]
-            elif var == "reordered":
+            elif var == "normal":
                 script[c.prompt_ids] = [_enc(
                     json.dumps({"answer": task.private_key["answer"], "evidence_ids": task.private_key["evidence_ids"]})
                 )]
-            elif var == "normal":
+            elif var == "swapped":
                 script[c.prompt_ids] = [_enc(
                     json.dumps({"answer": "WRONG_ANS", "evidence_ids": task.private_key["evidence_ids"]})
                 )]
@@ -1913,16 +1969,13 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
         elif c.domain == "chat_broad" and task is not None:
             assert task.reference_conversation is not None
             gold = task.reference_conversation.turns[-1].content
-            cons = cast("dict[str, object]", task.private_key.get("constraints", {}))
-            if cons.get("list_kind") == "kv":
-                kv_keys = [str(k) for k in cast("list[object]", cons["kv_keys"])]
-                answer = gold.replace(f"{kv_keys[0]}: ", "WRONGKEY: ", 1)
-                assert answer != gold
-            elif not chat_broad_passed_set:
+            if not chat_broad_passed_set:
                 answer = gold
                 chat_broad_passed_set = True
             else:
-                answer = "broken"
+                # Negating the actual owner retains every fact token and violates its binding.
+                answer = gold.replace(": ", ": Not ", 1)
+                assert answer != gold
             chat_answers[c.case_id] = answer
             script[c.prompt_ids] = [_enc(answer)]
         elif c.domain == "code_broad" and task is not None:
@@ -1941,7 +1994,7 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
                 "eval_stage": "sft",
                 "eval_panel": "dev",
                 "eval_cases_per_domain": 3,
-                "eval_grounded_cases": 10,
+                "eval_grounded_cases": 8,
                 "eval_max_new_tokens": 1024,
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
@@ -1975,16 +2028,16 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     assert math_d["failure_reasons"] == {"wrong_answer": 2}
 
     gr_d = cast("dict[str, object]", diag["grounding"])
-    assert gr_d["passed"] == 2
-    assert gr_d["total"] == 10
-    assert gr_d["missing"] == {"passed": 1, "total": 1, "pass_rate": 1.0}
-    assert gr_d["answerable"] == {"passed": 1, "total": 9, "pass_rate": pytest.approx(1.0 / 9.0)}
-    assert gr_d["answerable_failure_reasons"] == {"wrong_evidence_set": 4, "wrong_grounded_answer": 4}
+    assert gr_d["passed"] == 6
+    assert gr_d["total"] == 8
+    assert gr_d["missing"] == {"passed": 2, "total": 2, "pass_rate": 1.0}
+    assert gr_d["answerable"] == {"passed": 4, "total": 6, "pass_rate": pytest.approx(2.0 / 3.0)}
+    assert gr_d["answerable_failure_reasons"] == {"wrong_evidence_set": 1, "wrong_grounded_answer": 1}
     by_var = cast("dict[str, dict[str, object]]", gr_d["by_variant"])
-    assert by_var["normal"]["pass_rate"] == pytest.approx(0.0)
+    assert by_var["normal"]["pass_rate"] == pytest.approx(1.0)
     assert by_var["swapped"]["pass_rate"] == pytest.approx(0.0)
     assert by_var["missing"]["pass_rate"] == pytest.approx(1.0)
-    assert by_var["reordered"]["pass_rate"] == pytest.approx(1.0)
+    assert by_var["reordered"]["pass_rate"] == pytest.approx(0.0)
 
     tools_d = cast("dict[str, object]", diag["tools"])
     assert tools_d["passed"] == 1
@@ -1998,12 +2051,35 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
 
     cb_d = cast("dict[str, object]", diag["chat_broad"])
     assert cb_d["passed"] == 1
-    assert int(str(cb_d["kv_violation_count"])) == 1
-    assert cb_d["failure_reasons"] == {"invalid_kv_Subject": 1, "wrong_line_count": 1}
+    assert cb_d["failure_reasons"] == {"content_or_order": 2}
+    cells = cast("dict[str, dict[str, object]]", ev_out["capabilities"])
+    assert set(cells) == {c.domain for c in panel.cases}
+    assert cells["chat_broad"]["family_mean"] == pytest.approx(1 / 3)
+    ground_groups = cast("dict[str, dict[str, int]]", cells["grounding"]["families"])
+    assert sum(cell["pairs"] for cell in ground_groups.values()) == 4
+    # Both incomplete ledgers and their complete siblings passed. The two other pairs split.
+    assert sum(cell["both_passed"] for cell in ground_groups.values()) == 2
+    assert cells["grounding"]["neither_passed"] == 0
+    assert cells["grounding"]["one_passed"] == 2
+    assert cells["preference"]["pairs"] == 1
+    assert cells["preference"]["groups"] == 2
+    raw_report = cast("dict[str, object]", ev_out["report"])
+    for key in ("passed", "valid_stop"):
+        bad_report = {**raw_report, "cases": [{**rep_cases[0], key: "false"}, *rep_cases[1:]]}
+        with pytest.raises(TypeError, match=key):
+            _ = posttrain_worker._stage_eval_report_from_dict(bad_report)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(TypeError, match="truncated_by_deadline"):
+        _ = posttrain_worker._stage_eval_report_from_dict(  # pyright: ignore[reportPrivateUsage]
+            {**raw_report, "truncated_by_deadline": 0}
+        )
+    assert str(ev_out["verifier_version"]).startswith("capabilities_v2")
 
     code_b_d = cast("dict[str, object]", diag["code_broad"])
     assert code_b_d["passed"] == 1
-    assert code_b_d["failure_reasons"] == {"bad_stop:invalid_control": 1, "case_mismatch:2": 1}
+    failures = cast("dict[str, int]", code_b_d["failure_reasons"])
+    assert failures["bad_stop:invalid_control"] == 1
+    assert sum(n for why, n in failures.items() if why.startswith("case_mismatch:")) == 1
+    assert sum(failures.values()) == 2
 
     chat_tx_path = Path(str(ev_out["chat_transcripts_path"]))
     chat_tx = _read_jsonl(chat_tx_path)

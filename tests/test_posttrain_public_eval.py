@@ -885,8 +885,9 @@ def _v5_target_report() -> dict[str, object]:
             "gsm8k": {
                 "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                 "n": 1319,
-                "acc": 0.05,
-                "clean_stop_boxed_acc": 0.02,
+                "passed": 66,
+                "acc": 66 / 1319,
+                "clean_stop_boxed_acc": 26 / 1319,
                 "valid_stop_rate": 0.92,
             },
             "openai_humaneval": {
@@ -920,7 +921,7 @@ def _results(rep: dict[str, object]) -> dict[str, dict[str, object]]:
 def _matched_report() -> dict[str, object]:
     rep = _v5_target_report()
     cast("dict[str, object]", rep["model"])["checkpoint_sha256"] = _BASE_SHA
-    _results(rep)["gsm8k"]["clean_stop_boxed_acc"] = 0.01
+    _results(rep)["gsm8k"]["clean_stop_boxed_acc"] = 13 / 1319
     return rep
 
 
@@ -947,7 +948,7 @@ def test_release_gate_accepts_report_at_the_code_cap_boundary() -> None:
     assert ok_gate == {
         "release": True,
         "baseline_sha256": _BASE_SHA,
-        "baseline_clean_stop_boxed_acc": 0.01,
+        "baseline_clean_stop_boxed_acc": 13 / 1319,
         "checkpoint_sha256": _GOOD_SHA,
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "reasons": [],
@@ -1020,7 +1021,7 @@ def test_release_gate_requires_every_full_suite(suite_name: str) -> None:
         ("ifeval", "prompt_level_strict_acc", 0.34, "ifeval.prompt_level_strict_acc 0.3400 < required"),
         ("ifeval", "think_used_rate", 0.08, "ifeval.think_used_rate 0.0800 > allowed"),
         ("ifeval", "valid_stop_rate", 0.72, "ifeval.valid_stop_rate 0.7200 < required"),
-        ("gsm8k", "acc", 0.02, "gsm8k.acc 0.0200 < required"),
+        ("gsm8k", "acc", 26 / 1319, "gsm8k.acc 0.0197 < required"),
         ("gsm8k", "acc", True, "gsm8k missing numeric 'acc'"),
         ("gsm8k", "valid_stop_rate", 0.80, "gsm8k.valid_stop_rate 0.8000 < required"),
         ("gsm8k", "clean_stop_boxed_acc", 0.0, "gsm8k.clean_stop_boxed_acc 0.0000 did not improve"),
@@ -1031,7 +1032,14 @@ def test_release_gate_requires_every_full_suite(suite_name: str) -> None:
 )
 def test_release_gate_rejects_each_weak_metric(suite_name: str, field: str, bad_val: object, reason: str) -> None:
     rep = _v5_target_report()
-    _results(rep)[suite_name][field] = bad_val
+    suite = _results(rep)[suite_name]
+    suite[field] = bad_val
+    if (suite_name, field) == ("gsm8k", "acc") and isinstance(bad_val, float):
+        suite["passed"] = 26
+    elif (suite_name, field) == ("openai_humaneval", "passed"):
+        suite["pass_at_1"] = 11 / 164
+    elif (suite_name, field) == ("mbpp", "pass_at_1"):
+        suite["passed"] = 20
     _assert_gate_rejects(rep, reason)
 
 
@@ -1041,7 +1049,7 @@ def test_release_gate_rejects_each_weak_metric(suite_name: str, field: str, bad_
         ("ifeval", "prompt_level_strict_acc", "ifeval missing numeric 'prompt_level_strict_acc'"),
         ("ifeval", "think_used_rate", "ifeval missing numeric 'think_used_rate'"),
         ("gsm8k", "clean_stop_boxed_acc", "gsm8k missing numeric 'clean_stop_boxed_acc'"),
-        ("openai_humaneval", "passed", "openai_humaneval missing numeric 'passed'"),
+        ("openai_humaneval", "passed", "openai_humaneval missing integer 'passed'"),
         ("mbpp", "valid_stop_rate", "code suites missing valid"),
     ],
 )
@@ -1049,6 +1057,35 @@ def test_release_gate_fails_closed_on_missing_metrics(suite_name: str, field: st
     rep = _v5_target_report()
     del _results(rep)[suite_name][field]
     _assert_gate_rejects(rep, reason)
+
+
+@pytest.mark.parametrize(
+    ("suite", "field", "value", "reason"),
+    [
+        ("ifeval", "prompt_level_strict_acc", 1.1, "outside [0, 1]"),
+        ("ifeval", "think_used_rate", -0.1, "outside [0, 1]"),
+        ("gsm8k", "passed", 100, "disagrees with 100 passes"),
+        ("gsm8k", "clean_stop_boxed_acc", 0.3, "exceeds correct answers"),
+        ("openai_humaneval", "passed", 165, "outside [0, 164]"),
+        ("openai_humaneval", "passed", 14.5, "missing integer"),
+        ("openai_humaneval", "pass_at_1", 1.0, "disagrees with 14 passes"),
+        ("mbpp", "passed", 0, "disagrees with 0 passes"),
+    ],
+)
+def test_release_gate_rejects_impossible_scores(suite: str, field: str, value: object, reason: str) -> None:
+    rep = _v5_target_report()
+    _results(rep)[suite][field] = value
+    _assert_gate_rejects(rep, reason)
+
+
+def test_matched_baseline_must_also_have_consistent_counts() -> None:
+    baseline = _matched_report()
+    _results(baseline)["gsm8k"]["passed"] = 0
+    gate = evaluate_public_release_gate(
+        _v5_target_report(), expected_checkpoint_sha256=_GOOD_SHA, baseline_report=baseline, expected_baseline_sha256=_BASE_SHA
+    )
+    assert gate["release"] is False
+    assert "baseline gsm8k.acc disagrees" in str(gate["reasons"])
 
 
 def test_humaneval_helper_namespace_isolation_rejects_shadowing() -> None:

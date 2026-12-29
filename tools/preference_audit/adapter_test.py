@@ -64,6 +64,23 @@ class AuditTest(unittest.TestCase):
         data = json.loads((self.out / target).read_text())
         return data if aro else data["analysis"]
 
+    def test_dev_export_uses_the_same_contrasts_for_both_views(self) -> None:
+        """Exercise the production panel builder without loading weights or generating answers."""
+        bundle = ADAPTER.parents[1] / "configs/posttrain/sft_v9/tokenizer.json.gz"
+        tokenizer = self.work / "tokenizer.json"
+        tokenizer.write_bytes(gzip.decompress(bundle.read_bytes()))
+        self.cli("dev", "--tokenizer", tokenizer, "--seed", "42", "--cases", "128", aro=True)
+        roster = [json.loads(line) for line in (self.out / "roster.jsonl").read_text().splitlines()]
+        wire = [json.loads(line) for line in (self.out / "wire.jsonl").read_text().splitlines()]
+        self.assertEqual(len(roster), 128)
+        self.assertEqual(len({row["id"] for row in roster}), 128)
+        for case, rendered in zip(roster, wire, strict=True):
+            self.assertEqual(case["id"], rendered["id"])
+            self.assertIn(case["prompt"], rendered["prompt"])
+            self.assertNotEqual(case["chosen"], case["rejected"])
+            for branch in ("chosen", "rejected"):
+                self.assertIn(case[branch], rendered[branch])
+
     def test_secondary_grader_derives_controls_from_public_instructions(self) -> None:
         """Check secondary grader derives controls from public instructions."""
         spec = importlib.util.spec_from_file_location(

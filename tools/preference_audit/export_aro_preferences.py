@@ -770,8 +770,8 @@ def dev(args: argparse.Namespace) -> dict[str, object]:  # noqa: PLR0912, PLR091
         raise ValueError("invalid case count, generation budget or thread count")
     torch.set_num_threads(args.threads)
     tok = load_verified_tokenizer(args.tokenizer)
-    cases = targeted_preference_cases(tok, "dev", args.seed, args.cases)
     contrasts = preference_panel(args.seed, "dev", args.cases)
+    cases = targeted_preference_cases(tok, "dev", args.seed, contrasts)
     if args.line_truncations:
         cases, contrasts = line_truncations(tok, cases, contrasts)
     verify_contract_contrasts(contrasts)

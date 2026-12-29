@@ -669,6 +669,60 @@ def _review_packets(directory: Path, names: Sequence[str]) -> None:
     _ = atomic_write_json(directory / "key.json", key)
 
 
+JUDGE_MODEL = "gpt-6.2-sol"
+JUDGE_EFFORT = "medium"
+JUDGE_BATCH_SIZE = 10
+
+
+def prepare_reviews(directory: Path) -> JsonObject:
+    """Make blind assignments with at most one answer pair per question per reviewer."""
+    blind = cast("JsonObject", json.loads((directory / "blind.json").read_bytes()))
+    packets = cast("list[JsonObject]", blind["packets"])
+    groups: dict[int, list[JsonObject]] = {}
+    for packet in packets:
+        question = cast("JsonObject", packet["question"])
+        groups.setdefault(int(str(question["question_id"])), []).append(packet)
+    if not groups or len({p["id"] for p in packets}) != len(packets):
+        raise ValueError("Expected unique blind packets")
+    count = max((len(packets) + JUDGE_BATCH_SIZE - 1) // JUDGE_BATCH_SIZE, *map(len, groups.values()))
+    batches: list[list[JsonObject]] = [[] for _ in range(count)]
+    for i, packet in enumerate(p for group in groups.values() for p in group):
+        batches[i % count].append(packet)
+    root = directory / "reviews"
+    root.mkdir(exist_ok=True)
+    jobs: list[JsonObject] = []
+    for i, batch in enumerate(batches):
+        request = {
+            "instructions": blind["instructions"],
+            "rubric": "Grade independently. 1-2 unusable, 3-4 major errors, 5-6 partly useful, 7-8 good with gaps, 9-10 excellent. Judge substance over length.",
+            "packets": batch,
+        }
+        name = f"batch-{i:02d}-{stable_json_sha256(request)[:16]}"
+        _ = atomic_write_json(root / f"{name}.json", request)
+        jobs.append({"request": f"{name}.json", "output": f"{name}.ratings.json", "ids": [p["id"] for p in batch]})
+    manifest: JsonObject = {"model": JUDGE_MODEL, "reasoning_effort": JUDGE_EFFORT, "fork_turns": "none", "jobs": jobs}
+    _ = atomic_write_json(root / "manifest.json", manifest)
+    return manifest
+
+
+def collect_reviews(directory: Path) -> JsonObject:
+    """Reject missing or cross-assigned scores before unblinding."""
+    root = directory / "reviews"
+    manifest = cast("JsonObject", json.loads((root / "manifest.json").read_bytes()))
+    if manifest != prepare_reviews(directory):
+        raise ValueError("Review assignments changed")
+    scores: JsonObject = {}
+    for job in cast("list[JsonObject]", manifest["jobs"]):
+        marks = cast("JsonObject", json.loads((root / str(job["output"])).read_bytes()))
+        if set(marks) != set(cast("list[str]", job["ids"])):
+            raise ValueError("Unexpected review IDs")
+        scores.update(marks)
+    summary = aggregate_reviews(directory, scores)
+    _ = atomic_write_json(directory / "ratings.json", scores)
+    _ = atomic_write_json(directory / "chat_scores.json", summary)
+    return summary
+
+
 def aggregate_reviews(directory: Path, scores: JsonObject) -> JsonObject:
     """Require every blind item exactly once and report turn-level means."""
     key = cast("dict[str,str]", json.loads((directory / "key.json").read_bytes()))
@@ -728,6 +782,7 @@ def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False) -> 
             directory / (name + ".json"), {"dialogues": control.get()}
         )
     _review_packets(directory, (*names, *_MODELS))
+    _ = prepare_reviews(directory)
     print(directory)  # noqa: T201
 
 
@@ -735,5 +790,7 @@ if __name__ == "__main__":
     import sys
 
     folder = Path(sys.argv[1])
-    ratings = cast("JsonObject", json.loads((folder / "ratings.json").read_bytes()))
-    _ = atomic_write_json(folder / "chat_scores.json", aggregate_reviews(folder, ratings))
+    if sys.argv[2:] == ["prepare"]:
+        _ = prepare_reviews(folder)
+    else:
+        _ = collect_reviews(folder)

@@ -1278,3 +1278,23 @@ def test_blind_chat_review_requires_complete_scores(tmp_path: Path) -> None:
     assert launcher.aggregate_reviews(tmp_path, {uid: [4, 6]}) == {
         "v10": {"count": 1, "first": 4, "follow_up": 6, "mean": 5}
     }
+
+
+def test_sol_review_batches(tmp_path: Path) -> None:
+    packets = [
+        {"question": {"question_id": i}, "id": f"{model}-{i}"}
+        for model in range(4) for i in range(80)
+    ]
+    _ = (tmp_path / "blind.json").write_text(json.dumps({"instructions": "Grade", "packets": packets}))
+    manifest = launcher.prepare_reviews(tmp_path)
+    assert manifest["model"] == "gpt-6.2-sol"
+    assert manifest["reasoning_effort"] == "medium"
+    assert manifest["fork_turns"] == "none"
+    jobs = cast("list[dict[str, object]]", manifest["jobs"])
+    assert len(jobs) == 32
+    for job in jobs:
+        ids = cast("list[str]", job["ids"])
+        assert len({uid.split("-")[1] for uid in ids}) == len(ids) == 10
+    _ = (tmp_path / "reviews" / str(jobs[0]["output"])).write_text("{}")
+    with pytest.raises(ValueError, match="Unexpected review IDs"):
+        _ = launcher.collect_reviews(tmp_path)

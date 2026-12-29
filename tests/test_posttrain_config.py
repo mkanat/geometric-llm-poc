@@ -29,6 +29,7 @@ from aro.train.posttrain_config import (
     default_rates_for_spec,
     estimate,
     eval_baseline_cache_index_relpath,
+    eval_baseline_cache_version,
     gpu_hourly_rate_usd,
     load_data_config,
     load_posttrain_config,
@@ -674,6 +675,8 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     assert calibration_probes_for_mode("all", has_pref=False, has_rl=False) == frozenset({"sft", "eval"})
 
     # A cached baseline report is reusable only for exactly the same evaluation.
+    assert eval_baseline_cache_version("rl") != eval_baseline_cache_version("pref")
+    assert eval_baseline_cache_version("pref") == eval_baseline_cache_version("sft")
     cache_index = partial(
         eval_baseline_cache_index_relpath,
         baseline_sha256="a" * 64,

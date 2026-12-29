@@ -3690,21 +3690,22 @@ def test_reference_checkpoint_is_sent_only_to_sft_evals() -> None:
         assert sft_ev["reference_sha256"] == "b" * 64
         assert sft_ev["require_reference_report"] is True
 
-        pref_ev = build_stage_worker_payload(
-            "eval",
-            ref_spec,
-            parent_path="posttrain/candidate.pt",
-            parent_sha256="a" * 64,
-            baseline_path=str(ref_spec.parent_path),
-            baseline_sha256=ref_spec.parent_sha256,
-            attempt_dir=f"posttrain/eval_pref_{ev_panel}",
-            eval_stage="pref",
-            eval_panel_override=ev_panel,
-        )
-        assert pref_ev["reference_checkpoint"] is None
-        assert pref_ev["reference_sha256"] is None
-        assert pref_ev["require_reference_report"] is False
-        assert pref_ev["sft_probe_sha256"] == ref_spec.sft_probe_sha256
+        for stage in ("pref", "rl"):
+            ev = build_stage_worker_payload(
+                "eval",
+                ref_spec,
+                parent_path="posttrain/candidate.pt",
+                parent_sha256="a" * 64,
+                baseline_path=str(ref_spec.parent_path),
+                baseline_sha256=ref_spec.parent_sha256,
+                attempt_dir=f"posttrain/eval_{stage}_{ev_panel}",
+                eval_stage=stage,
+                eval_panel_override=ev_panel,
+            )
+            assert ev["reference_checkpoint"] is None
+            assert ev["reference_sha256"] is None
+            assert ev["require_reference_report"] is False
+            assert ev["sft_probe_sha256"] == ref_spec.sft_probe_sha256
 
 
 def test_preference_only_release(tmp_path: Path) -> None:

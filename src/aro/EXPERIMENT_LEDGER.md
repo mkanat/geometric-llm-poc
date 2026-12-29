@@ -655,3 +655,23 @@ Removing suggestions from the worked example while preserving its solution and t
 The local run followed the [v8 CPU protocol](#v5-focused-rl-checks-2026-12-29) using the 2K schedule, original group IDs and offsets after sharding all 16 tasks. Sample only the two new slots with domain `chat`, using ten PyTorch threads for unassisted answers, six for the final review and eight for the example without suggestions. The program repairs await isolated policy grading.
 
 All 960 sampled answers in these five conditions matched their prefixes, action masks and rewards. First-draw replay for the three table conditions covered 1,740 generated tokens in 144 trajectories with maximum ratio error 3.10e-05 against the 0.01 guard. Local receipts are in `tmp/rl-pilot-v9/guided-replayed.json`. The offline campaign check admitted one frozen pilot. No Modal job, training, held-out evaluation or promotion ran.
+
+## V5 frozen RL pilot with developer tasks (2026-12-29)
+
+**Proceed with one v9 Dr. GRPO trial.** The [H100 pilot](https://modal.com/apps/avatraxiom/main/ap-Ktwh19ZBpZPs0cilTdCyTb) on revision `0a58617` found both successful and unsuccessful draws on 67/128 prompts, above the 32 required. Of these, 44 were outside Python tool use. The model remained frozen at V5 step 3,970. No development or locked cases were scored.
+
+| Domain | Correct draws | Mixed prompts | Action tokens in mixed groups |
+| --- | ---: | ---: | ---: |
+| Word problems and arithmetic | 88/128 | 18/32 | 12,365 |
+| Python tool use | 79/128 | 23/32 | 12,913 |
+| Broad chat and Python | 35/64 | 9/16 | 2,013 |
+| Developer exercises | 18/64 | 7/16 | 241 |
+| Grounding | 55/96 | 8/24 | 4,786 |
+| Warehouse | 10/32 | 2/8 | 2,636 |
+| **Total** | **285/512** | **67/128** | **34,954** |
+
+Developer exercises produced only 241 action tokens in mixed groups. The model solved one of 16 open-ended repairs and none of the 12 revision draws. Full warehouse routes accounted for 7/20 successes, resuming for 3/4 and choosing one fallback for 0/8. Check transfer on the separate development panel. In particular, compare unassisted broad chat, coding, grounding and tools with the parent.
+
+The [pilot procedure](POST_TRAINING.md#reproduce-the-frozen-v5-pilot) used one H100, graph decode and readout v2. The worker took 177.135 seconds for 59,725 action tokens. Maximum first-batch replay ratio error was 4.09e-05 against the 0.01 guard. The campaign ledger charged $0.2525 including isolated execution, plus a previously incurred build receipt of $0.0086. The container list was empty afterward.
+
+The report and samples under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_afc2785e/rl_pilot/` have SHA-256 `f71e4a7bf7b722d00ea17e630e44b7a39728ee9b168d59ec3473ab48bafebe2c` and `a92a85279ac8fbc32e13ef03a8e853d9612c2bda6c58b0c1da948bfe7eae65bc`. Local checks reconciled all 512 prefixes, masks and group counts, reproduced 60 successful simulator calls and rescored the 336 non-Python draws. Python verdicts came from the original sandboxes.

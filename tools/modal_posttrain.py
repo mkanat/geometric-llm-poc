@@ -543,7 +543,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
         pub_examples = 0 if is_locked else plan.dev_public_examples
         eff_eval_stage = eval_stage or ("pref" if plan.targeted_preferences else "sft")
         is_sft_eval = eff_eval_stage == "sft"
-        if eff_eval_stage == "pref":
+        if eff_eval_stage in {"pref", "rl"}:
             base["sft_probe_sha256"] = plan.sft_probe_sha256
         base.update(
             {

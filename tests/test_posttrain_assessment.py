@@ -34,6 +34,19 @@ def _read(directory: Path) -> assess.Record:
     return cast("assess.Record", json.loads((directory / "telemetry.json").read_bytes()))
 
 
+@pytest.mark.parametrize("stage", ["pref", "rl"])
+def test_standalone_development_assessment(tmp_path: Path, stage: str) -> None:
+    trial = _trial(tmp_path)
+    del trial.payload["campaign_attempt"], trial.payload["approval_sha256"]
+    trial.payload.update(eval_stage=stage, eval_panel="dev")
+    trial.progress({"checking": trial.payload["parent_sha256"]})
+    record = _read(tmp_path)
+    assert record["schema"] == f"{stage}-eval-1"
+    assert record["attempt"] == tmp_path.name
+    assert record["approval_sha256"] is None
+    assert record["panel_sha256"] == trial.panel.digest()
+
+
 def test_failure_after_progress_is_preserved(tmp_path: Path) -> None:
     trial = _trial(tmp_path)
     trial.progress({"case": 1})

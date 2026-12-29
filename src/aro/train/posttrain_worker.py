@@ -116,13 +116,13 @@ from aro.train.posttrain_assessment import Assessment, public_confirmation
 from aro.train.posttrain_calibration import TRIAL_STEPS, SftCalibration, trial_summary
 from aro.train.posttrain_config import (
     DEFAULT_EVAL_MAX_NEW_TOKENS,
-    EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
     RL_RECIPE_VERSION,
     TARGETED_SIMPO_BATCHES,
     calibration_probes_for_mode,
     eval_baseline_cache_index_relpath,
+    eval_baseline_cache_version,
     gpu_hourly_rate_usd,
     sft_execution_policy,
     validate_v5_c8_parent_contract,
@@ -3391,7 +3391,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             raise ValueError(f"{label} checkpoint bytes changed")
         cache_key = stable_json_sha256(
             {
-                "cache_version": EVAL_BASELINE_CACHE_VERSION,
+                "cache_version": eval_baseline_cache_version(eval_stage_name),
                 "baseline_sha256": sha_key,
                 "panel_sha256": panel_sha,
                 "public_eval_max_examples": public_limit,
@@ -3402,7 +3402,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         cache_file = output_root / "posttrain" / "eval_cache" / f"{cache_key}.json"
         cached_rep: StageEvalReport | None = None
         answers: list[dict[str, object]] = []
-        if ctx.is_primary and (assessment is None or export_dev_preferences) and cache_file.is_file():
+        reuse_dev = panel_kind == "dev" and eval_stage_name in {"pref", "rl"}
+        if ctx.is_primary and (assessment is None or reuse_dev) and cache_file.is_file():
             raw_cached = cast("dict[str, object]", json.loads(cache_file.read_text(encoding="utf-8")))
             if raw_cached.pop("cache_sha256", None) != stable_json_sha256(raw_cached):
                 raise ValueError("Evaluation cache digest mismatch")
@@ -3560,7 +3561,8 @@ def _campaign_eval_scope(
         raise ValueError("CD2 evaluation requires strict FP32 masters on the approved device")
     model.cfg = replace(model.cfg, readout_gap_version=2)
     _ = model.eval()
-    workload = "eval_pref_v2" if payload.get("eval_stage") == "pref" else "eval_cd2_" + str(payload["approval_sha256"])
+    stage = payload.get("eval_stage")
+    workload = f"eval_{stage}_v2" if stage in {"pref", "rl"} else "eval_cd2_" + str(payload["approval_sha256"])
     tag = posttrain_compile_workload_tag(
         workload, asdict(model.cfg), dtype=str(model.token_emb.dtype),
         fp8=False, bucket_lens=[512, 1024], microbatch_tokens=CD2_DECODE_ROWS,
@@ -3792,7 +3794,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 device_type=device_type,
             )
         elif trial_mode == "eval" or (stage_str == "eval" and (
-            payload.get("campaign_attempt") or (dev.type == "cuda" and payload.get("eval_stage") == "pref")
+            payload.get("campaign_attempt") or (dev.type == "cuda" and payload.get("eval_stage") in {"pref", "rl"})
         )):
             if tok_path is None or stop_deadline_unix is None or build_dir is None or manifest is None:
                 raise ValueError("Expected tokenizer, release and deadline for CD2 assessment")

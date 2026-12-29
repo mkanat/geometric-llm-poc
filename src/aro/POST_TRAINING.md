@@ -185,6 +185,28 @@ The $1.50 ceiling covers a frozen pilot. It schedules no optimizer updates or he
 
 Group the records by `(batch_idx, group_id)`. The group ID indexes the original batch from `_make_rl_task_batch` before sharding. Each record preserves the exact token IDs and action mask, including tool results supplied by the host. The seed, tokenizer, release and recipe version identify the prompts. The worker compares the first draw per prompt in the first batch with a teacher-forced forward pass. Check `first_batch_max_replay_ratio_error` against the training guard. This sample cannot qualify a backward pass or checkpoint recovery.
 
+#### Reproduce the v9 training trial
+
+The [v9 pilot](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-developer-tasks-2026-12-29) passed. Keep the pilot and training run under the same run name so they share the campaign ledger. For an independent repeat, use a fresh name for both commands. The checked-in ceiling deliberately covers only the pilot. This trial used the same configuration with a $9 total ceiling, including $4 for RL and $5 for development evaluation. To reproduce the training plan offline after a pilot, run from the repository root.
+
+```bash
+mkdir -p tmp/rl-v9
+jq '.budget_ceiling_usd = 9 | .phase_budgets = {rl: 4, eval: 5} |
+    (.data_config, .sft_config, .pref_config, .rl_config, .eval_config) |= "../../configs/posttrain/" + .' \
+    configs/posttrain/campaign_rl.json > tmp/rl-v9/campaign.json
+PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py \
+    --config tmp/rl-v9/campaign.json --stage rl --dry-run
+```
+
+Expect one `rl` job and one `eval` job with `eval_stage=rl` on the development panel. The live launcher also reads prior spend and resume state from the runs volume. For an authorized run use the same configuration with the Modal entry point.
+
+```bash
+PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_posttrain \
+    --config tmp/rl-v9/campaign.json --stage rl --ledger-path tmp/rl-v9/ledger.json
+```
+
+Compare the final candidate against the exact V5 parent. CUDA evaluation uses the same probe qualification, strict FP32 masters, readout v2 and compiled CUDA Graph decoding as preference evaluation. The RL baseline cache has its own version. Check `rl/telemetry.jsonl` and the final boundary metadata against the counters and checkpoint hashes in the stage result. The paired reports, promotion decision and per-checkpoint numerical probes live under `eval_rl/`. The primary score averages math, basic Python, warehouse tools, Python tool use, grounding, broad chat and broad Python equally. A development gain still needs to pass the protected-domain and retention checks. This command leaves the locked panel untouched.
+
 #### Interpret the evidence
 
 For the [current recipe](../../configs/posttrain/rl.json), distinguish the pilot from a separately authorized training run.

@@ -1423,6 +1423,11 @@ def calibration_probes_for_mode(
 EVAL_BASELINE_CACHE_VERSION = "eod_chat_v8_pinned_retention"
 
 
+def eval_baseline_cache_version(eval_stage: str) -> str:
+    """Keep pre-graph RL scores out of both the cost estimate and the paired evaluation."""
+    return EVAL_BASELINE_CACHE_VERSION + ("_rl_graph_v1" if eval_stage == "rl" else "")
+
+
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     *,
     baseline_sha256: str,
@@ -1438,7 +1443,7 @@ def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     """Return deterministic `/runs`-relative index path for a cached baseline eval report."""
     blob = json.dumps(
         {
-            "prompt_format": EVAL_BASELINE_CACHE_VERSION,
+            "prompt_format": eval_baseline_cache_version(eval_stage),
             **({"preference_panel": 2} if eval_stage == "pref" else {}),
             "baseline_sha256": baseline_sha256,
             "eval_panel": eval_panel,

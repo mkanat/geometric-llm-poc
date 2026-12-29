@@ -269,11 +269,17 @@ def test_posttrain_torchrun_worker_dispatch(
     assert "--virtual-local-rank" not in seen_cmd
     assert seen_cmd[seen_cmd.index("--device-type") + 1] == "cpu"
     assert seen_spec == {"stage": "sft"}
-    _ = launch_torchrun_worker(
-        "aro.train.posttrain_worker", {"stage": "eval", "eval_stage": "pref"},
-        world_size=1, data_root=str(tmp_path), output_root=str(tmp_path), device_type="cuda",
-    )
-    assert seen_env["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    for stage in (
+        {"stage": "eval", "eval_stage": "pref"}, {"stage": "rl_pilot"}, {"stage": "rl"},
+        {"stage": "calibrate", "calibrate_for": "rl"},
+    ):
+        seen_env.clear()
+        _ = launch_torchrun_worker(
+            "aro.train.posttrain_worker", dict(stage),
+            world_size=1, data_root=str(tmp_path), output_root=str(tmp_path), device_type="cuda",
+        )
+        assert seen_env["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
 
 
 def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(capsys: pytest.CaptureFixture[str]) -> None:

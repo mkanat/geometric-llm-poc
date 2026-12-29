@@ -5,6 +5,7 @@ filegroup(
     srcs = [
         "campaign.json",
         "campaign_pref.json",
+        "campaign_rl.json",
         "campaign_v7.json",
         "campaign_v8.json",
         "data.json",
@@ -13,6 +14,7 @@ filegroup(
         "data_v8.json",
         "eval.json",
         "eval_pref.json",
+        "eval_rl.json",
         "pref.json",
         "pref_targeted.json",
         "rl.json",

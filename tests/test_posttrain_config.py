@@ -122,10 +122,16 @@ def test_checked_in_campaigns_agree_with_their_data_recipes() -> None:
             ) == pytest.approx(target)
         assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
         assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
-    # Runs and releases are stored by name, so a new campaign must not reuse either.
+    # Only a consumer that pins the published manifest may reuse an existing data build.
     assert len({loaded.run_name for loaded in campaigns}) == len(campaigns)
-    assert len({loaded.spec.build_id for loaded in campaigns}) == len(campaigns)
-    assert len({loaded.data_config.canonical_sha256() for loaded in campaigns}) == len(campaigns)
+    builds = [loaded for loaded in campaigns if loaded.spec.release_manifest_sha256 is None]
+    assert len({loaded.spec.build_id for loaded in builds}) == len(builds)
+    assert len({loaded.data_config.canonical_sha256() for loaded in builds}) == len(builds)
+    for campaign in campaigns:
+        assert any(
+            source.spec.build_id == campaign.spec.build_id and source.data_config == campaign.data_config
+            for source in builds
+        )
 
 
 def test_spec_derives_steps_and_positions_from_counts() -> None:

@@ -1067,6 +1067,16 @@ def _winning_warehouse_turns(tok: Tokenizer, w: ToolWorldState) -> list[tuple[in
         pytest.param({"stage": "pref"}, "Preference stage requires build_relpath", id="pref_without_build"),
         pytest.param({"stage": "calibrate"}, "Calibrate stage requires build_relpath", id="calibrate_without_build"),
         pytest.param({"stage": "rl"}, "RL stage requires tokenizer_path", id="rl_without_tokenizer"),
+        pytest.param(
+            {"stage": "rl_pilot", "build_relpath": _BUILD_REL, "release_manifest_sha256": "0" * 64},
+            "does not match the pinned manifest",
+            id="pilot_with_wrong_release",
+        ),
+        pytest.param(
+            {"stage": "rl_pilot", "release_manifest_sha256": "0" * 64},
+            "A release is required",
+            id="pilot_without_pinned_release",
+        ),
         pytest.param({"stage": "eval"}, "Eval stage requires tokenizer_path", id="eval_without_tokenizer"),
         pytest.param({"stage": "rl_pilot"}, "RL pilot stage requires tokenizer_path", id="pilot_without_tokenizer"),
         pytest.param(
@@ -1368,6 +1378,35 @@ def test_score_task_ids_verifies_chat_and_python_tool_answers() -> None:
         assert posttrain_worker.score_task_ids(
             task, turn, None, byte_table=bt, sandbox_backend=SubprocessSandboxBackend()
         ) == expected
+
+
+def test_rl_chat_reward_checks_owner_and_zone_in_the_generated_answer() -> None:
+    """Changing who owns the subject must change credit, even when all words survive."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    chat = _rl_batch(tok, 1, max_new_tokens=1024, max_seq_len=2048).tasks[1]
+    assert chat.task_id == "comp_chat_train_5200017"
+    assert "- Owner: Liam Cho\n- Zone: metro" in chat.prompt_turns[0].content
+    assert chat.reference_conversation
+    answer = chat.reference_conversation.turns[-1].content
+    assert "Owner is Liam Cho" in answer
+    assert "Zone is metro" in answer
+    paraphrase = answer.replace("Owner is Liam Cho", "Liam Cho is the owner").replace("Zone is metro", "Zone: metro")
+    swapped = answer.replace("Owner is Liam Cho", "Owner is metro").replace("Zone is metro", "Zone is Liam Cho")
+    for text, expected in (
+        (answer, 1.0),
+        (paraphrase, 1.0),
+        (swapped, 0.0),
+        (answer.replace("Owner is Liam Cho", "Owner is metro, according to Liam Cho"), 0.0),
+        (answer.replace("Zone is metro", "Zone is north, formerly metro"), 0.0),
+    ):
+        reward, _ = posttrain_worker.score_task_ids(
+            chat, _encode_turn(tok, text), None, byte_table=bt, sandbox_backend=SubprocessSandboxBackend()
+        )
+        assert reward == expected
 
 
 def test_rl_python_tool_tasks_cover_all_eight_families_equally() -> None:
@@ -1867,24 +1906,59 @@ def test_rl_pilot_reports_each_stratum_and_gates_on_mixed_groups(
     assert sampler.unused_turns == 0
     assert (res["batches_completed"], res["total_groups"], res["total_mixed"]) == (1, 2, 1)
     assert res["mixed_group_frac"] == pytest.approx(0.5)
+    assert (res["total_mixed_outcomes"], res["mixed_outcome_frac"]) == (1, 0.5)
     assert res["gate_passed"] is gate_passed
     shared = {"groups": 1, "all_zero": 0, "rollouts": 2, "truncation_rate": 0.0, "invalid_stop_rate": 0.0}
     assert res["strata"] == {
         "code_basic": {
+            "successes": 2, "mixed_outcomes": 0,
             **shared, "mixed": 0, "mixed_rate": 0.0, "all_one": 1, "success_rate": 1.0,
             "mean_output_tokens": float(len(golden)), "top_failure_reasons": {},
         },
         "chat_broad": {
+            "successes": 1, "mixed_outcomes": 1,
             **shared, "mixed": 1, "mixed_rate": 1.0, "all_one": 0, "success_rate": 0.5,
             "mean_output_tokens": (len(good) + len(bad)) / 2, "top_failure_reasons": {"wrong_sentence_count": 1},
         },
     }
     disk = cast("dict[str, object]", json.loads((tmp_path / "att_rl_pilot/rl_pilot_report.json").read_text(encoding="utf-8")))
     assert disk.items() <= res.items()
+    _check_pilot_samples(tmp_path / "att_rl_pilot/rl_pilot_samples.json", res["samples_sha256"], prompts[1], bad)
     # A pilot measures the frozen policy, so it trains nothing.
     assert res["checkpoint_sha256"] == pilot_payload["parent_sha256"]
     assert checkpoint.read_bytes() == before
     assert list((tmp_path / "att_rl_pilot").glob("*.pt")) == []
+
+
+def _check_pilot_samples(path: Path, digest: object, prompt: tuple[int, ...], last_answer: tuple[int, ...]) -> None:
+    assert digest == sha256_file(path)
+    samples = cast("list[dict[str, object]]", json.loads(path.read_text(encoding="utf-8")))
+    assert [r["reward"] for r in samples] == [1.0, 1.0, 1.0, 0.0]
+    assert samples[-1]["full_ids"] == [*prompt, *last_answer]
+    assert samples[-1]["action_mask"] == [False] * len(prompt) + [True] * len(last_answer)
+
+
+def test_rl_pilot_bonus_variation_alone_does_not_pass(
+    pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import RolloutBatch, RolloutTrajectory  # noqa: PLC0415
+
+    draws = tuple(
+        RolloutTrajectory(group, "math", "math_arithmetic", (1, 2), (False, True), (0.0,), reward, "im_end", None)
+        for group in range(2) for reward in (0.95, 1.0)
+    )
+
+    def collect(*_args: object, **_kwargs: object) -> tuple[RolloutBatch, int]:
+        return RolloutBatch(0, draws), 1
+
+    monkeypatch.setattr(posttrain_worker, "_collect_rl_batch", collect)
+    _, report = _run_payload(pilot_payload, tmp_path, monkeypatch)
+    assert (report["total_mixed"], report["total_mixed_outcomes"]) == (2, 0)
+    assert report["gate_passed"] is False
+    draws = draws[:-1]
+    with pytest.raises(ValueError, match="incomplete or inconsistent"):
+        _ = _run_payload(pilot_payload, tmp_path, monkeypatch)
 
 
 def test_rl_pilot_samples_the_real_policy(

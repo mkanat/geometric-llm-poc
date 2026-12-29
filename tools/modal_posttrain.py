@@ -85,7 +85,7 @@ MAX_SFT_STEPS_PER_SEGMENT = 512
 MAX_PREF_STEPS_PER_SEGMENT = 128
 MAX_RL_BATCHES_PER_SEGMENT = 64
 
-_DEFAULT_CONFIG = str(DEFAULT_CAMPAIGN_CONFIG_PATH)
+_RL_CAMPAIGN = DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_rl.json")
 app = modal.App("aro-posttrain")
 _gpu_image = mt.build_modal_image()
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
@@ -436,6 +436,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
         "parent_sha256": parent_sha256,
         "attempt_relpath": attempt_dir,
         "build_relpath": f"posttrain/data/{plan.build_id}",
+        "release_manifest_sha256": plan.release_manifest_sha256,
         "tested_code_config_sha256": plan.tested_code_config_sha256,
         "tokenizer_path": f"{mt.REMOTE_DATA_MOUNT}/{tokenizer_relpath}",
         "expected_max_seq_len": plan.max_seq_len,
@@ -652,10 +653,17 @@ class ModalStageExecutor:
         return worker_fn.remote(payload, world_size=use_world)
 
 
+def _campaign_path(config: str | Path | None, stage: str | None) -> Path:
+    """Select the V5 SFT parent for standalone RL in both entry points."""
+    if config is not None:
+        return Path(config)
+    return _RL_CAMPAIGN if stage in {"rl", "rl_pilot"} else DEFAULT_CAMPAIGN_CONFIG_PATH
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the post-training CLI parser (explicit config file + runtime routing flags)."""
     p = argparse.ArgumentParser(description="ARO 717M c8 post-training orchestrator")
-    _ = p.add_argument("--config", type=Path, default=DEFAULT_CAMPAIGN_CONFIG_PATH)
+    _ = p.add_argument("--config", type=Path, help="Campaign JSON. Standalone RL defaults to campaign_rl.json.")
     _ = p.add_argument(
         "--stage",
         choices=POSTTRAIN_STAGES,
@@ -692,11 +700,13 @@ def _apply_runtime_overrides(  # noqa: PLR0913
     """Apply provided runtime routing overrides onto a loaded campaign config."""
     spec = loaded.spec
     eff_stage = spec.stage if stage is None else cast("PostTrainStage", stage)
-    eff_eval_after: EvalAfterMode = (
-        ("off" if eff_stage in {"calibrate", "eval", "rl_pilot"} else spec.eval_after)
-        if eval_after is None
-        else cast("EvalAfterMode", eval_after)
-    )
+    eff_eval_after = spec.eval_after
+    if eval_after is not None:
+        eff_eval_after = cast("EvalAfterMode", eval_after)
+    elif eff_stage in {"calibrate", "eval", "rl_pilot"}:
+        eff_eval_after = "off"
+    elif eff_stage == "rl" and spec.stage == "rl_pilot":
+        eff_eval_after = "dev"
     updated_spec = replace(
         spec,
         stage=eff_stage,
@@ -717,7 +727,7 @@ def _apply_runtime_overrides(  # noqa: PLR0913
 def load_cli_config(ns: argparse.Namespace) -> LoadedPostTrainConfig:
     """Load campaign config from `--config` and apply CLI runtime routing overrides."""
     d = cast("dict[str, object]", vars(ns))
-    loaded = load_posttrain_config(Path(cast("Path | str", d["config"])))
+    loaded = load_posttrain_config(_campaign_path(cast("Path | None", d["config"]), cast("str | None", d["stage"])))
     return _apply_runtime_overrides(
         loaded,
         stage=cast("str | None", d["stage"]),
@@ -2269,6 +2279,10 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     )
     release_manifest = None if release_info is None else release_info.manifest
     release_manifest_sha256 = None if release_info is None else release_info.manifest_sha256
+    if release_info is not None and plan.release_manifest_sha256 is not None and (
+        release_manifest_sha256 != plan.release_manifest_sha256 or release_info.manifest.build_id != plan.build_id
+    ):
+        raise ValueError(f"Release {plan.build_id!r} does not match the pinned manifest")
     if release_info is not None and plan.tested_code_config_sha256 is not None:
         if release_info.manifest.seed != plan.seed:
             raise ValueError(f"Release seed {release_info.manifest.seed} != campaign seed {plan.seed}")
@@ -2991,7 +3005,7 @@ def run_modal_posttrain_worker(  # pragma: no cover - Modal remote GPU dispatch
 
 @app.local_entrypoint()
 def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI entrypoint
-    config: str = _DEFAULT_CONFIG,
+    config: str | None = None,
     stage: str | None = None,
     run_name: str | None = None,
     build_id: str | None = None,
@@ -3008,7 +3022,7 @@ def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI 
     build_receipt_path: str | None = None,
 ) -> None:
     """Typed Modal local entrypoint invoked by `modal run tools/modal_posttrain.py ...`."""
-    loaded = load_posttrain_config(Path(config))
+    loaded = load_posttrain_config(_campaign_path(config, stage))
     loaded = _apply_runtime_overrides(
         loaded,
         stage=stage,

@@ -852,6 +852,7 @@ py_test(
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_losses",
         "//src/aro/train:posttrain_probes",
+        "//src/aro/train:posttrain_rollouts",
         "//src/aro/train:posttrain_runner",
         "//src/aro/train:posttrain_sandbox",
         "//src/aro/train:posttrain_worker",

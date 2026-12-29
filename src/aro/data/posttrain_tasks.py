@@ -2271,6 +2271,28 @@ _CHAT_SPLIT_REGIONS: dict[TaskSplit, tuple[str, ...]] = {
 }
 
 
+def _rewrite_role_error(text: str, facts: dict[str, str]) -> str | None:
+    """Require ownership and location in free-form training rewrites, in either word order."""
+    owner, zone = re.escape(facts["owner"]), re.escape(facts["zone"])
+    # A second correct mention must not rescue an explicitly contradictory assignment.
+    for role, value in facts.items():
+        label = rf"\b{role}\b(?:\s+is\b\s*[:=]?|\s*[:=])\s*"
+        if any(not re.match(rf"{re.escape(value)}\b", text[m.end():], re.I) for m in re.finditer(label, text, re.I)):
+            return f"wrong_{role}"
+    if not re.search(
+        rf"\b(?:(?:owner(?:\s+is)?\s*[:=–-]?|owned\s+by)\s*{owner}"
+        + rf"|{owner}\s+(?:owns|is\s+(?:the\s+)?owner)|{owner}\s*\(owner\))(?=\W|$)",
+        text, re.I,
+    ):
+        return "wrong_owner"
+    if not re.search(
+        rf"\b(?:(?:zone(?:\s+is)?\s*[:=–-]?|in(?:\s+the)?)\s*{zone}|{zone}\s+zone)\b",
+        text, re.I,
+    ):
+        return "wrong_zone"
+    return None
+
+
 def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:  # noqa: PLR0911, PLR0912, PLR0914
     """Strictly verify compositional chat constraints without repairing blank lines or preambles."""
     constraints = cast("dict[str, object]", task.private_key["constraints"])
@@ -2340,6 +2362,11 @@ def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:
     for fact_tok in [str(f) for f in cast("list[object]", constraints.get("must_contain_facts", []))]:
         if re.search(rf"(?i)(?<!\w){re.escape(fact_tok)}(?!\w)", cleaned) is None:
             return False, f"missing_fact:{fact_tok}"
+
+    if "rewrite_facts" in constraints:
+        error = _rewrite_role_error(cleaned, cast("dict[str, str]", constraints["rewrite_facts"]))
+        if error:
+            return False, error
 
     if "units" in constraints:
         units = constraints["units"]
@@ -2897,6 +2924,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     # request a subset of fields. Preserve the historical dev and locked rubrics.
     is_kv = constraints["list_kind"] == "kv"
     require_all = split == "train" and not is_kv
+    if require_all:
+        constraints["rewrite_facts"] = {"owner": owner, "zone": region, "subject": subject, "status": req_word}
     constraints["must_contain_facts"] = list(
         dict.fromkeys(
             val

@@ -3745,6 +3745,28 @@ def test_preference_width_admission(tmp_path: Path) -> None:
         _ = preview(targeted, source_counts={"local_verified_lines": 2_048})
 
 
+def test_standalone_rl_uses_the_retained_sft_checkpoint_and_frozen_release(capsys: pytest.CaptureFixture[str]) -> None:
+    pilot = load_cli_config(build_arg_parser().parse_args(["--stage", "rl_pilot"]))
+    train = load_cli_config(build_arg_parser().parse_args(["--stage", "rl"]))
+    assert pilot.run_name == train.run_name
+    assert [j.kind for j in planned_jobs(pilot.spec)] == ["rl_pilot"]
+    assert [j.kind for j in planned_jobs(train.spec)] == ["rl", "eval"]
+    for cfg in (pilot, train):
+        assert cfg.spec.gpu == "H100!"
+        assert cfg.spec.build_id == "pt_cd2_v5_pref_v3"
+        assert cfg.spec.parent_path == "posttrain/aro717_v5_c8_cd2_pt_v5_sft_19ecc924/sft/checkpoint_step_003970.pt"
+        assert cfg.spec.parent_sha256 == "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643"
+        assert cfg.spec.release_manifest_sha256 == "872a14b10be19fd2b1358cb68a8a992ffbc7162c61eedcacb0b2f9cd47c4304a"
+    mp_mod.modal_main(stage="rl_pilot", dry_run=True)
+    output = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert output["plan_sha256"] == pilot.spec.canonical_sha256()
+    assert output["admitted"] is True
+    assert float(str(output["projected_total_usd"])) <= pilot.spec.budget_ceiling_usd
+    assert pilot.spec.budget_ceiling_usd == pytest.approx(1.50)
+    with pytest.raises(ValueError, match="release_manifest_sha256"):
+        _ = replace(pilot.spec, release_manifest_sha256="bad")
+
+
 def test_pilot_dry_run_is_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     config = _write_temp_campaign_config(tmp_path)
     monkeypatch.setattr(mp_mod, "run_modal_posttrain_worker", None)
@@ -3784,6 +3806,9 @@ def test_pilot_charges_rl_budget_and_preserves_parent(tmp_path: Path, monkeypatc
             spec, dry_run=False, run_name="pilot", volume_probe=probe, ledger_path=ledger_path,
         )
 
+    with pytest.raises(ValueError, match="does not match the pinned manifest"):
+        _ = run(replace(plan, release_manifest_sha256="f" * 64))
+    assert dispatched == []
     result = run(plan)
     assert result["final_parent"] == plan.parent_path
     assert load_ledger(ledger_path).phase_spent("rl") == pytest.approx(10.0)

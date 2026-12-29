@@ -384,12 +384,18 @@ def _validate_parent_and_build(
     build_rel = payload.get("build_relpath")
     expected_config = payload.get("tested_code_config_sha256")
     if not build_rel:
+        if payload.get("release_manifest_sha256") is not None:
+            raise ValueError("A release is required to verify the pinned manifest")
         if expected_config is not None:
             raise ValueError("A release is required to verify imported Python test coverage")
         return None, None, tok_path, tok_sha or ckpt_tok_sha, ckpt_corpus_sha, ""
     build_dir = _resolve_path(str(build_rel), data_root)
     # Fast digest + publication receipt check on workers (structural masks verified at immutable publication!).
     manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
+    if payload.get("release_manifest_sha256") is not None and (
+        manifest_sha != payload["release_manifest_sha256"] or manifest.build_id != build_dir.name
+    ):
+        raise ValueError(f"Release {build_dir.name!r} does not match the pinned manifest")
     if expected_config is not None:
         if manifest.seed != int(str(payload.get("seed", 42))):
             raise ValueError(f"Release seed {manifest.seed} differs from the campaign seed")
@@ -954,7 +960,7 @@ def _load_build_exclusions(
     )
 
 
-RL_RECIPE_VERSION = "v5"
+RL_RECIPE_VERSION = "v6"
 # The short grounding cell is 256 tokens in every RL and eval stage, including `long_extension`.
 _SHORT_GROUNDED_BUDGET = 256
 _NO_FINGERPRINTS: frozenset[str] = frozenset()
@@ -967,9 +973,7 @@ type _RlSlotKind = Literal[
     "grounded_answerable",
     "warehouse",
 ]
-# Pilot-calibrated 16-slot RL v4 mixture (empirically >=35% mixed groups):
-# 4 python_tool (75% mixed), 4 math_word (26% mixed), 3 grounded_answerable (29% mixed),
-# 2 math_arithmetic (29% mixed), 1 code_basic (30% mixed), 1 chat_broad, 1 warehouse.
+# Shared by the frozen pilot and training. Measure within-prompt variation on the selected parent.
 _RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
     "code_basic",
     "chat_broad",
@@ -1338,6 +1342,32 @@ def _collect_rl_batch(  # noqa: PLR0913
     return batch, len(mb1_pairs) * group_size
 
 
+def _rl_decode_layers(
+    model: AROLanguageModel,
+) -> Sequence[Callable[..., tuple[torch.Tensor, torch.Tensor]]] | None:
+    """Use the development panel's CUDA readout for both sampling and policy replay."""
+    if model.token_emb.device.type != "cuda":
+        return None
+    model.cfg = replace(model.cfg, readout_gap_version=2)
+    return compile_decode_layers(model)
+
+
+@contextmanager
+def _rl_sampling_session(
+    model: AROLanguageModel,
+    layers: Sequence[Callable[..., tuple[torch.Tensor, torch.Tensor]]] | None,
+) -> Generator[StaticInferenceSession]:
+    """Capture only the decode step. Sampling and each trajectory's RNG stay outside the graph."""
+    device = model.token_emb.device
+    was_training = model.training
+    _ = model.eval()
+    try:
+        with evaluation_numerics(device):
+            yield StaticInferenceSession(model, compiled_decode_layers=layers, graph_decode=device.type == "cuda")
+    finally:
+        _ = model.train(was_training)
+
+
 def _collect_rl_pair(  # noqa: PLR0913
     model: AROLanguageModel,
     ctx: DistributedContext,
@@ -1356,23 +1386,23 @@ def _collect_rl_pair(  # noqa: PLR0913
     stop_deadline_unix: float | None,
 ) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
     """Collect both balanced RL minibatches in one batched rollout pass while preserving per-half seeds & padding."""
-    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode_layers)
-    collected = _collect_rl_batch(
-        session,
-        ctx,
-        batch_idx=batch_idx,
-        policy_version=batch_idx,
-        tok=tok,
-        byte_table=byte_table,
-        sandbox_backend=sandbox_backend,
-        prompts_per_batch=prompts_per_batch,
-        group_size=group_size,
-        max_new_tokens=max_new_tokens,
-        seed=seed,
-        exclusions=exclusions,
-        dev=dev,
-        stop_deadline_unix=stop_deadline_unix,
-    )
+    with _rl_sampling_session(model, compiled_decode_layers) as session:
+        collected = _collect_rl_batch(
+            session,
+            ctx,
+            batch_idx=batch_idx,
+            policy_version=batch_idx,
+            tok=tok,
+            byte_table=byte_table,
+            sandbox_backend=sandbox_backend,
+            prompts_per_batch=prompts_per_batch,
+            group_size=group_size,
+            max_new_tokens=max_new_tokens,
+            seed=seed,
+            exclusions=exclusions,
+            dev=dev,
+            stop_deadline_unix=stop_deadline_unix,
+        )
     if collected is None:
         return None
     batch, cut = collected
@@ -1416,7 +1446,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     if enforce_c8 and ctx.is_primary:
         qualify_sandbox_backend(metered_backend)
     exclusions = _load_build_exclusions(build_dir, manifest=manifest)
-    compiled_decode = compile_decode_layers(model) if dev.type == "cuda" else None
+    compiled_decode = _rl_decode_layers(model)
 
     ref_model: AROLanguageModel | None = None
     if kl_coeff > 0.0:
@@ -1480,7 +1510,24 @@ class _PilotRollout(NamedTuple):
     reward: float
     stop_reason: str
     failure_reason: str | None
-    action_tokens: int
+    full_ids: tuple[int, ...]
+    action_mask: tuple[bool, ...]
+
+
+def _pilot_groups(
+    records: list[list[_PilotRollout]], batches: int, prompts_per_batch: int, group_size: int,
+) -> dict[tuple[int, int], list[_PilotRollout]]:
+    """Reassemble each global prompt once, rejecting incomplete or inconsistent groups."""
+    groups: dict[tuple[int, int], list[_PilotRollout]] = {}
+    for part in records:
+        for record in part:
+            groups.setdefault((record.batch_idx, record.group_id), []).append(record)
+    expected = {(b, g) for b in range(batches) for g in range(prompts_per_batch)}
+    if groups.keys() != expected or any(
+        len(group) != group_size or len({r.stratum for r in group}) != 1 for group in groups.values()
+    ):
+        raise ValueError("RL pilot received incomplete or inconsistent prompt groups")
+    return groups
 
 
 def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
@@ -1491,6 +1538,7 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     build_dir: Path | None,
     manifest: PostTrainManifest | None,
+    manifest_sha256: str,
     parent_sha256: str,
     attempt_dir: Path,
     dev: torch.device,
@@ -1513,47 +1561,49 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
     metered_backend = _MeteredSandboxBackend(raw_backend)
     if enforce_c8 and ctx.is_primary:
         qualify_sandbox_backend(metered_backend)
-    exclusions = _load_build_exclusions(build_dir, manifest=manifest)
-    compiled_decode = compile_decode_layers(model) if dev.type == "cuda" else None
-    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode)
-
+    exclusions = _load_build_exclusions(build_dir, manifest=manifest, expected_seed=seed)
+    compiled_decode = _rl_decode_layers(model)
     local_records: list[_PilotRollout] = []
     truncated = False
     batches_done = 0
-    for b_idx in range(num_batches):
-        collected = _collect_rl_batch(
-            session,
-            ctx,
-            batch_idx=b_idx,
-            policy_version=0,
-            tok=tok,
-            byte_table=bt,
-            sandbox_backend=metered_backend,
-            prompts_per_batch=prompts_per_batch,
-            group_size=group_size,
-            max_new_tokens=max_new_tokens,
-            seed=seed,
-            exclusions=exclusions,
-            dev=dev,
-            stop_deadline_unix=stop_deadline_unix,
-        )
-        if collected is None:
-            truncated = True
-            break
-        batch, _ = collected
-        batches_done += 1
-        local_records.extend(
-            _PilotRollout(
-                b_idx, traj.group_id, traj.stratum, traj.reward, traj.stop_reason, traj.failure_reason, sum(traj.action_mask)
+    replay_error: float | None = None
+    with _rl_sampling_session(model, compiled_decode) as session:
+        for b_idx in range(num_batches):
+            collected = _collect_rl_batch(
+                session,
+                ctx,
+                batch_idx=b_idx,
+                policy_version=0,
+                tok=tok,
+                byte_table=bt,
+                sandbox_backend=metered_backend,
+                prompts_per_batch=prompts_per_batch,
+                group_size=group_size,
+                max_new_tokens=max_new_tokens,
+                seed=seed,
+                exclusions=exclusions,
+                dev=dev,
+                stop_deadline_unix=stop_deadline_unix,
             )
-            for traj in batch.trajectories
-        )
+            if collected is None:
+                truncated = True
+                break
+            batch, _ = collected
+            if b_idx == 0 and enforce_c8:
+                # Check the first draw of each prompt against the independent full forward.
+                sample = RolloutBatch(0, batch.trajectories[::group_size]).to_single_minibatch()
+                error = max_replay_ratio_error(model, sample, chunk_size=_default_chunk_size(dev))
+                replay_error = max(all_gather_objects(error, ctx))
+            batches_done += 1
+            local_records.extend(
+                _PilotRollout(
+                    b_idx, traj.group_id, traj.stratum, traj.reward, traj.stop_reason, traj.failure_reason,
+                    traj.full_ids, traj.action_mask,
+                )
+                for traj in batch.trajectories
+            )
 
-    by_group: dict[tuple[int, int], list[_PilotRollout]] = {}
-    for part in all_gather_objects(local_records, ctx):
-        for r in part:
-            by_group.setdefault((r.batch_idx, r.group_id), []).append(r)
-
+    by_group = _pilot_groups(all_gather_objects(local_records, ctx), batches_done, prompts_per_batch, group_size)
     counts_by_stratum: dict[str, Counter[str]] = {}
     failures_by_stratum: dict[str, Counter[str]] = {}
     for grp in by_group.values():
@@ -1568,15 +1618,19 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
         elif min(rews) >= 1.0:
             counts["all_one"] += 1
         counts["rollouts"] += len(grp)
-        counts["successes"] += sum(rew > 0.0 for rew in rews)
+        # For math, both 0.95 and 1.0 mean a correct answer. Only the trace bonus differs.
+        successes = sum(rew > 0.0 for rew in rews)
+        counts["successes"] += successes
+        counts["mixed_outcomes"] += int(0 < successes < len(grp))
         counts["truncations"] += sum(r.stop_reason == "max_tokens" for r in grp)
         counts["invalid_stops"] += sum(r.stop_reason != "im_end" for r in grp)
-        counts["tokens"] += sum(r.action_tokens for r in grp)
+        counts["tokens"] += sum(sum(r.action_mask) for r in grp)
         failures_by_stratum.setdefault(st, Counter()).update(
             r.failure_reason for r in grp if r.failure_reason is not None
         )
     total_groups = len(by_group)
     total_mixed = sum(c["mixed"] for c in counts_by_stratum.values())
+    mixed_outcomes = sum(c["mixed_outcomes"] for c in counts_by_stratum.values())
 
     elapsed_s = time.perf_counter() - t_pilot0
     hourly_rate = _hourly_rate_from_payload(payload, ctx.world_size, device_type)
@@ -1587,10 +1641,12 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
         strata_summary[st] = {
             "groups": c["groups"],
             "mixed": c["mixed"],
+            "mixed_outcomes": c["mixed_outcomes"],
             "mixed_rate": round(c["mixed"] / c["groups"], 4),
             "all_zero": c["all_zero"],
             "all_one": c["all_one"],
             "rollouts": c["rollouts"],
+            "successes": c["successes"],
             "success_rate": round(c["successes"] / c["rollouts"], 4),
             "truncation_rate": round(c["truncations"] / c["rollouts"], 4),
             "invalid_stop_rate": round(c["invalid_stops"] / c["rollouts"], 4),
@@ -1598,17 +1654,30 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
             "top_failure_reasons": dict(sorted(failures_by_stratum[st].items(), key=lambda kv: (-kv[1], kv[0]))[:5]),
         }
     mixed_frac = total_mixed / float(total_groups) if total_groups > 0 else 0.0
+    outcome_frac = mixed_outcomes / total_groups if total_groups else 0.0
     out: dict[str, object] = {
         "stage": "rl_pilot",
         "recipe_version": RL_RECIPE_VERSION,
         "checkpoint": str(payload["parent_checkpoint"]),
         "checkpoint_sha256": parent_sha256,
+        "release_manifest_sha256": manifest_sha256,
+        "exclusion_sha256": manifest.exclusion_sha256 if manifest else None,
+        "seed": seed,
+        "group_size": group_size,
+        "prompts_per_batch": prompts_per_batch,
+        "max_new_tokens": max_new_tokens,
+        "requested_batches": num_batches,
+        "graph_decode": session.graph_decode,
+        "readout_gap_version": model.cfg.readout_gap_version,
+        "first_batch_max_replay_ratio_error": replay_error,
         "batches_completed": batches_done,
         "total_groups": total_groups,
         "total_mixed": total_mixed,
         "mixed_group_frac": round(mixed_frac, 4),
+        "total_mixed_outcomes": mixed_outcomes,
+        "mixed_outcome_frac": round(outcome_frac, 4),
         "min_mixed_frac": min_mixed_frac,
-        "gate_passed": (not truncated) and total_groups > 0 and mixed_frac >= min_mixed_frac,
+        "gate_passed": (not truncated) and total_groups > 0 and outcome_frac >= min_mixed_frac,
         "mixed_groups_per_usd": round(total_mixed / max(1e-6, gpu_spend + sb_spend), 2)
         if (gpu_spend + sb_spend) > 0.0
         else 0.0,
@@ -1619,6 +1688,12 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
     if truncated:
         out["stopped_early_reason"] = "wall_clock_deadline_reached"
     if ctx.is_primary:
+        # Keep generated text and tool actions private. The report only publishes a digest.
+        out["samples_sha256"] = atomic_write_json(
+            attempt_dir / "rl_pilot_samples.json",
+            [r._asdict() for key in sorted(by_group) for r in by_group[key]],
+            indent=0,
+        )
         _ = atomic_write_json(attempt_dir / "rl_pilot_report.json", out)
     return out
 
@@ -1641,7 +1716,7 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
     cal_prompts = int(str(payload.get("prompts_per_batch", max(16, 2 * ctx.world_size))))
     cal_group = int(str(payload.get("group_size", 4)))
     cal_exclusions = _load_build_exclusions(build_dir, manifest=manifest)
-    cal_compiled_decode = compile_decode_layers(rl_probe_model)
+    cal_compiled_decode = _rl_decode_layers(rl_probe_model)
     total_act_toks = 0
     total_trajs = 0
     t_r0 = 0.0
@@ -3593,6 +3668,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 tok=tok,
                 build_dir=build_dir,
                 manifest=manifest,
+                manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
                 attempt_dir=attempt_dir,
                 dev=dev,

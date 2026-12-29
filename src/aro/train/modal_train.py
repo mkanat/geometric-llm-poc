@@ -339,7 +339,11 @@ def launch_torchrun_worker(  # noqa: PLR0913
             "TORCHINDUCTOR_COMPILE_THREADS": "4",
             "OMP_NUM_THREADS": "4",
         }
-        if spec_payload.get("campaign_attempt") or spec_payload.get("eval_stage") == "pref":
+        if (
+            spec_payload.get("campaign_attempt") or spec_payload.get("eval_stage") == "pref"
+            or spec_payload.get("stage") in {"rl", "rl_pilot"}
+            or spec_payload.get("calibrate_for") in {"rl", "all"}
+        ):
             env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         _ = subprocess.run(cmd, env=env, check=True)  # noqa: S603
         return cast("dict[str, object]", json.loads(res_path.read_text(encoding="utf-8")))

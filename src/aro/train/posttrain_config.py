@@ -161,9 +161,11 @@ def _load_json_object(path: Path, label: str) -> dict[str, object]:
     return {str(k): v for k, v in cast("dict[object, object]", raw).items()}
 
 
-def _load_schema_object(path: Path, label: str, known_keys: tuple[str, ...]) -> dict[str, object]:
+def _load_schema_object(
+    path: Path, label: str, known_keys: tuple[str, ...], *, optional: tuple[str, ...] = (),
+) -> dict[str, object]:
     raw = _load_json_object(path, label)
-    reject_unknown_keys(label, raw, known_keys)
+    reject_unknown_keys(label, raw, (*known_keys, *optional))
     missing = [k for k in known_keys if k not in raw]
     if missing:
         raise ValueError(f"Missing required {label} keys: {missing}")
@@ -648,6 +650,7 @@ class PostTrainSpec:
     calibrate_for: CalibrateForMode = "all"
     seed: int = 42
     build_id: str = "pt_cd2_v4"
+    release_manifest_sha256: str | None = None
     tested_code_config_sha256: str | None = None
     parent_path: str | None = None
     parent_sha256: str | None = None
@@ -813,11 +816,15 @@ class PostTrainSpec:
             raise ValueError("budget_ceiling_usd must be finite and positive")
         if self.parent_sha256 is not None and not _is_hex_sha256(self.parent_sha256):
             raise ValueError(f"parent_sha256 must be 64 lowercase hex chars, got {self.parent_sha256!r}")
+        if self.release_manifest_sha256 is not None and not _is_hex_sha256(self.release_manifest_sha256):
+            raise ValueError("release_manifest_sha256 must be 64 lowercase hex chars")
 
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
         d["sft_execution"] = sft_execution_policy(self.sft_fp8)
+        if self.release_manifest_sha256 is None:
+            del d["release_manifest_sha256"]
         if self.tested_code_config_sha256 is None:
             del d["tested_code_config_sha256"]
         if not self.targeted_preferences:
@@ -850,6 +857,8 @@ class PostTrainSpec:
             "parent_path": self.parent_path,
             "parent_sha256": eff_parent_sha,
         }
+        if self.release_manifest_sha256 is not None:
+            payload["release_manifest_sha256"] = self.release_manifest_sha256
         if norm in {"sft", "calibration"}:
             payload["sft_execution"] = sft_execution_policy(self.sft_fp8)
             payload["sft_probe_sha256"] = self.sft_probe_sha256
@@ -997,6 +1006,7 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
             "rl_config",
             "eval_config",
         ),
+        optional=("release_manifest_sha256",),
     )
 
     def _aspect_path(key: str) -> Path:
@@ -1122,6 +1132,7 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         calibrate_for=parse_choice("EvalConfig.calibrate_for", eval_raw["calibrate_for"], CALIBRATE_FOR_MODES),
         seed=_require_int(camp, "seed", "PostTrainCampaignConfig"),
         build_id=_require_str(camp, "build_id", "PostTrainCampaignConfig"),
+        release_manifest_sha256=_optional_str(camp, "release_manifest_sha256", "PostTrainCampaignConfig"),
         parent_path=_optional_str(camp, "parent_path", "PostTrainCampaignConfig"),
         parent_sha256=None if parent_sha_raw is None else parent_sha_raw.lower(),
     )

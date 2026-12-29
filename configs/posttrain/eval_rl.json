@@ -1,0 +1,11 @@
+{
+  "panel": "dev",
+  "eval_after": "off",
+  "dev_cases_per_domain": 128,
+  "max_new_tokens": 1024,
+  "public_examples": 128,
+  "calibrate_for": "rl",
+  "reference_checkpoint": null,
+  "reference_sha256": null,
+  "reference_report_path": null
+}

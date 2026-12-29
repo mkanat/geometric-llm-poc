@@ -68,7 +68,7 @@ def test_generated_warehouse_traces_and_budget_boundary(turns: int) -> None:
     )
     cost = world.expected_final_total
     for budget in (0, cost - 1, cost, cost + 1):
-        updated = replace(world, budget_limit=budget, within_budget=cost <= budget)
+        updated = replace(world, budget_limit=budget)
         messages = _messages(make_tool_world_reference_conversation(updated))
         assert check_action_conversation(messages) == f"warehouse_{turns}"
 
@@ -136,7 +136,7 @@ def test_warehouse_rejects_invalid_actions_and_observations(
 ) -> None:
     world = make_tool_world(371)
     if target == "budget_negative":
-        world = replace(world, budget_limit=-1, within_budget=False)
+        world = replace(world, budget_limit=-1)
     messages = _messages(make_tool_world_reference_conversation(world))
     if target == "request":
         request = text_value(messages[1]["content"])

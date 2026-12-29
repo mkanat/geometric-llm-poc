@@ -57,7 +57,6 @@ def make_warehouse_eval(  # noqa: PLR0913
         world,
         quote_only=True,
         budget_limit=world.expected_final_total + margin,
-        within_budget=margin >= 0,
     )
     task = world.to_task()
     system, user = task.prompt_turns

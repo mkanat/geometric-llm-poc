@@ -10,10 +10,12 @@ evidence placement). Public prompts and private grading keys are strictly separa
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import random
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, cast
@@ -404,16 +406,10 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         if request_think
         else " Write the final answer inside \\boxed{...}."
     )
-    canon = ""
     answer_format: Literal["integer", "reduced_rational"] = "integer"
-    prompt = ""
-    think_body = ""
-    answer_str = ""
-    sol_text = ""
 
     if level == 1:
         (a_lo, a_hi), (b_lo, b_hi), (c_lo, c_hi) = _MATH_L1_RANGES[difficulty]
-        a, b, c = a_lo, b_lo, c_lo
         for _ in range(256):
             a = rng.randint(a_lo, a_hi)
             b = rng.randint(b_lo, b_hi)
@@ -432,19 +428,15 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             think_body += f"\nVerify by reversing both operations. {ans} + {c} = {prod} and {prod} / {a} = {b}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
-        answer_format = "integer"
     elif level == 2:
         (n_lo, n_hi), (d_lo, d_hi) = _MATH_L2_RANGES[difficulty]
-        n1, d1, n2, d2 = 1, 2, 1, 3
-        f1 = Fraction(n1, d1)
-        f2 = Fraction(n2, d2)
         want_reducible: bool | None = bool(rng.getrandbits(1)) if split == "train" else None
         for attempt in range(256):
             n1, d1 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
             n2, d2 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
             # Balance the reduction the student actually sees in the trace.
-            raw_num, raw_den = (n1 + n2, d1) if d1 == d2 else (n1 * d2 + n2 * d1, d1 * d2)
-            is_red = math.gcd(raw_num, raw_den) > 1
+            num, den = (n1 + n2, d1) if d1 == d2 else (n1 * d2 + n2 * d1, d1 * d2)
+            is_red = math.gcd(num, den) > 1
             if want_reducible is not None and attempt < 192 and is_red != want_reducible:
                 continue
             f1 = Fraction(n1, d1)
@@ -459,7 +451,6 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         prompt = f"Express {n1}/{d1} + {n2}/{d2} as a reduced fraction or integer.{think_instr}"
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         if d1 == d2:
-            num, den = n1 + n2, d1
             think_body = (
                 f"Fractions: {n1}/{d1} + {n2}/{d2} (same denominator {d1})\n"
                 f"Numerator: {n1} + {n2}\n"
@@ -469,7 +460,6 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             )
         else:
             c1, c2 = n1 * d2, n2 * d1
-            num, den = c1 + c2, d1 * d2
             think_body = (
                 f"Fractions: {n1}/{d1} + {n2}/{d2}\n"
                 f"Cross 1: {n1} * {d2}\n"
@@ -495,7 +485,6 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         answer_format = "reduced_rational"
     else:
         (a_lo, a_hi), (x_lo, x_hi), (b_lo, b_hi) = _MATH_L3_RANGES[difficulty]
-        a, x, b = a_lo, 1, 3
         for _ in range(256):
             a = rng.randint(a_lo, a_hi)
             x = rng.randint(x_lo, x_hi)
@@ -524,7 +513,6 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             f"Verify x = {x}: {a} * {_fmt_rhs(x)} = {a * x}, {sub_check}"
         )
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
-        answer_format = "integer"
 
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(
@@ -713,11 +701,7 @@ def make_primitive_math(
     """Generate a split-partitioned primitive base-10 arithmetic task (`mul`, `add_sub`, `div_reduce`, `compare`)."""
     rng = _rng_for(f"prim_math_{op}_{split}", seed)
 
-    prompt = ""
-    trace = ""
-    answer_str = ""
-    canon = ""
-    answer_format: Literal["integer", "reduced_rational", "boolean"] = "integer"
+    answer_format: Literal["integer", "reduced_rational", "boolean"]
     for _ in range(256):
         if op == "mul":
             prompt, trace, answer_str, canon = _sample_primitive_mul(rng)
@@ -789,7 +773,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         boxes = rng.randint(4, hi_mul)
         per_box = rng.randint(3, hi_small)
         total = boxes * per_box
-        sold = rng.randint(5, max(6, total - 4))
+        sold = rng.randint(5, total - 4)
         rem = total - sold
         # Asking for sales or the remainder reveals the same partition.
         canon = f"wp0:{_product_key((boxes, per_box))}:{min(sold, rem)}"
@@ -831,7 +815,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
         q1 = rng.randint(2, hi_small)
         p1 = rng.randint(3, hi_small)
         q2 = rng.randint(2, hi_small)
-        p2 = rng.randint(2, max(4, hi_small // 2 + 2))
+        p2 = rng.randint(2, hi_small // 2 + 2)
         c1, c2 = q1 * p1, q2 * p2
         spent = c1 + c2
         paid = ((spent // 10) + rng.randint(1, 5)) * 10
@@ -937,7 +921,7 @@ def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
     red = rng.randint(4, hi_mul)
     mult = rng.randint(2, 4)
     blue = red * mult
-    diff = rng.randint(2, max(3, blue - 3))
+    diff = rng.randint(2, blue - 3)
     green = blue - diff
     red_blue = red + blue
     ans = red_blue + green
@@ -1013,6 +997,8 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         third_name = rng.choice([n for n in _WORD_PROB_NAMES if n not in {name, other_name}])
         b_rel = f"{d1_eff} more" if b_more else f"{d1_eff} fewer"
         c_rel = f"{d2_eff} more" if c_more else f"{d2_eff} fewer"
+        step_b = render_add_steps(a_val, d1_eff) if b_more else render_sub_steps(a_val, d1_eff)
+        step_c = render_add_steps(b_val, d2_eff) if c_more else render_sub_steps(b_val, d2_eff)
         canon = f"wp_nested_diff:{int(ask_total)}:{a_val}:{b_val}:{c_val}"
         if ask_total:
             ab = a_val + b_val
@@ -1022,8 +1008,6 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
                 f"and {third_name} collected {c_rel} {item} than {other_name}. "
                 f"How many {item} did all three collect together? Write the final answer inside \\boxed{{...}}."
             )
-            step_b = render_add_steps(a_val, d1_eff) if b_more else render_sub_steps(a_val, d1_eff)
-            step_c = render_add_steps(b_val, d2_eff) if c_more else render_sub_steps(b_val, d2_eff)
             trace = "\n".join(
                 (
                     _wp_step(f"{other_name}'s {item}", item, step_b),
@@ -1042,8 +1026,6 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
                 else f"{name} owns {a_val} {item}, {other_name} owns {b_rel} than {name}, and {third_name} owns {c_rel} than {other_name}. "
                 + f"How many {item} does {third_name} own? Write the final answer inside \\boxed{{...}}."
             )
-            step_b = render_add_steps(a_val, d1_eff) if b_more else render_sub_steps(a_val, d1_eff)
-            step_c = render_add_steps(b_val, d2_eff) if c_more else render_sub_steps(b_val, d2_eff)
             trace = "\n".join(
                 (
                     _wp_step(f"{other_name}'s {item}", item, step_b),
@@ -1060,7 +1042,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         g_pf = math.gcd(factor_num, 100)
         red_num = factor_num // g_pf
         red_den = 100 // g_pf
-        unit_k = rng.randint(3, max(8, hi_mul // 2 + 4))
+        unit_k = rng.randint(3, hi_mul // 2 + 4)
         orig = unit_k * red_den
         new_val = unit_k * red_num
         ans = orig
@@ -1097,7 +1079,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         # Fractions of a remainder (exact divisibility guaranteed by construction).
         d1 = rng.choice((2, 3, 4, 5))
         d2 = rng.choice((2, 3, 4, 5))
-        k_mult = rng.randint(2, max(5, hi_small // 2 + 2))
+        k_mult = rng.randint(2, hi_small // 2 + 2)
         total = d1 * d2 * k_mult
         used1 = total // d1
         rem1 = total - used1
@@ -1125,7 +1107,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         # Money in cents (convert dollars.cents -> exact integer cents).
         q1 = rng.randint(2, min(9, hi_small))
         p1_cents = rng.randint(1, 4) * 100 + rng.choice((15, 25, 35, 45, 55, 65, 75, 85, 95))
-        q2 = rng.randint(2, min(8, hi_small))
+        q2 = rng.randint(2, 8)
         p2_cents = rng.choice((35, 45, 55, 65, 75, 85, 95, 115, 125))
         c1 = q1 * p1_cents
         c2 = q2 * p2_cents
@@ -1208,7 +1190,7 @@ def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
         while r_a == r_b:
             r_b = rng.randint(2, 6)
         parts = r_a + r_b
-        share_unit = rng.randint(4, max(10, hi_mul // 2 + 4))
+        share_unit = rng.randint(4, hi_mul // 2 + 4)
         total = parts * share_unit
         ask_first = bool(rng.getrandbits(1))
         ans = (r_a * share_unit) if ask_first else (r_b * share_unit)
@@ -1308,14 +1290,8 @@ def make_word_problem(  # noqa: PLR0914
     if difficulty != "c2" and split != "train":
         raise ValueError(f"Word problem difficulty={difficulty!r} is only permitted on split='train'")
     rng = _rng_for(f"word_prob_{split}_{difficulty}", seed)
-    hi_mul = {"c1": 12, "c2": 28, "c3": 55}[difficulty]
-    hi_small = {"c1": 8, "c2": 14, "c3": 24}[difficulty]
+    hi_mul, hi_small = {"c1": (12, 8), "c2": (28, 14), "c3": (55, 24)}[difficulty]
 
-    fam_name = ""
-    prompt = ""
-    think_body = ""
-    ans = 0
-    canon = ""
     for _ in range(256):
         fam = rng.randrange(15)
         name = rng.choice(_WORD_PROB_NAMES)
@@ -1369,17 +1345,15 @@ def _make_unique_panel(  # noqa: PLR0913
     seen_canon: set[str] = set()
     for i in range(count):
         base_seed = ns_base + seed * 10_000 + i
-        chosen: Task | None = None
         for attempt in range(max_attempts):
             cand = make_candidate(base_seed + attempt * 10_000_000, i)
             canon = str(cand.private_key["canonical_key"])
             if canon not in seen_canon:
                 seen_canon.add(canon)
-                chosen = cand
+                tasks.append(cand)
                 break
-        if chosen is None:  # pragma: no cover - parameter pools vastly exceed panel sizes
+        else:  # pragma: no cover - parameter pools vastly exceed panel sizes
             raise ValueError(f"Exhausted unique {label} candidates at split={split!r}, index={i}")
-        tasks.append(chosen)
     return tasks
 
 
@@ -1423,11 +1397,13 @@ def _render_lang_code(  # noqa: PLR0911, PLR0913, PLR0917
     variant: int,
     k: int,
     aux: int,
-    lo_op: str,
     hi_op: str,
-    lo_sym: str,
+    *,
+    include_lo: bool,
 ) -> str:
     cap = k + aux
+    lo_op = ">=" if include_lo else ">"
+    lo_sym = "<=" if include_lo else "<"
     if lang == "python":
         if variant == 0:
             return f"def solve(nums: list[int]) -> int:\n    return sum(x for x in nums if {k} {lo_sym} x {hi_op} {cap})\n"
@@ -1508,14 +1484,12 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
 ) -> tuple[str, str, str, list[list[int]], Callable[[list[int]], int]]:
     """Build one verified multi-language task variant with boundary tests and non-equivalent mutation."""
     lo_op = ">=" if flip_op else ">"
-    wrong_lo_op = ">" if flip_op else ">="
     lo_sym = "<=" if flip_op else "<"
-    wrong_lo_sym = "<" if flip_op else "<="
     hi_op = "<" if flip_op else "<="
     cap = k + aux
     header = _CODE_LANG_HEADERS[lang]
-    golden = _render_lang_code(lang, variant, k, aux, lo_op, hi_op, lo_sym)
-    wrong = _render_lang_code(lang, variant, k, aux, wrong_lo_op, hi_op, wrong_lo_sym)
+    golden = _render_lang_code(lang, variant, k, aux, hi_op, include_lo=flip_op)
+    wrong = _render_lang_code(lang, variant, k, aux, hi_op, include_lo=not flip_op)
 
     if variant == 0:
         prompt = f"{header} returning the sum of elements `x` with `{k} {lo_sym} x {hi_op} {cap}`."
@@ -1596,11 +1570,6 @@ def make_code(  # noqa: PLR0912, PLR0914
 ) -> Task:
     """Generate a split-partitioned pure-function coding task with pretested non-equivalent mutation."""
     rng = _rng_for(f"code_{language}_{split}", seed)
-    canon = ""
-    golden = ""
-    wrong = ""
-    prompt = ""
-    cases: list[JsonValue] = []
     for _ in range(512):
         variant = rng.randint(0, 5)
         k = rng.randint(-200, 500)
@@ -1627,7 +1596,7 @@ def make_code(  # noqa: PLR0912, PLR0914
         golden, wrong, prompt, raw_inputs, g_fn = _build_code_variant(
             language, variant, k, aux, flip_op, rng
         )
-        cases = [{"args": [list(a)], "expected": g_fn(a)} for a in raw_inputs]
+        cases: list[JsonValue] = [{"args": [list(a)], "expected": g_fn(a)} for a in raw_inputs]
         break
     else:  # pragma: no cover - unreachable with 512 draws
         raise RuntimeError(f"Failed to generate verified non-equivalent {language} code task")
@@ -1703,14 +1672,6 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if train_easy and split != "train":
         raise ValueError("train_easy is only permitted on split='train'")
     rng = _rng_for(f"grounded_{split}_easy" if train_easy else f"grounded_{split}", seed)
-    lead = _GROUNDED_NAMES[0]
-    distractor_lead = _GROUNDED_NAMES[1]
-    project = _GROUNDED_PROJECTS[0]
-    city_a, city_b = _GROUNDED_CITIES[0], _GROUNDED_CITIES[1]
-    base_cost = 10 if train_easy else 120
-    swap_cost = 25 if train_easy else 150
-    units = 2 if train_easy else 3
-    canon = ""
     for _ in range(256):
         lead = rng.choice(_GROUNDED_NAMES)
         distractor_lead = rng.choice([n for n in _GROUNDED_NAMES if n != lead])
@@ -1752,14 +1713,10 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if variant == "missing":
         other_proj = rng.choice([p for p in _GROUNDED_PROJECTS if p != project])
         other_city = rng.choice([c for c in _GROUNDED_CITIES if c not in {city_a, city_b}])
-        facts = [
-            facts[0],
-            facts[1],
-            (
-                "unrelated_price",
-                f"Current unit cost for Project {other_proj} at hub {other_city} is {active_cost} credits.",
-            ),
-        ]
+        facts[2] = (
+            "unrelated_price",
+            f"Current unit cost for Project {other_proj} at hub {other_city} is {active_cost} credits.",
+        )
 
     docs: list[tuple[str, str]] = [*facts, distractor]
     rng_pos = _rng_for("grounded_reorder" if variant == "reordered" else "grounded_order", seed)
@@ -1771,8 +1728,8 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         'Reply with JSON: {"answer": <int or "INSUFFICIENT_EVIDENCE">, "evidence_ids": [<DOC IDs>]}.'
     )
     # Build filler documents in O(N) time to scale cleanly to short / 4K / 8K budgets!
-    target_prompt_tokens = max(128, int(budget * 0.72))
-    max_prompt_tokens = max(128, budget - 96)
+    target_prompt_tokens = int(budget * 0.72)
+    max_prompt_tokens = budget - 96
     base_str = "\n".join(f"[DOC-{i + 1:03d}] {text}" for i, (_, text) in enumerate(docs)) + "\n\n" + question
     est_tokens = len(encode_literal(tok, base_str))
     filler_idx = 0
@@ -1797,19 +1754,18 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rng_ids = _rng_for("grounded_docids", seed)
     doc_nums = list(range(10, 10 + len(docs) + 12))
     rng_ids.shuffle(doc_nums)
-    doc_labels = [f"DOC-{doc_nums[i]:02d}" for i in range(len(docs))]
-    evidence_ids: list[JsonValue] = [
-        doc_labels[i] for i, (tag, _) in enumerate(docs) if tag.startswith("fact_")
-    ]
-    prompt_body = "\n".join(f"[{doc_labels[i]}] {text}" for i, (_, text) in enumerate(docs)) + "\n\n" + question
+    doc_labels = [f"DOC-{num:02d}" for num in doc_nums[: len(docs)]]
+    prompt_body = "\n".join(f"[{label}] {text}" for label, (_, text) in zip(doc_labels, docs, strict=True)) + "\n\n" + question
+    tag_to_label = {tag: label for label, (tag, _) in zip(doc_labels, docs, strict=True)}
     insufficient = variant == "missing"
     expected_answer: JsonValue = "INSUFFICIENT_EVIDENCE" if insufficient else total
-    expected_evidence: list[JsonValue] = [] if insufficient else evidence_ids
+    expected_evidence: list[JsonValue] = (
+        [] if insufficient else [label for tag, label in tag_to_label.items() if tag.startswith("fact_")]
+    )
     ref_json = json.dumps(
         {"answer": expected_answer, "evidence_ids": expected_evidence},
         separators=(",", ":"),
     )
-    tag_to_label = {tag: doc_labels[i] for i, (tag, _) in enumerate(docs)}
     assign_id = tag_to_label["fact_assign"]
     order_id = tag_to_label["fact_order"]
     user_turn = ChatTurn(role="user", content=prompt_body)
@@ -1932,17 +1888,30 @@ class ToolWorldState:
     backup_handling_fee: int
     shipping_per_unit: int
     tools: tuple[ToolDeclaration, ...]
-    expected_final_total: int
-    within_budget: bool
+    max_turns: int
+    offline_warehouses: tuple[str, ...]
+    tariff_fee: int
+    carrier_fee: int
+    catalog_context: str
+    canonical_key: str
+    quote_only: bool
     transitions_done: tuple[str, ...] = ()
     used_call_ids: frozenset[str] = frozenset()
-    max_turns: int = 4
-    offline_warehouses: tuple[str, ...] = ()
-    tariff_fee: int = 0
-    carrier_fee: int = 0
-    catalog_context: str = ""
-    canonical_key: str = ""
-    quote_only: bool = False
+
+    @property
+    def expected_final_total(self) -> int:
+        """Return the cost of the goods, shipping and every fee."""
+        return (
+            self.quantity * (self.unit_price + self.shipping_per_unit)
+            + self.backup_handling_fee
+            + self.tariff_fee
+            + self.carrier_fee
+        )
+
+    @property
+    def within_budget(self) -> bool:
+        """Return whether the final total fits the budget limit."""
+        return self.expected_final_total <= self.budget_limit
 
     def required_call_sequence(self) -> tuple[tuple[str, str, dict[str, JsonValue]], ...]:
         """Return the exact ordered `(transition_tag, tool_name, args)` chain for this world."""
@@ -2037,17 +2006,6 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
         raise ValueError("train_easy is only permitted on split='train'")
     rng = _rng_for(f"tool_world_{turns}_{split}_easy" if train_easy else f"tool_world_{turns}_{split}", seed)
     warehouses_pool = ["west", "central", "east", "north", "south", "pacific"]
-    sku = "SKU-100"
-    quantity = 2 if train_easy else 4
-    unit_price = 5 if train_easy else 8
-    primary = "west"
-    backup = "east"
-    extra_offline: tuple[str, ...] = ()
-    handling_fee = 5 if train_easy else 10
-    ship_per_unit = 1 if train_easy else 2
-    tariff_fee = 0
-    carrier_fee = 0
-    canon = ""
 
     # Determine how many extra offline warehouses to chain to hit exact `turns` sequential calls:
     # base (4) = lookup + primary + backup + quote;
@@ -2073,7 +2031,7 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
             carrier_fee = rng.randint(4, 20) if turns >= 7 else 0
         picked = rng.sample(warehouses_pool, 2 + n_extra_offline)
         primary = picked[0]
-        extra_offline = tuple(picked[1 : 1 + n_extra_offline])
+        extra_offline = tuple(picked[1:-1])
         backup = picked[-1]
         canon = f"tool:{turns}:{sku}:{quantity}:{unit_price}:{primary}:{backup}:{handling_fee}:{ship_per_unit}"
         if _split_bucket(canon) == split:
@@ -2091,7 +2049,7 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
     # Optional long-context operations catalog for 4K / 8K Max tool-world training and evaluation.
     catalog_context = ""
     if context_budget >= 1024 and tok is not None:
-        target_ctx = max(512, int(context_budget * 0.60))
+        target_ctx = int(context_budget * 0.60)
         lines: list[str] = []
         est = 0
         idx = 0
@@ -2122,8 +2080,6 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
             if turns >= 7
             else (_SIM_TOOLS_TARIFF if turns == 6 else _SIM_TOOLS_BASE)
         ),
-        expected_final_total=total,
-        within_budget=total <= budget_limit,
         max_turns=turns,
         offline_warehouses=extra_offline,
         tariff_fee=tariff_fee,
@@ -2134,10 +2090,9 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
     )
 
 
-def _exec_single_tool(world: ToolWorldState, call: ToolCall, transitions: list[str]) -> JsonValue:
+def _exec_single_tool(world: ToolWorldState, call: ToolCall) -> JsonValue:
     """Answer one call already checked against `expected_next_call`."""
     if call.name == "lookup_inventory":
-        transitions.append("lookup_inventory")
         resp: dict[str, JsonValue] = {
             "sku": world.sku,
             "unit_price": world.unit_price,
@@ -2151,32 +2106,26 @@ def _exec_single_tool(world: ToolWorldState, call: ToolCall, transitions: list[s
     if call.name == "check_warehouse":
         wh = call.arguments["warehouse"]
         if wh == world.primary_warehouse:
-            transitions.append("check_warehouse_primary")
             nxt = world.offline_warehouses[0] if world.offline_warehouses else world.backup_warehouse
             return {"warehouse": wh, "status": "offline", "error": "warehouse_maintenance", "next_fallback": nxt}
         for idx, off_wh in enumerate(world.offline_warehouses):
             if wh == off_wh:
-                transitions.append(f"check_warehouse_offline_{idx}")
                 nxt = (
                     world.offline_warehouses[idx + 1]
                     if idx + 1 < len(world.offline_warehouses)
                     else world.backup_warehouse
                 )
                 return {"warehouse": wh, "status": "offline", "error": "warehouse_capacity", "next_fallback": nxt}
-        transitions.append("check_warehouse_backup")
         return {"warehouse": wh, "status": "online", "handling_fee": world.backup_handling_fee}
     if call.name == "check_tariff":
-        transitions.append("check_tariff")
         return {"sku": world.sku, "warehouse": world.backup_warehouse, "tariff_fee": world.tariff_fee}
     if call.name == "quote_shipment":
-        transitions.append("quote_shipment")
         return {
             "warehouse": world.backup_warehouse,
             "quantity": world.quantity,
             "shipping_cost": world.quantity * world.shipping_per_unit,
             "handling_fee": world.backup_handling_fee,
         }
-    transitions.append("verify_carrier")
     return {
         "warehouse": world.backup_warehouse,
         "quantity": world.quantity,
@@ -2190,19 +2139,16 @@ def advance(
     calls: Sequence[ToolCall],
 ) -> tuple[ToolWorldState, ChatTurn]:
     """Execute expected tool calls with unused IDs in order, binding responses to exact call IDs."""
-    transitions = list(world.transitions_done)
-    used_ids = set(world.used_call_ids)
-    responses: list[ToolResponse] = []
-    for call in calls:
-        used_ids.add(call.id)
-        payload = _exec_single_tool(world, call, transitions)
-        responses.append(ToolResponse(id=call.id, name=call.name, content=payload))
+    done = len(world.transitions_done) + len(calls)
     next_world = replace(
         world,
-        transitions_done=tuple(transitions),
-        used_call_ids=frozenset(used_ids),
+        transitions_done=tuple(tag for tag, _, _ in world.required_call_sequence()[:done]),
+        used_call_ids=world.used_call_ids.union(call.id for call in calls),
     )
-    return next_world, ChatTurn(role="tool", tool_responses=tuple(responses))
+    responses = tuple(
+        ToolResponse(id=call.id, name=call.name, content=_exec_single_tool(world, call)) for call in calls
+    )
+    return next_world, ChatTurn(role="tool", tool_responses=responses)
 
 
 def expected_next_call(world: ToolWorldState) -> tuple[str, dict[str, JsonValue]] | None:
@@ -2339,7 +2285,7 @@ def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:
         return False, "wrong_line_count"
 
     first_line = constraints.get("first_line")
-    if isinstance(first_line, str) and (not lines or lines[0] != first_line):
+    if isinstance(first_line, str) and lines[0] != first_line:
         return False, "wrong_first_line"
 
     list_kind = str(constraints.get("list_kind", "none"))
@@ -2415,18 +2361,11 @@ def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:
     return True, None
 
 
-def _format_list_lines(
-    kind: Literal["bullet", "numbered", "kv"],
-    items: Sequence[str],
-    *,
-    bullet_prefix: str = "- ",
-    kv_keys: Sequence[str] = (),
-) -> list[str]:
-    if kind == "bullet":
-        return [f"{bullet_prefix}{it}" for it in items]
-    if kind == "numbered":
+def _format_list_lines(marker: str, items: Sequence[str]) -> list[str]:
+    """Number the items when `marker` is `numbered`, else prefix each with the bullet `marker`."""
+    if marker == "numbered":
         return [f"{i + 1}. {it}" for i, it in enumerate(items)]
-    return [f"{k}: {it}" for k, it in zip(kv_keys, items, strict=True)]
+    return [f"{marker}{it}" for it in items]
 
 
 _CHAT_SPLIT_FAMILIES: dict[TaskSplit, tuple[str, ...]] = {
@@ -2525,15 +2464,14 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
 
     families = _CHAT_SPLIT_FAMILIES[split]
     family_name = rng.choice(families)
-    prompt_turns: list[ChatTurn] = []
-    constraints: dict[str, JsonValue] = {}
-    golden = ""
+    prompt_turns: list[ChatTurn]
+    constraints: dict[str, JsonValue]
 
     if family_name == "train_header_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
         chosen_clauses = grouped_facts(n_items)
-        body_lines = _format_list_lines("bullet", chosen_clauses, bullet_prefix=marker)
+        body_lines = _format_list_lines(marker, chosen_clauses)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
             f"{facts_block}\n\n"
@@ -2600,10 +2538,9 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             n_items = rng.randint(2, 5)
             chosen_kv = [(k_item, f"{subject} ({req_word})", subject), *rng.sample(other_rows, n_items - 1)]
         rng.shuffle(chosen_kv)
-        keys = [k for k, _, _ in chosen_kv]
-        vals = [v for _, v, _ in chosen_kv]
+        keys: list[JsonValue] = [k for k, _, _ in chosen_kv]
         kv_expected_facts: dict[str, JsonValue] = {k: fact for k, _, fact in chosen_kv}
-        kv_lines = _format_list_lines("kv", vals, kv_keys=keys)
+        kv_lines = [f"{k}: {v}" for k, v, _ in chosen_kv]
         keys_str = ", ".join(f"`{k}: `" for k in keys)
         forb_words: list[JsonValue] = [forb_word]
         if rng.random() < 0.5:
@@ -2626,7 +2563,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
                 "list_kind": "kv",
                 "list_start_line": 1,
                 "list_count": n_items,
-                "kv_keys": list(keys),
+                "kv_keys": keys,
                 "kv_expected_facts": kv_expected_facts,
                 "required_words": [req_word],
                 "forbidden_words": forb_words,
@@ -2649,7 +2586,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
                 "list_kind": "kv",
                 "list_start_line": 0,
                 "list_count": n_items,
-                "kv_keys": list(keys),
+                "kv_keys": keys,
                 "kv_expected_facts": kv_expected_facts,
                 "required_words": [req_word],
                 "forbidden_words": forb_words,
@@ -2659,7 +2596,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
         chosen_clauses = grouped_facts(n_items)
-        golden = "\n".join(_format_list_lines("bullet", chosen_clauses, bullet_prefix=marker))
+        golden = "\n".join(_format_list_lines(marker, chosen_clauses))
         prompt_text = (
             f"{facts_block}\n\n"
             f"Respond with ONLY {n_items} bullet lines starting with `{marker}` (no heading, no blank lines). "
@@ -2701,16 +2638,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         src_style, dst_style = rng.choice(_TRAIN_REVISION_PAIRS)
         has_header = bool(rng.getrandbits(1))
         chosen_clauses = grouped_facts(n_items)
-        src_lines = (
-            _format_list_lines("numbered", chosen_clauses)
-            if src_style == "numbered"
-            else _format_list_lines("bullet", chosen_clauses, bullet_prefix=src_style)
-        )
-        dst_lines = (
-            _format_list_lines("numbered", chosen_clauses)
-            if dst_style == "numbered"
-            else _format_list_lines("bullet", chosen_clauses, bullet_prefix=dst_style)
-        )
+        src_lines = _format_list_lines(src_style, chosen_clauses)
+        dst_lines = _format_list_lines(dst_style, chosen_clauses)
         src_desc = f"a numbered list `1. ` .. `{n_items}. `" if src_style == "numbered" else f"{n_items} bullets starting with `{src_style}`"
         dst_desc = f"a numbered list (`1. ` .. `{n_items}. `)" if dst_style == "numbered" else f"bullets starting with `{dst_style}`"
         if has_header:
@@ -2766,7 +2695,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     elif family_name == "dev_header_star_bullets":
         n_items = rng.randint(2, 5)
         marker = "* "
-        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)])
+        golden = "\n".join([header, *_format_list_lines(marker, fact_clauses[:n_items])])
         prompt_text = (
             f"{facts_block}\n\n"
             f"Place `{header}` alone on the first line, then immediately list {n_items} facts as "
@@ -2811,9 +2740,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         ]
         n_items = len(kv_rows)
         keys = [k for k, _, _ in kv_rows]
-        vals = [v for _, v, _ in kv_rows]
         kv_expected_facts = {k: fact for k, _, fact in kv_rows}
-        golden = "\n".join(_format_list_lines("kv", vals, kv_keys=keys))
+        golden = "\n".join(f"{k}: {v}" for k, v, _ in kv_rows)
         keys_str = ", ".join(f"`{k}: `" for k in keys)
         prompt_text = (
             f"{facts_block}\n\n"
@@ -2827,7 +2755,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "list_kind": "kv",
             "list_start_line": 0,
             "list_count": n_items,
-            "kv_keys": list(keys),
+            "kv_keys": keys,
             "kv_expected_facts": kv_expected_facts,
             "required_words": [req_word],
             "forbidden_words": [forb_word],
@@ -2840,12 +2768,12 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             f"Write `{header}` on line 1 followed immediately by {n_items} bullets starting with `- `. "
             f"Include `{req_word}` and avoid `{forb_word}`."
         )
-        turn1_reply = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="- ")])
+        turn1_reply = "\n".join([header, *_format_list_lines("- ", fact_clauses[:n_items])])
         turn2_prompt = (
             f"Update that note: preserve `{header}` on line 1 with no blank lines, change every bullet "
             f"prefix to `* `, and also avoid the word `{new_forb}`."
         )
-        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="* ")])
+        golden = "\n".join([header, *_format_list_lines("* ", fact_clauses[:n_items])])
         prompt_turns = [
             ChatTurn(role="user", content=turn1_prompt),
             ChatTurn(role="assistant", content=turn1_reply),
@@ -2865,7 +2793,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     elif family_name == "locked_header_dot_bullets":
         n_items = rng.randint(2, 5)
         marker = "• "
-        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)])
+        golden = "\n".join([header, *_format_list_lines(marker, fact_clauses[:n_items])])
         prompt_text = (
             f"{facts_block}\n\n"
             f"Format a compact summary with `{header}` on line 1 and immediately (no blank line) "
@@ -2894,9 +2822,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         n_items = rng.randint(4, 5)
         chosen_kv = kv_rows[:n_items]
         keys = [k for k, _, _ in chosen_kv]
-        vals = [v for _, v, _ in chosen_kv]
         kv_expected_facts = {k: fact for k, _, fact in chosen_kv}
-        golden = "\n".join([header, *_format_list_lines("kv", vals, kv_keys=keys)])
+        golden = "\n".join([header, *(f"{k}: {v}" for k, v, _ in chosen_kv)])
         keys_str = ", ".join(f"`{k}: `" for k in keys)
         prompt_text = (
             f"{facts_block}\n\n"
@@ -2911,7 +2838,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "list_kind": "kv",
             "list_start_line": 1,
             "list_count": n_items,
-            "kv_keys": list(keys),
+            "kv_keys": keys,
             "kv_expected_facts": kv_expected_facts,
             "required_words": [req_word],
             "forbidden_words": [forb_word],
@@ -2948,7 +2875,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             f"Reformat that answer: keep `{header}` on line 1 with no blank lines, convert the "
             f"{n_items} items to `• ` bullets, and also avoid `{new_forb}`."
         )
-        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="• ")])
+        golden = "\n".join([header, *_format_list_lines("• ", fact_clauses[:n_items])])
         prompt_turns = [
             ChatTurn(role="user", content=turn1_prompt),
             ChatTurn(role="assistant", content=turn1_reply),
@@ -2968,7 +2895,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
 
     # Training rewrites must cover the input even if a reference drops a fact. KV tasks
     # request a subset of fields. Preserve the historical dev and locked rubrics.
-    require_all = split == "train" and constraints.get("list_kind") != "kv"
+    is_kv = constraints["list_kind"] == "kv"
+    require_all = split == "train" and not is_kv
     constraints["must_contain_facts"] = list(
         dict.fromkeys(
             val
@@ -2977,7 +2905,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         )
     )
 
-    if constraints.get("list_kind") != "kv":
+    if not is_kv:
         if require_all or "Units count" in golden:
             constraints["units"] = units
         if require_all or "Latency is" in golden:
@@ -3550,6 +3478,50 @@ def _format_only_prompt(  # noqa: PLR0913
     )
 
 
+def _format_only_task(  # noqa: PLR0913
+    task_id: str,
+    canon: str,
+    family: str,
+    *,
+    prompt: str,
+    header: str | None,
+    marker: str,
+    items: Sequence[str],
+    forb_words: Sequence[str],
+) -> Task:
+    """Build a self-verified task whose reply is an optional header followed by one line per item."""
+    lines = _format_list_lines(marker, items)
+    reply = "\n".join(lines if header is None else [header, *lines])
+    has_header = int(header is not None)
+    constraints: dict[str, JsonValue] = {
+        "no_blank_lines": True,
+        "exact_lines": has_header + len(items),
+        "list_kind": "numbered" if marker == "numbered" else "bullet",
+        "list_start_line": has_header,
+        "list_count": len(items),
+        "forbidden_words": list(forb_words),
+    }
+    if header is not None:
+        constraints["first_line"] = header
+    if marker != "numbered":
+        constraints["bullet_prefix"] = marker
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=reply)
+    task = Task(
+        task_id=task_id,
+        group_id=canon,
+        domain="chat",
+        prompt_turns=(user_turn,),
+        private_key={"family": family, "constraints": constraints, "canonical_key": canon},
+        max_new_tokens=192,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+    ok, err = verify_compositional_chat(task, reply)
+    if not ok:
+        raise ValueError(f"{task_id} failed verify_compositional_chat: {err}")
+    return task
+
+
 def make_format_from_notes(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
     """Supply the facts for each status line. Keep variants of the same handoff together."""
     rng = _rng_for(f"format_from_notes_{split}", seed)
@@ -3583,43 +3555,21 @@ def make_format_from_notes(seed: int, *, split: TaskSplit = "train") -> Task:  #
     )
     notes = " / ".join(selected)
     direction = "Use one line per note in the order given. Capitalize the first letter and add a period to each note. Keep the wording."
-    user = ChatTurn("user", f"{instructions} {direction}\n\n{notes}")
-    numbered = marker == "numbered"
-    items = [text[0].upper() + text[1:] + "." for text in selected]
-    lines = _format_list_lines("numbered" if numbered else "bullet", items, bullet_prefix=marker)
-    reply = "\n".join([header, *lines] if header else lines)
-    constraints: dict[str, JsonValue] = {
-        "no_blank_lines": True, "exact_lines": len(lines) + int(bool(header)),
-        "list_kind": "numbered" if numbered else "bullet", "list_start_line": int(bool(header)),
-        "list_count": n_items, "forbidden_words": [omit],
-    }
-    if header:
-        constraints["first_line"] = header
-    if not numbered:
-        constraints["bullet_prefix"] = marker
-    task = Task(
-        task_id=f"format_from_notes_{split}_{seed}", group_id=canon, domain="chat", prompt_turns=(user,),
-        private_key={"family": "format_from_notes", "constraints": constraints, "canonical_key": canon},
-        max_new_tokens=192, reference_conversation=ChatConversation((user, ChatTurn("assistant", reply))),
+    return _format_only_task(
+        f"format_from_notes_{split}_{seed}",
+        canon,
+        "format_from_notes",
+        prompt=f"{instructions} {direction}\n\n{notes}",
+        header=header,
+        marker=marker,
+        items=[text[0].upper() + text[1:] + "." for text in selected],
+        forb_words=[omit],
     )
-    ok, err = verify_compositional_chat(task, reply)
-    if not ok:
-        raise ValueError(f"Invalid formatted notes for {seed} ({err})")
-    return task
 
 
-def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0912, PLR0914, PLR0915
+def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
     """Generate a self-verified short format-only chat task with no Facts block (1..5 items)."""
     rng = _rng_for(f"format_only_chat_{split}", seed)
-    cat_name = ""
-    header: str | None = None
-    n_items = 1
-    marker = "- "
-    forb_words: list[str] = []
-    prompt_text = ""
-    golden = ""
-    canon = ""
-
     for _ in range(128):
         cat_name, nouns, topic_templates, open_pool = rng.choice(_FMT_CHAT_CATEGORIES)
         req_noun = rng.choice(nouns)
@@ -3645,22 +3595,16 @@ def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # 
             raw_candidates = [tpl.format(subj=subj, team=team, win=win) for tpl in topic_templates]
         else:
             topic_clause = f" {rng.choice(_FMT_CHAT_AUDIENCES)}" if rng.random() < 0.5 else ""
-            raw_candidates = list(open_pool)
+            raw_candidates = open_pool
 
         eligible = [
             ln
             for ln in raw_candidates
-            if all(fw.lower() not in ln.lower() for fw in forb_words)
+            if all(fw not in ln.lower() for fw in forb_words)
         ]
         if len(eligible) < n_items:
             continue
         chosen_items = rng.sample(eligible, n_items)
-        list_lines = (
-            _format_list_lines("numbered", chosen_items)
-            if marker == "numbered"
-            else _format_list_lines("bullet", chosen_items, bullet_prefix=marker)
-        )
-        golden = "\n".join([header, *list_lines]) if header is not None else "\n".join(list_lines)
         prompt_text = _format_only_prompt(
             rng,
             req_noun=req_noun,
@@ -3677,39 +3621,16 @@ def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # 
     else:  # pragma: no cover - unreachable with 128 draws
         raise RuntimeError(f"Failed to generate format-only chat task for split={split!r}, seed={seed}")
 
-    expected_lines = (1 if header is not None else 0) + n_items
-    constraints: dict[str, JsonValue] = {
-        "no_blank_lines": True,
-        "exact_lines": expected_lines,
-        "list_kind": "numbered" if marker == "numbered" else "bullet",
-        "list_start_line": 1 if header is not None else 0,
-        "list_count": n_items,
-        "forbidden_words": list(forb_words),
-    }
-    if header is not None:
-        constraints["first_line"] = header
-    if marker != "numbered":
-        constraints["bullet_prefix"] = marker
-
-    user_turn = ChatTurn(role="user", content=prompt_text)
-    asst_turn = ChatTurn(role="assistant", content=golden)
-    task = Task(
-        task_id=f"format_only_chat_{split}_{seed}",
-        group_id=canon,
-        domain="chat",
-        prompt_turns=(user_turn,),
-        private_key={
-            "family": f"format_only_{cat_name}",
-            "constraints": constraints,
-            "canonical_key": canon,
-        },
-        max_new_tokens=192,
-        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    return _format_only_task(
+        f"format_only_chat_{split}_{seed}",
+        canon,
+        f"format_only_{cat_name}",
+        prompt=prompt_text,
+        header=header,
+        marker=marker,
+        items=chosen_items,
+        forb_words=forb_words,
     )
-    ok, err = verify_compositional_chat(task, golden)
-    if not ok:
-        raise ValueError(f"format_only_chat failed verify_compositional_chat: {err}")
-    return task
 
 
 # ---------------------------------------------------------------------------
@@ -3890,15 +3811,6 @@ _IF_INCOMING_HANDOFF_ACTIONS: tuple[str, str] = (
     "During the seasonal handoff confirm how to {correction} if {problem}.",
     "Request written handoff notes from the outgoing lead explaining how to {correction} if {problem}.",
 )
-_IF_NON_DAILY_FOCUSES: tuple[str, ...] = (
-    "preventive checks",
-    "incident reporting",
-    "seasonal handoffs",
-    "quality verification",
-    "common troubleshooting",
-    "follow-up checks",
-    "team coordination",
-)
 _IF_AUDIENCES: tuple[str, ...] = (
     "new volunteers",
     "weekend coordinators",
@@ -3983,6 +3895,7 @@ _IF_FOCUS_ACTIONS: dict[str, tuple[str, str]] = {
         "Have the shift lead alert the team and delegate someone to {correction} if {problem}.",
     ),
 }
+_IF_NON_DAILY_FOCUSES: tuple[str, ...] = tuple(focus for focus in _IF_FOCUS_ACTIONS if focus != "daily routines")
 _IF_SECTION_MARKERS: tuple[str, ...] = ("Section", "SECTION", "Part", "PART", "Step", "Stage", "Phase", "Module")
 _IF_POSTSCRIPT_MARKERS: tuple[str, ...] = ("P.S.", "P.P.S")
 _IF_STOPWORDS: frozenset[str] = frozenset(
@@ -5417,7 +5330,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
 def _pick_absent_forbidden(response: str, rng: random.Random, count: int) -> list[str]:
     """Select `count` distinct forbidden words verified absent from `response`."""
     candidates = [w for w in _IF_FORBIDDEN_POOL if re.search(rf"\b{re.escape(w)}\b", response, re.IGNORECASE) is None]
-    return rng.sample(candidates, min(count, len(candidates)))
+    return rng.sample(candidates, count)
 
 
 def _pick_present_keywords(response: str, rng: random.Random, count: int) -> list[str]:
@@ -5643,14 +5556,13 @@ def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
     allow_word_bound: bool = False,
     allow_sent_bound: bool = False,
     allow_letter_freq: bool = False,
-    allow_highlights: bool = False,
     key_phrases: Sequence[str] = (),
 ) -> str:
     """Attach 1-2 compatible secondary constraints safely (text mutations before observational counts)."""
     pool: list[str] = []
     if allow_no_comma:
         pool.append("no_comma")
-    if allow_highlights and key_phrases:
+    if key_phrases:
         pool.append("highlights")
     if allow_forb:
         pool.append("forb")
@@ -5745,7 +5657,7 @@ def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
     if "sents" in chosen:
         sc = count_sentences(out)
         if rng.random() < 0.5 and sc >= 3:
-            target_s = max(2, sc - rng.randint(0, 1))
+            target_s = sc - rng.randint(0, 1)
             instructions.append(f"Include at least {target_s} sentences.")
             checks.append(("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "at least"}))
         else:
@@ -5894,7 +5806,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     checks,
                     allow_word_bound=True,
                     allow_letter_freq=True,
-                    allow_highlights=True,
                     key_phrases=topic.key_phrases,
                 )
             prompt = " ".join(instructions)
@@ -5949,7 +5860,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     allow_exist=False,
                     allow_word_bound=True,
                     allow_sent_bound=True,
-                    allow_highlights=True,
                     key_phrases=topic.key_phrases,
                 )
             kws = _pick_present_keywords(response, rng, rng.randint(2, 4))
@@ -5966,7 +5876,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     allow_forb=False,
                     allow_word_bound=True,
                     allow_sent_bound=True,
-                    allow_highlights=True,
                     key_phrases=topic.key_phrases,
                 )
             forb = _pick_absent_forbidden(response, rng, rng.randint(2, 4))
@@ -6087,16 +5996,14 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
         if sub == 0:
             if tier == "short":
                 n_ph = rng.randint(3, 6)
-                chosen_ph = ph_rows[:n_ph]
                 extra_sents: list[str] = []
             elif tier == "medium":
                 n_ph = rng.randint(6, 9)
-                chosen_ph = ph_rows[:n_ph]
                 extra_sents = sents[1:13]
             else:
                 n_ph = rng.randint(8, len(ph_rows))
-                chosen_ph = ph_rows[:n_ph]
                 extra_sents = sents[1:21]
+            chosen_ph = ph_rows[:n_ph]
 
             use_bullets = add_combo and rng.random() < 0.6
             if use_bullets:
@@ -6106,23 +6013,22 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     if ctx.destination is not None
                     else f"Reusable checklist for the {topic.noun_phrase} at {ctx.org} ({ctx.city}):"
                 )
-                n_bul = len(chosen_ph)
                 if extra_sents:
                     # Pair placeholder bullets with concise same-topic guidance sentences per bullet so exact bullet count matches!
-                    per_b = max(1, len(extra_sents) // n_bul)
+                    per_b = len(extra_sents) // n_ph
                     body_lines = [
-                        f"{b_mark}{chosen_ph[i]} {' '.join(extra_sents[i * per_b : (i + 1) * per_b])}".strip()
-                        for i in range(n_bul)
+                        f"{b_mark}{chosen_ph[i]} {' '.join(extra_sents[i * per_b : (i + 1) * per_b])}"
+                        for i in range(n_ph)
                     ]
                 else:
                     body_lines = [f"{b_mark}{line}" for line in chosen_ph]
                 response = "\n".join([intro, *body_lines])
                 instructions.append(
                     f"{opening} Format it as a reusable template containing at least {n_ph} bracketed placeholders "
-                    + f"(such as `[name]`) and exactly {n_bul} markdown bullet points starting with `{b_mark}`."
+                    + f"(such as `[name]`) and exactly {n_ph} markdown bullet points starting with `{b_mark}`."
                 )
                 checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_ph}))
-                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_ph}))
             else:
                 response = " ".join([*chosen_ph, *extra_sents])
                 instructions.append(
@@ -6181,7 +6087,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
         else:
             n_bul = rng.randint(5, 7) if tier == "medium" else rng.randint(6, 9)
             n_tot = _tier_sent_count(tier, rng)
-            chunk = max(2, n_tot // n_bul)
+            chunk = n_tot // n_bul
             body_lines: list[str] = []
             use_ph = add_combo and rng.random() < 0.45
             if use_ph:
@@ -6190,9 +6096,9 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             for i in range(n_bul):
                 seg = " ".join(sents[i * chunk : (i + 1) * chunk])
                 if use_ph:
-                    body_lines.append(f"{b_mark}{ph_rows[i]} {seg}".strip())
+                    body_lines.append(f"{b_mark}{ph_rows[i]} {seg}")
                 else:
-                    body_lines.append(f"{b_mark}{seg}".strip())
+                    body_lines.append(f"{b_mark}{seg}")
             response = "\n".join([intro, *body_lines])
             if use_ph:
                 instructions.append(
@@ -6230,7 +6136,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     response,
                     instructions,
                     checks,
-                    allow_highlights=True,
                     allow_letter_freq=True,
                     key_phrases=topic.key_phrases,
                 )
@@ -6264,7 +6169,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                 instructions,
                 checks,
                 allow_word_bound=True,
-                allow_highlights=True,
                 allow_letter_freq=True,
                 key_phrases=topic.key_phrases,
             )
@@ -6396,7 +6300,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
     if rng.random() < 0.55:
         spliter = rng.choice(_IF_SECTION_MARKERS)
         n_sec = rng.randint(2, 3) if tier == "short" else (rng.randint(3, 4) if tier == "medium" else rng.randint(4, 5))
-        per_sec = max(1, len(chosen_s) // n_sec)
+        per_sec = len(chosen_s) // n_sec
         sec_blocks: list[str] = []
         for idx in range(n_sec):
             chunk = chosen_s[idx * per_sec :] if idx == n_sec - 1 else chosen_s[idx * per_sec : (idx + 1) * per_sec]
@@ -6431,7 +6335,6 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             checks,
             allow_word_bound=True,
             allow_letter_freq=True,
-            allow_highlights=True,
             key_phrases=topic.key_phrases,
         )
     prompt = " ".join(instructions)
@@ -6624,12 +6527,6 @@ def make_verified_if(
         return _make_workshop_brief(seed, split)
     rng = _rng_for(f"verified_if_{category}_{split}", seed)
 
-    prompt = ""
-    response = ""
-    checks: list[tuple[str, dict[str, JsonValue]]] = []
-    canon = ""
-    max_toks = 512
-    topic_id = ""
     for _ in range(256):
         prompt, response, checks, canon, max_toks, topic_id = _build_verified_if_sample(category, rng)
         if _split_bucket(canon) == split:
@@ -6638,7 +6535,7 @@ def make_verified_if(
         raise RuntimeError(f"No verified IF example routed to {split} for seed={seed}")
 
     for iid, kw in checks:
-        if not response.strip() or not check_ifeval_instruction(response, iid, kw):  # pragma: no cover - invariant verified by construction
+        if not check_ifeval_instruction(response, iid, kw):  # pragma: no cover - invariant verified by construction
             raise RuntimeError(f"Self-verification failed for {iid!r} ({kw!r}) on seed={seed}")
 
     user_turn = ChatTurn(role="user", content=prompt)
@@ -6676,6 +6573,50 @@ def _digit_sum_base(x: int, base: int) -> int:
         total += rem % base
         rem //= base
     return total
+
+
+def _maximal_runs(s: str) -> list[tuple[str, int]]:
+    """Return `(character, length)` for each maximal run of identical characters."""
+    return [(ch, len(list(run))) for ch, run in itertools.groupby(s)]
+
+
+def _sum_by_key(pairs: Sequence[Sequence[JsonValue]], lo: int, hi: float = math.inf, scale: int = 1) -> dict[str, int]:
+    """Sum `value * scale` per key over `[key, value]` pairs with `lo <= value <= hi`."""
+    totals: dict[str, int] = {}
+    for key, value in cast("Sequence[tuple[str, int]]", pairs):
+        if lo <= value <= hi:
+            totals[key] = totals.get(key, 0) + value * scale
+    return totals
+
+
+def _top_words(words: Sequence[str], k: int, min_freq: int, exclude: str, min_len: int, max_len: float = math.inf) -> list[str]:
+    """Rank lowercased words of allowed length without `exclude` by descending frequency, then alphabetically."""
+    counts = Counter(lw for w in words if min_len <= len(lw := w.lower()) <= max_len and exclude not in lw)
+    ranked = sorted((w for w, c in counts.items() if c >= min_freq), key=lambda w: (-counts[w], w))
+    return ranked[:k]
+
+
+def _merge_intervals(intervals: Sequence[list[int]], gap: int) -> list[list[int]]:
+    """Merge closed intervals whose starts lie within `gap` of the current span's end, ascending by start."""
+    merged: list[list[int]] = []
+    for lo, hi in sorted(intervals):
+        if merged and lo <= merged[-1][1] + gap:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged
+
+
+def _count_step_ways(n: int, steps: Sequence[int]) -> int:
+    """Count ordered ways to reach `n >= 0` with the given step sizes."""
+    ways = [1]
+    for i in range(1, n + 1):
+        ways.append(sum(ways[i - s] for s in steps if i >= s))
+    return ways[n]
+
+
+def _longest_run_in_range(xs: Sequence[int], lo: int, hi: int) -> int:
+    return max((len(list(run)) for ok, run in itertools.groupby(xs, lambda x: lo <= x <= hi) if ok), default=0)
 
 
 def _build_broad_code_fam12_expanded(
@@ -6722,30 +6663,15 @@ def _build_broad_code_fam12_expanded(
         f"`{min_run} <= count <= {max_run}` (return `[]` for empty input)."
     )
 
-    def _ref(s: str) -> list[JsonValue]:
-        src = s.lower() if case_fold else s
-        if not src:
-            return []
-        out: list[JsonValue] = []
-        cur, cnt = src[0], 1
-        for ch in src[1:]:
-            if ch == cur:
-                cnt += 1
-            else:
-                if min_run <= cnt <= max_run:
-                    val = cnt * count_scale
-                    out.append([val, cur] if count_first else [cur, val])
-                cur, cnt = ch, 1
-        if min_run <= cnt <= max_run:
-            val = cnt * count_scale
-            out.append([val, cur] if count_first else [cur, val])
-        return out
-
     c_a = chr(ord("a") + (p2 % 8))
     c_b = chr(ord("k") + ((p2 // 8) % 8))
     tail = c_a.upper() + c_a * (min_run - 1) if (case_fold and min_run >= 2) else c_a * min_run
     rle_inputs = ["", c_a * min_run, c_a * max(1, min_run - 1) + c_b * (max_run + 1) + tail]
-    cases = [_jcase([inp], _ref(inp)) for inp in rle_inputs]
+    cases: list[JsonValue] = []
+    for inp in rle_inputs:
+        runs = _maximal_runs(inp.lower() if case_fold else inp)
+        kept = [(ch, n * count_scale) for ch, n in runs if min_run <= n <= max_run]
+        cases.append(_jcase([inp], [[n, ch] if count_first else [ch, n] for ch, n in kept]))
     return "strings", fn_name, prompt, golden, wrong, cases
 
 
@@ -6777,16 +6703,6 @@ def _build_broad_code_fam13_expanded(
         f"and returns `[[key, total], ...]` sorted in {order_txt}."
     )
 
-    def _ref(ps: list[list[JsonValue]]) -> list[JsonValue]:
-        totals: dict[str, int] = {}
-        for pair in ps:
-            k = str(pair[0])
-            v = int(str(pair[1]))
-            if min_val <= v <= max_val:
-                totals[k] = totals.get(k, 0) + v * scale
-        keys = sorted(totals, reverse=desc)
-        return [[k, totals[k]] for k in keys]
-
     k1 = f"k{p2 % 7}"
     k2 = f"m{(p2 // 7) % 7}"
     k3 = f"a{(p2 // 49) % 7}"
@@ -6795,7 +6711,13 @@ def _build_broad_code_fam13_expanded(
         [[k1, min_val], [k2, min_val - 1], [k3, min_val + 2], [k3, max_val + 1]],
         [[k2, min_val], [k3, max_val], [k2, min_val + 3]],
     ]
-    cases = [_jcase([cast("JsonValue", inp)], _ref(inp)) for inp in agg_inputs]
+    cases = [
+        _jcase(
+            [cast("JsonValue", inp)],
+            [[k, total] for k, total in sorted(_sum_by_key(inp, min_val, max_val, scale).items(), reverse=desc)],
+        )
+        for inp in agg_inputs
+    ]
     return "dicts", fn_name, prompt, golden, wrong, cases
 
 
@@ -6836,21 +6758,6 @@ def _build_broad_code_fam14_expanded(
         f"`{min_len} <= end - start <= {max_len}` and return them sorted {order_desc}."
     )
 
-    def _ref(ivs: list[list[int]]) -> list[JsonValue]:
-        if not ivs:
-            return []
-        ordered = sorted(ivs)
-        merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-        for lo, hi in ordered[1:]:
-            if lo <= merged[-1][1] + gap:
-                merged[-1][1] = max(merged[-1][1], hi)
-            else:
-                merged.append([lo, hi])
-        out = [iv for iv in merged if min_len <= iv[1] - iv[0] <= max_len]
-        if desc:
-            out.reverse()
-        return [cast("JsonValue", m) for m in out]
-
     b0 = (p2 % 11) - 4
     wide = min_len + 8
     iv_inputs = [
@@ -6859,7 +6766,10 @@ def _build_broad_code_fam14_expanded(
         [[b0 + 5, b0 + 7], [b0, b0 + wide], [b0 + 2, b0 + 4]],
         [[b0 + max_len + gap + 8, b0 + 2 * max_len + gap + 12], [b0, b0 + min_len + 1], [b0 + min_len + 1 + gap, b0 + min_len + 4 + gap]],
     ]
-    cases = [_jcase([cast("JsonValue", iv)], _ref(iv)) for iv in iv_inputs]
+    cases: list[JsonValue] = []
+    for iv in iv_inputs:
+        kept = [m for m in _merge_intervals(iv, gap) if min_len <= m[1] - m[0] <= max_len]
+        cases.append(_jcase([cast("JsonValue", iv)], cast("JsonValue", kept[::-1] if desc else kept)))
     return "sorting_dedup", fn_name, prompt, golden, wrong, cases
 
 
@@ -6895,19 +6805,11 @@ def _build_broad_code_fam15_expanded(
         f"to reach `{param}` taking `{s_a}`, `{s_b}`, or `{s_c}` steps at a time (`{neg_val}` for `{param} < 0`, `1` for `{param} == 0`)."
     )
 
-    def _ref(n: int) -> int:
-        if n < 0:
-            return neg_val
-        dp = [0] * (n + 1)
-        dp[0] = 1
-        for i in range(1, n + 1):
-            for s in steps_t:
-                if i >= s:
-                    dp[i] = (dp[i] + dp[i - s]) % mod if mod else (dp[i] + dp[i - s])
-        return dp[n]
-
     extra_n = s_c + 2 + (p2 % 4)
-    cases = [_jcase([n], _ref(n)) for n in (-1, 0, s_a, s_b, s_c, extra_n)]
+    cases: list[JsonValue] = [_jcase([-1], neg_val)]
+    for n in (0, *steps_t, extra_n):
+        ways = _count_step_ways(n, steps_t)
+        cases.append(_jcase([n], ways % mod if mod else ways))
     return "dp_recursion", fn_name, prompt, golden, wrong, cases
 
 
@@ -7145,29 +7047,18 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
 
-        def _s1(s: str) -> str:
-            out: list[str] = []
-            i = 0
-            while i < len(s):
-                j = i + 1
-                while j < len(s) and s[j] == s[i]:
-                    j += 1
-                n = j - i
-                piece = (
-                    (f"{n}{delim}{s[i]}" if count_first else f"{s[i]}{delim}{n}")
-                    if n >= min_run
-                    else s[i:j]
-                )
-                out.append(piece)
-                i = j
-            return join_sep.join(out)
-
         inputs = ["", "a", "a" * min_run + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
-        cases = [_jcase([s], _s1(s)) for s in inputs]
+        cases: list[JsonValue] = []
+        for s in inputs:
+            pieces = [
+                (f"{n}{delim}{ch}" if count_first else f"{ch}{delim}{n}") if n >= min_run else ch * n
+                for ch, n in _maximal_runs(s)
+            ]
+            cases.append(_jcase([s], join_sep.join(pieces)))
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 2:
-        cat, fn, pr, g_src, w_src, cs = _build_broad_code_family(2, p1, p2, rng, expanded=False)
+        cat, fn, pr, g_src, w_src, cs = _build_broad_code_family(2, p1, p2, rng)
         thresh = -25 + (p1 % 80)
         if thresh == 0:
             cs = [*cs, _jcase([cast("JsonValue", [["z", 0]])], {"z": 0})]
@@ -7198,15 +7089,6 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"len(lw) >= {min_wlen}", f"len(lw) > {min_wlen}")
 
-        def _s3(ws: list[str]) -> list[str]:
-            counts: dict[str, int] = {}
-            for w in ws:
-                lw = w.lower()
-                if len(lw) >= min_wlen and exclude_ch not in lw:
-                    counts[lw] = counts.get(lw, 0) + 1
-            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
-            return [w for w, _ in ranked[:k_val]]
-
         ex_w = "a" * min_wlen
         long_ok = "m" * (min_wlen + 1)
         banned_w = exclude_ch + "m" * min_wlen
@@ -7215,11 +7097,11 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             [ex_w] * (min_freq + 2) + [long_ok] * min_freq + [banned_w] * (min_freq + 3),
             [ex_w.upper()] * min_freq + ["m" * (min_wlen + 2)] * (min_freq + 1) + ["n" * (min_wlen + 1)] * min_freq,
         ]
-        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _s3(ws))) for ws in word_cases]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _top_words(ws, k_val, min_freq, exclude_ch, min_wlen))) for ws in word_cases]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 7:
-        return _build_broad_code_family(7, 0 if p1 % 6 == 0 else p1, p2, rng, expanded=False)
+        return _build_broad_code_family(7, 0 if p1 % 6 == 0 else p1, p2, rng)
 
     if family == 12:
         # Simple min-only RLE pairs without case folding, max_run, or count scaling.
@@ -7256,26 +7138,13 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             f"`count >= {min_run}` (return `[]` for empty `{param}`)."
         )
 
-        def _s12(s: str) -> list[JsonValue]:
-            if not s:
-                return []
-            out: list[JsonValue] = []
-            cur, cnt = s[0], 1
-            for ch in s[1:]:
-                if ch == cur:
-                    cnt += 1
-                else:
-                    if cnt >= min_run:
-                        out.append([cnt, cur] if count_first else [cur, cnt])
-                    cur, cnt = ch, 1
-            if cnt >= min_run:
-                out.append([cnt, cur] if count_first else [cur, cnt])
-            return out
-
         c_a = chr(ord("a") + (p2 % 8))
         c_b = chr(ord("k") + ((p2 // 8) % 8))
         rle_inputs = ["", c_a * min_run, c_a * max(1, min_run - 1) + c_b * (min_run + 1) + c_a * min_run]
-        cases = [_jcase([inp], _s12(inp)) for inp in rle_inputs]
+        cases = [
+            _jcase([inp], [[n, ch] if count_first else [ch, n] for ch, n in _maximal_runs(inp) if n >= min_run])
+            for inp in rle_inputs
+        ]
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 13:
@@ -7301,15 +7170,6 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             f"and returns `[[key, total], ...]` sorted in {order_txt}."
         )
 
-        def _s13(ps: list[list[JsonValue]]) -> list[JsonValue]:
-            totals: dict[str, int] = {}
-            for pair in ps:
-                k = str(pair[0])
-                v = int(str(pair[1]))
-                if v >= min_val:
-                    totals[k] = totals.get(k, 0) + v
-            return [[k, totals[k]] for k in sorted(totals, reverse=desc)]
-
         k1 = f"k{p2 % 7}"
         k2 = f"m{(p2 // 7) % 7}"
         k3 = f"a{(p2 // 49) % 7}"
@@ -7318,7 +7178,13 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             [[k1, min_val], [k1, min_val + 4], [k2, min_val - 1], [k3, min_val + 2]],
             [[k2, min_val], [k3, min_val], [k2, min_val + 3]],
         ]
-        cases = [_jcase([cast("JsonValue", inp)], _s13(inp)) for inp in agg_inputs]
+        cases = [
+            _jcase(
+                [cast("JsonValue", inp)],
+                [[k, total] for k, total in sorted(_sum_by_key(inp, min_val).items(), reverse=desc)],
+            )
+            for inp in agg_inputs
+        ]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 14:
@@ -7353,20 +7219,6 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             f"span whenever `next_start <= current_end + {gap}`. Return the merged spans sorted {order_desc}."
         )
 
-        def _s14(ivs: list[list[int]]) -> list[JsonValue]:
-            if not ivs:
-                return []
-            ordered = sorted(ivs)
-            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-            for lo, hi in ordered[1:]:
-                if lo <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], hi)
-                else:
-                    merged.append([lo, hi])
-            if desc:
-                merged.reverse()
-            return [cast("JsonValue", m) for m in merged]
-
         b0 = (p2 % 11) - 4
         iv_inputs = [
             [],
@@ -7374,7 +7226,7 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             [[b0 + 5, b0 + 7], [b0, b0 + 10], [b0 + 2, b0 + 4]],
             [[b0 + 12 + gap, b0 + 15 + gap], [b0, b0 + 3], [b0 + 3 + gap, b0 + 6 + gap]],
         ]
-        cases = [_jcase([cast("JsonValue", iv)], _s14(iv)) for iv in iv_inputs]
+        cases = [_jcase([cast("JsonValue", iv)], cast("JsonValue", _merge_intervals(iv, gap)[:: -1 if desc else 1])) for iv in iv_inputs]
         return "sorting_dedup", fn_name, prompt, golden, wrong, cases
 
     if family == 15:
@@ -7402,19 +7254,8 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
             f"to climb `{param}` steps taking `{s_a}`, `{s_b}`, or `{s_c}` steps at a time (`0` for `{param} < 0`, `1` for `{param} == 0`)."
         )
 
-        def _s15(n: int) -> int:
-            if n < 0:
-                return 0
-            dp = [0] * (n + 1)
-            dp[0] = 1
-            for i in range(1, n + 1):
-                for s in (s_a, s_b, s_c):
-                    if i >= s:
-                        dp[i] += dp[i - s]
-            return dp[n]
-
         extra_n = s_c + 2 + (p2 % 4)
-        cases = [_jcase([n], _s15(n)) for n in (-1, 0, s_a, s_b, s_c, extra_n)]
+        cases = [_jcase([n], 0 if n < 0 else _count_step_ways(n, (s_a, s_b, s_c))) for n in (-1, 0, s_a, s_b, s_c, extra_n)]
         return "dp_recursion", fn_name, prompt, golden, wrong, cases
 
     if family == 16:
@@ -7507,7 +7348,7 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         cases = [_jcase([cast("JsonValue", xs)], _s17(xs)) for xs in sl_inputs]
         return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
-    # Families 0, 4, 5, 6, 8, 9, 10, 11 already have rich simpler parameterizations in `expanded=False`.
+    # Families 0, 4, 5, 6, 8, 9, 10, 11 already have rich simpler parameterizations in the held-out builder.
     return _build_broad_code_family(family, p1, p2, rng, train_simple=True)
 
 
@@ -7603,7 +7444,7 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
                         res.append(w)
             return sorted(res) if sort_out else res
 
-        cases = [_jcase([s], cast("JsonValue", _g0(s))) for s in inputs]
+        cases: list[JsonValue] = [_jcase([s], cast("JsonValue", _g0(s))) for s in inputs]
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 1:
@@ -7650,26 +7491,16 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         )
         wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
 
-        def _g1(s: str) -> str:
-            src = s.lower() if case_fold else s
-            out: list[str] = []
-            i = 0
-            while i < len(src):
-                j = i + 1
-                while j < len(src) and src[j] == src[i]:
-                    j += 1
-                n = j - i
-                piece = (
-                    (f"{open_b}{n}{delim}{src[i]}{close_b}" if count_first else f"{open_b}{src[i]}{delim}{n}{close_b}")
-                    if n >= min_run
-                    else src[i:j]
-                )
-                out.append(piece)
-                i = j
-            return join_sep.join(out)
-
         inputs = ["", "a", "A" + "a" * (min_run - 1) + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
-        cases = [_jcase([s], _g1(s)) for s in inputs]
+        cases = []
+        for s in inputs:
+            pieces = [
+                (f"{open_b}{n}{delim}{ch}{close_b}" if count_first else f"{open_b}{ch}{delim}{n}{close_b}")
+                if n >= min_run
+                else ch * n
+                for ch, n in _maximal_runs(s.lower() if case_fold else s)
+            ]
+            cases.append(_jcase([s], join_sep.join(pieces)))
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 2:
@@ -7693,21 +7524,13 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         )
         wrong = golden.replace(f"{thresh} <= v", f"{thresh} < v")
 
-        def _g2(ps: list[list[JsonValue]]) -> dict[str, JsonValue]:
-            totals: dict[str, int] = {}
-            for item in ps:
-                k, v = item[0], item[1]
-                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and thresh <= v <= upper_cap:
-                    totals[k] = totals.get(k, 0) + v * scale
-            return {k: v for k, v in totals.items()}
-
         # Key `'z'` has ONLY `thresh`, so `<=` vs `<` always separates even when `thresh == 0`!
         raw_ps: list[list[list[JsonValue]]] = [
             [],
             [["a", thresh], ["b", thresh - 1], ["a", thresh + 3], ["c", upper_cap + 1], ["z", thresh]],
             [["x", thresh - 2], ["y", thresh], ["y", upper_cap]],
         ]
-        cases = [_jcase([cast("JsonValue", ps)], _g2(ps)) for ps in raw_ps]
+        cases = [_jcase([cast("JsonValue", ps)], cast("JsonValue", _sum_by_key(ps, thresh, upper_cap, scale))) for ps in raw_ps]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 3:
@@ -7735,15 +7558,6 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         )
         wrong = golden.replace(f"{min_wlen} <= len(lw)", f"{min_wlen} < len(lw)")
 
-        def _g3(ws: list[str]) -> list[str]:
-            counts: dict[str, int] = {}
-            for w in ws:
-                lw = w.lower()
-                if min_wlen <= len(lw) <= max_wlen and exclude_ch not in lw:
-                    counts[lw] = counts.get(lw, 0) + 1
-            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
-            return [w for w, _ in ranked[:k_val]]
-
         ex_w = "a" * min_wlen
         long_ok = "m" * (min_wlen + 1)
         too_long = "e" * (max_wlen + 2)
@@ -7753,7 +7567,7 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
             [ex_w] * (min_freq + 2) + [long_ok] * min_freq + [banned_w] * (min_freq + 3) + [too_long] * (min_freq + 2),
             [ex_w.upper()] * min_freq + ["m" * (min_wlen + 2)] * (min_freq + 1) + ["n" * (min_wlen + 1)] * min_freq,
         ]
-        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _g3(ws))) for ws in word_cases]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _top_words(ws, k_val, min_freq, exclude_ch, min_wlen, max_wlen))) for ws in word_cases]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 4:
@@ -7904,26 +7718,16 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         )
         wrong = golden.replace(f"<= merged[-1][1] + {gap}", f"< merged[-1][1] + {gap}")
 
-        def _g7(ivs: list[list[int]]) -> list[list[int]]:
-            if not ivs:
-                return []
-            ordered = sorted(ivs)
-            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-            for lo, hi in ordered[1:]:
-                if lo <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], hi)
-                else:
-                    merged.append([lo, hi])
-            out = [iv for iv in merged if iv[1] - iv[0] >= min_width]
-            return list(reversed(out)) if desc_out else out
-
         span = max(2, min_width + 3)
         iv_inputs = [
             [],
             [[1, 1 + span], [1 + span + gap, 1 + 2 * span + gap], [200 + 2 * gap, 200 + 2 * gap + span]],
             [[50, 50 + span], [1, 4], [2, 3], [50 + span + gap, 50 + 2 * span + gap]],
         ]
-        cases = [_jcase([cast("JsonValue", ivs)], cast("JsonValue", _g7(ivs))) for ivs in iv_inputs]
+        cases = []
+        for ivs in iv_inputs:
+            kept = [m for m in _merge_intervals(ivs, gap) if m[1] - m[0] >= min_width]
+            cases.append(_jcase([cast("JsonValue", ivs)], cast("JsonValue", kept[::-1] if desc_out else kept)))
         return "sorting_dedup", fn_name, prompt, golden, wrong, cases
 
     if family == 8:
@@ -7950,22 +7754,12 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         )
         wrong = golden.replace(f"{thresh} <= x", f"{thresh} < x")
 
-        def _g8(xs: list[int]) -> int:
-            best = cur = 0
-            for x in xs:
-                if thresh <= x <= upper:
-                    cur += 1
-                    best = max(best, cur)
-                else:
-                    cur = 0
-            return best
-
         s_inputs = [
             [],
             [thresh - 1, thresh, thresh + 1, upper, upper + 1],
             [thresh + 2, thresh - 2, thresh, thresh, upper],
         ]
-        cases = [_jcase([cast("JsonValue", xs)], _g8(xs)) for xs in s_inputs]
+        cases = [_jcase([cast("JsonValue", xs)], _longest_run_in_range(xs, thresh, upper)) for xs in s_inputs]
         return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
     if family == 9:
@@ -8081,22 +7875,10 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
             f"```python\n{wrong}```"
         )
 
-        def _g11_gain(xs: list[int]) -> int:
-            if not xs:
-                return floor_val
-            low = xs[0]
-            best = floor_val
-            for x in xs[1:]:
-                if x < low:
-                    low = x
-                elif (x - low) * mult > best:
-                    best = (x - low) * mult
-            return best
-
         off = 5 + rng.randrange(12)
         gain_span = floor_val + 4
         mg_inputs = [[], [off], [off, off + 2, off + gain_span], [off + 10, off + 3, off + 9, off + 2]]
-        cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+        cases = [_jcase([cast("JsonValue", xs)], max((floor_val, *((b - a) * mult for a, b in itertools.combinations(xs, 2))))) for xs in mg_inputs]
         return "debugging", fn_name, prompt, golden, wrong, cases
 
     fn_name = rng.choice(("max_drop", "worst_drawdown", "largest_fall"))
@@ -8130,22 +7912,10 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         f"```python\n{wrong}```"
     )
 
-    def _g11_drop(xs: list[int]) -> int:
-        if not xs:
-            return floor_val
-        peak = xs[0]
-        best = floor_val
-        for x in xs[1:]:
-            if x > peak:
-                peak = x
-            elif (peak - x) * mult > best:
-                best = (peak - x) * mult
-        return best
-
     off = 5 + rng.randrange(12)
     drop_span = floor_val + 4
     md_inputs = [[], [-off], [-off, -off - drop_span, -off - 2], [-10 - floor_val, -2, -9 - floor_val, -1]]
-    cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
+    cases = [_jcase([cast("JsonValue", xs)], max((floor_val, *((a - b) * mult for a, b in itertools.combinations(xs, 2))))) for xs in md_inputs]
     return "debugging", fn_name, prompt, golden, wrong, cases
 
 
@@ -8155,12 +7925,9 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
     p2: int,
     rng: random.Random,
     *,
-    expanded: bool = False,
     train_simple: bool = False,
 ) -> tuple[str, str, str, str, str, list[JsonValue]]:
     """Return `(category, fn_name, prompt, golden, wrong, cases)` for one broad Python family."""
-    if expanded:
-        return _build_broad_code_train_expanded(family, p1, p2, rng)
     if family == 0:
         # String manipulation: filter & normalize prefixed tokens within length bounds.
         min_len = 2 + (p1 % 8)
@@ -8247,25 +8014,16 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
 
-        def _g1(s: str) -> str:
-            out: list[str] = []
-            i = 0
-            while i < len(s):
-                j = i + 1
-                while j < len(s) and s[j] == s[i]:
-                    j += 1
-                n = j - i
-                piece = (
-                    (f"{open_b}{n}{delim}{s[i]}{close_b}" if count_first else f"{open_b}{s[i]}{delim}{n}{close_b}")
-                    if n >= min_run
-                    else s[i:j]
-                )
-                out.append(piece)
-                i = j
-            return join_sep.join(out)
-
         inputs = ["", "a", "a" * min_run + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
-        cases = [_jcase([s], _g1(s)) for s in inputs]
+        cases = []
+        for s in inputs:
+            pieces = [
+                (f"{open_b}{n}{delim}{ch}{close_b}" if count_first else f"{open_b}{ch}{delim}{n}{close_b}")
+                if n >= min_run
+                else ch * n
+                for ch, n in _maximal_runs(s)
+            ]
+            cases.append(_jcase([s], join_sep.join(pieces)))
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 2:
@@ -8289,20 +8047,12 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"{thresh} <= v", f"{thresh} < v")
 
-        def _g2(ps: list[list[JsonValue]]) -> dict[str, JsonValue]:
-            totals: dict[str, int] = {}
-            for item in ps:
-                k, v = item[0], item[1]
-                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and thresh <= v <= upper_cap:
-                    totals[k] = totals.get(k, 0) + v * scale
-            return {k: v for k, v in totals.items()}
-
         raw_ps: list[list[list[JsonValue]]] = [
             [],
             [["a", thresh], ["b", thresh - 1], ["a", thresh + 3], ["c", upper_cap + 1]],
             [["x", thresh - 2], ["y", thresh], ["y", upper_cap]],
         ]
-        cases = [_jcase([cast("JsonValue", ps)], _g2(ps)) for ps in raw_ps]
+        cases = [_jcase([cast("JsonValue", ps)], cast("JsonValue", _sum_by_key(ps, thresh, upper_cap, scale))) for ps in raw_ps]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 3:
@@ -8329,15 +8079,6 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"len(lw) >= {min_wlen}", f"len(lw) > {min_wlen}")
 
-        def _g3(ws: list[str]) -> list[str]:
-            counts: dict[str, int] = {}
-            for w in ws:
-                lw = w.lower()
-                if len(lw) >= min_wlen and exclude_ch not in lw:
-                    counts[lw] = counts.get(lw, 0) + 1
-            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
-            return [w for w, _ in ranked[:k_val]]
-
         ex_w = "a" * min_wlen
         long_ok = "m" * (min_wlen + 1)
         banned_w = exclude_ch + "m" * min_wlen
@@ -8347,7 +8088,7 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             [ex_w.upper()] * min_freq + ["radar"] * (min_freq + 1) + ["solar"] * min_freq,
             ["ant", "oar", ex_w, long_ok] * min_freq,
         ]
-        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _g3(ws))) for ws in word_cases]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _top_words(ws, k_val, min_freq, exclude_ch, min_wlen))) for ws in word_cases]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 4:
@@ -8500,26 +8241,16 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"<= merged[-1][1] + {gap}", f"< merged[-1][1] + {gap}")
 
-        def _g7(ivs: list[list[int]]) -> list[list[int]]:
-            if not ivs:
-                return []
-            ordered = sorted(ivs)
-            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-            for lo, hi in ordered[1:]:
-                if lo <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], hi)
-                else:
-                    merged.append([lo, hi])
-            out = [iv for iv in merged if iv[1] - iv[0] >= min_width]
-            return list(reversed(out)) if desc_out else out
-
         span = max(2, min_width + 3)
         iv_inputs = [
             [],
             [[1, 1 + span], [1 + span + gap, 1 + 2 * span + gap], [200 + 2 * gap, 200 + 2 * gap + span]],
             [[50, 50 + span], [1, 4], [2, 3], [50 + span + gap, 50 + 2 * span + gap]],
         ]
-        cases = [_jcase([cast("JsonValue", ivs)], cast("JsonValue", _g7(ivs))) for ivs in iv_inputs]
+        cases = []
+        for ivs in iv_inputs:
+            kept = [m for m in _merge_intervals(ivs, gap) if m[1] - m[0] >= min_width]
+            cases.append(_jcase([cast("JsonValue", ivs)], cast("JsonValue", kept[::-1] if desc_out else kept)))
         return "sorting_dedup", fn_name, prompt, golden, wrong, cases
 
     if family == 8:
@@ -8546,23 +8277,13 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         )
         wrong = golden.replace(f"{thresh} <= x", f"{thresh} < x")
 
-        def _g8(xs: list[int]) -> int:
-            best = cur = 0
-            for x in xs:
-                if thresh <= x <= upper:
-                    cur += 1
-                    best = max(best, cur)
-                else:
-                    cur = 0
-            return best
-
         s_inputs = [
             [],
             [thresh - 1, thresh, thresh + 1, upper, upper + 1],
             [thresh + 2, thresh - 2, thresh, thresh, upper],
             [thresh - 5, upper + 3],
         ]
-        cases = [_jcase([cast("JsonValue", xs)], _g8(xs)) for xs in s_inputs]
+        cases = [_jcase([cast("JsonValue", xs)], _longest_run_in_range(xs, thresh, upper)) for xs in s_inputs]
         return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
     if family == 9:
@@ -8673,18 +8394,6 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
                 f"```python\n{wrong}```"
             )
 
-            def _g11_gain(xs: list[int]) -> int:
-                if not xs:
-                    return floor_val
-                low = xs[0]
-                best = floor_val
-                for x in xs[1:]:
-                    if x < low:
-                        low = x
-                    elif (x - low) * mult > best:
-                        best = (x - low) * mult
-                return best
-
             off = 5 + ((p2 // 20) % 10)
             gain_span = floor_val + 4
             mg_inputs = [
@@ -8694,7 +8403,7 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
                 [off + 10, off + 3, off + 9, off + 2],
                 [-4, 2, 10 + floor_val, 3],
             ]
-            cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+            cases = [_jcase([cast("JsonValue", xs)], max((floor_val, *((b - a) * mult for a, b in itertools.combinations(xs, 2))))) for xs in mg_inputs]
             return "debugging", fn_name, prompt, golden, wrong, cases
 
         fn_name = "max_drop"
@@ -8728,18 +8437,6 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             f"```python\n{wrong}```"
         )
 
-        def _g11_drop(xs: list[int]) -> int:
-            if not xs:
-                return floor_val
-            peak = xs[0]
-            best = floor_val
-            for x in xs[1:]:
-                if x > peak:
-                    peak = x
-                elif (peak - x) * mult > best:
-                    best = (peak - x) * mult
-            return best
-
         off = 5 + ((p2 // 20) % 10)
         drop_span = floor_val + 4
         md_inputs = [
@@ -8749,7 +8446,7 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             [-10 - floor_val, -2, -9 - floor_val, -1],
             [4, 10 + floor_val, 3, 8],
         ]
-        cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
+        cases = [_jcase([cast("JsonValue", xs)], max((floor_val, *((a - b) * mult for a, b in itertools.combinations(xs, 2))))) for xs in md_inputs]
         return "debugging", fn_name, prompt, golden, wrong, cases
 
     if family == 12:
@@ -8773,20 +8470,9 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             f"        out.append([cur, cnt])\n"
             f"    return out\n"
         )
-        wrong = (
-            f"def {fn_name}(s: str) -> list[list[object]]:\n"
-            f"    if not s:\n"
-            f"        return []\n"
-            f"    out: list[list[object]] = []\n"
-            f"    cur, cnt = s[0], 1\n"
-            f"    for ch in s[1:]:\n"
-            f"        if ch == cur:\n"
-            f"            cnt += 1\n"
-            f"        else:\n"
-            f"            if cnt >= {min_run}:\n"
-            f"                out.append([cur, cnt])\n"
-            f"            cur, cnt = ch, 1\n"
-            f"    return out\n"
+        wrong = golden.replace(
+            f"    if cnt >= {min_run}:\n        out.append([cur, cnt])\n    return out\n",
+            "    return out\n",
         )
         c_a = chr(ord("a") + (p2 % 10))
         c_b = chr(ord("k") + ((p2 // 10) % 10))
@@ -8797,24 +8483,8 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             f"`count >= {min_run}` (return `[]` for empty `s`)."
         )
 
-        def _g12(s: str) -> list[JsonValue]:
-            if not s:
-                return []
-            out: list[JsonValue] = []
-            cur, cnt = s[0], 1
-            for ch in s[1:]:
-                if ch == cur:
-                    cnt += 1
-                else:
-                    if cnt >= min_run:
-                        out.append([cur, cnt])
-                    cur, cnt = ch, 1
-            if cnt >= min_run:
-                out.append([cur, cnt])
-            return out
-
         rle_inputs = ["", c_a, c_a * 3 + c_b + c_c * 2, c_b * 2 + c_a * 4]
-        cases = [_jcase([s], _g12(s)) for s in rle_inputs]
+        cases = [_jcase([s], [[ch, n] for ch, n in _maximal_runs(s) if n >= min_run]) for s in rle_inputs]
         return "strings", fn_name, prompt, golden, wrong, cases
 
     if family == 13:
@@ -8839,21 +8509,12 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             f"and returns `[[key, total], ...]` sorted alphabetically by `key`."
         )
 
-        def _g13(pairs: list[list[JsonValue]]) -> list[JsonValue]:
-            totals: dict[str, int] = {}
-            for pair in pairs:
-                k = str(pair[0])
-                v = int(str(pair[1]))
-                if v >= min_val:
-                    totals[k] = totals.get(k, 0) + v
-            return [[k, totals[k]] for k in sorted(totals)]
-
         agg_inputs: list[list[list[JsonValue]]] = [
             [],
             [[k1, min_val], [k1, min_val + 4], [k2, min_val - 1], [k3, min_val + 2]],
             [[k2, min_val], [k3, min_val], [k2, min_val + 3]],
         ]
-        cases = [_jcase([cast("JsonValue", inp)], _g13(inp)) for inp in agg_inputs]
+        cases = [_jcase([cast("JsonValue", inp)], [[k, total] for k, total in sorted(_sum_by_key(inp, min_val).items())]) for inp in agg_inputs]
         return "dicts", fn_name, prompt, golden, wrong, cases
 
     if family == 14:
@@ -8886,25 +8547,13 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             "sorted by start."
         )
 
-        def _g14(intervals: list[list[int]]) -> list[JsonValue]:
-            if not intervals:
-                return []
-            ordered = sorted(intervals)
-            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
-            for lo, hi in ordered[1:]:
-                if lo <= merged[-1][1] + gap:
-                    merged[-1][1] = max(merged[-1][1], hi)
-                else:
-                    merged.append([lo, hi])
-            return [cast("JsonValue", m) for m in merged]
-
         iv_inputs = [
             [],
             [[b0, b0 + 2]],
             [[b0 + 5, b0 + 7], [b0, b0 + 10], [b0 + 2, b0 + 4]],
             [[b0 + 12, b0 + 15], [b0, b0 + 3], [b0 + 4, b0 + 6]],
         ]
-        cases = [_jcase([cast("JsonValue", iv)], _g14(iv)) for iv in iv_inputs]
+        cases = [_jcase([cast("JsonValue", iv)], cast("JsonValue", _merge_intervals(iv, gap))) for iv in iv_inputs]
         return "sorting_dedup", fn_name, prompt, golden, wrong, cases
 
     if family == 15:
@@ -8929,19 +8578,8 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
             f"to climb `n` steps taking `1`, `2`, or `{big_step}` steps at a time (`0` for `n < 0`, `1` for `n == 0`)."
         )
 
-        def _g15(n: int) -> int:
-            if n < 0:
-                return 0
-            dp = [0] * (n + 1)
-            dp[0] = 1
-            for i in range(1, n + 1):
-                for s in (1, 2, big_step):
-                    if i >= s:
-                        dp[i] += dp[i - s]
-            return dp[n]
-
         extra_n = 5 + (p2 % 5)
-        cases = [_jcase([n], _g15(n)) for n in (-1, 0, 1, 2, big_step, extra_n)]
+        cases = [_jcase([n], 0 if n < 0 else _count_step_ways(n, (1, 2, big_step))) for n in (-1, 0, 1, 2, big_step, extra_n)]
         return "dp_recursion", fn_name, prompt, golden, wrong, cases
 
     if family == 16:
@@ -9030,21 +8668,15 @@ def make_broad_code(
         raise ValueError(f"Broad code family must be in 0..17, got {family}")
     rng_tag = f"broad_code_{split}" if family is None else f"broad_code_{split}_f{family}"
     rng = _rng_for(rng_tag, seed)
-    expanded = split == "train"
-    category = ""
-    fn_name = ""
-    prompt = ""
-    golden = ""
-    wrong = ""
-    cases: list[JsonValue] = []
-    canon = ""
     for _ in range(512):
         fam = rng.randrange(18) if family is None else family
         p1 = rng.randint(0, 9999)
         p2 = rng.randint(0, 9999)
-        category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(
+        category, fn_name, prompt, golden, wrong, cases = (
             # The original 12..17 have too few distinct prompts to fill both held-out splits.
-            fam, p1, p2, rng, expanded=expanded or (eval_v2 and fam >= 12), train_simple=eval_v2
+            _build_broad_code_train_expanded(fam, p1, p2, rng)
+            if split == "train" or (eval_v2 and fam >= 12)
+            else _build_broad_code_family(fam, p1, p2, rng, train_simple=eval_v2)
         )
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"broad_code:{category}:{fn_name}:{p_digest}"
@@ -9097,14 +8729,16 @@ def _format_contract_prompt(  # noqa: PLR0913
     if style == "prose":
         return f"{prose_desc} Return only the Python solution inside a single ```python``` block."
 
-    preview = [cast("dict[str, JsonValue]", c) for c in cases[:3]]
+    examples: list[tuple[str, JsonValue]] = []
+    for case in cases[:3]:
+        item = cast("dict[str, JsonValue]", case)
+        args_txt = ", ".join(repr(a) for a in cast("list[JsonValue]", item["args"]))
+        examples.append((f"{fn_name}({args_txt})", item["expected"]))
     if style == "docstring":
         doctest_lines: list[str] = []
-        for item in preview:
-            args_list = cast("list[JsonValue]", item["args"])
-            args_txt = ", ".join(repr(a) for a in args_list)
-            doctest_lines.append(f"    >>> {fn_name}({args_txt})")
-            doctest_lines.append(f"    {item['expected']!r}")
+        for call, expected in examples:
+            doctest_lines.append(f"    >>> {call}")
+            doctest_lines.append(f"    {expected!r}")
         imp_block = f"{imports_src}\n\n" if imports_src else ""
         stub = (
             f"{imp_block}def {fn_name}({sig_args}) -> {ret_type}:\n"
@@ -9117,11 +8751,7 @@ def _format_contract_prompt(  # noqa: PLR0913
             f"```python\n{stub}```"
         )
 
-    assert_lines: list[str] = []
-    for item in preview:
-        args_list = cast("list[JsonValue]", item["args"])
-        args_txt = ", ".join(repr(a) for a in args_list)
-        assert_lines.append(f"assert {fn_name}({args_txt}) == {item['expected']!r}")
+    assert_lines = [f"assert {call} == {expected!r}" for call, expected in examples]
     return (
         f"{prose_desc}\n\n"
         + "Your code should pass these tests:\n"
@@ -10254,16 +9884,6 @@ def make_contract_code(  # noqa: PLR0914
     """Generate a contract-driven Python coding task as prose, a HumanEval docstring, or MBPP asserts."""
     rng = _rng_for(f"contract_code_{style}_{split}", seed)
 
-    family_name = ""
-    fn_name = ""
-    imports_src = ""
-    sig_args = ""
-    ret_type = ""
-    prose_desc = ""
-    doc_summary = ""
-    golden = ""
-    cases: list[JsonValue] = []
-    canon = ""
     for _ in range(256):
         fam = rng.randrange(15)
         (
@@ -10382,9 +10002,7 @@ def _is_prime_int(n: int) -> bool:
 def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
     family: int,
     rng: random.Random,
-    *,
-    keep_set_idx: int | None = None,
-    debug_snippet_variant: int | None = None,
+    variant: int | None,
 ) -> tuple[str, str, int, str, str, str]:
     """Return `(family_name, user_prompt, expected_int, golden_code, buggy_code, buggy_error)`."""
     if family == 0:
@@ -10452,8 +10070,8 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
         length = rng.randint(18, 30)
         alpha = "abcdefghijklmnopqrstuvwxyz"
         keep_str, keep_desc = (
-            _PYTOOL_KEEP_SETS[keep_set_idx]
-            if keep_set_idx is not None
+            _PYTOOL_KEEP_SETS[variant]
+            if variant is not None
             else rng.choice(_PYTOOL_KEEP_SETS)
         )
         keep_set = set(keep_str)
@@ -10549,85 +10167,44 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
         lo = rng.randint(10, 45)
         hi = lo + rng.randint(35, 95)
         mod = rng.randint(3, 9)
-        if not debug_snippet_variant:
-            # Ensure `hi` satisfies `i % mod == rem` so omitting `hi` always changes the answer by `hi * hi`.
-            rem = hi % mod
-            ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
-            shown_bug = (
-                "total = 0\n"
-                f"for i in range({lo}, {hi}):\n"
-                f"    if i % {mod} == {rem}:\n"
-                "        total += i * i\n"
-                "print(total)\n"
-            )
-            prompt = (
-                f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
-                "inclusive of both endpoints, but has an off-by-one bug:\n"
-                f"```python\n{shown_bug}```\n"
-                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
-            )
-            golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
-            buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
-            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        if debug_snippet_variant == 1:
+        # Use the residue of the endpoint that the snippet may omit, so that omitting it always changes the total.
+        rem = (lo if variant == 2 else hi) % mod
+        hits = [i for i in range(lo, hi + 1) if i % mod == rem]
+        ans = sum(i * i for i in hits)
+        term = shown_term = "i * i"
+        fixed_range = f"range({lo}, {hi} + 1)"
+        shown_range = f"range({lo}, {hi})"
+        flaw = "has an off-by-one bug"
+        if variant == 1:
             mult = rng.randint(2, 9)
             add = rng.randint(1, 15)
-            rem = hi % mod
-            ans = sum(i * mult + add for i in range(lo, hi + 1) if i % mod == rem)
-            shown_bug = (
+            term = shown_term = f"i * {mult} + {add}"
+            ans = sum(i * mult + add for i in hits)
+        elif variant == 2:
+            shown_range = f"range({lo + 1}, {hi} + 1)"
+            flaw = "skips the lower endpoint"
+        elif variant == 3:
+            shown_term = "i"
+            shown_range = fixed_range
+            flaw = "adds `i` instead of `i * i`"
+
+        def _script(range_expr: str, term_expr: str) -> str:
+            return (
                 "total = 0\n"
-                f"for i in range({lo}, {hi}):\n"
+                f"for i in {range_expr}:\n"
                 f"    if i % {mod} == {rem}:\n"
-                f"        total += i * {mult} + {add}\n"
+                f"        total += {term_expr}\n"
                 "print(total)\n"
             )
-            prompt = (
-                f"The snippet below is meant to compute `sum(i * {mult} + {add} for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
-                "inclusive of both endpoints, but has an off-by-one bug:\n"
-                f"```python\n{shown_bug}```\n"
-                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
-            )
-            golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
-            buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
-            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        if debug_snippet_variant == 2:
-            # Lower-endpoint off-by-one bug (`range(lo + 1, hi + 1)` omits `lo`).
-            rem = lo % mod
-            ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
-            shown_bug = (
-                "total = 0\n"
-                f"for i in range({lo + 1}, {hi} + 1):\n"
-                f"    if i % {mod} == {rem}:\n"
-                "        total += i * i\n"
-                "print(total)\n"
-            )
-            prompt = (
-                f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
-                "inclusive of both endpoints, but skips the lower endpoint:\n"
-                f"```python\n{shown_bug}```\n"
-                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
-            )
-            golden = shown_bug.replace(f"range({lo + 1}, {hi} + 1)", f"range({lo}, {hi} + 1)")
-            buggy = golden.replace(f"range({lo}, {hi} + 1)", f"range({lo}, {hi} + 1, 0)")
-            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        # debug_snippet_variant == 3: wrong term accumulated (`total += i` instead of `total += i * i`).
-        rem = hi % mod
-        ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
-        shown_bug = (
-            "total = 0\n"
-            f"for i in range({lo}, {hi} + 1):\n"
-            f"    if i % {mod} == {rem}:\n"
-            "        total += i\n"
-            "print(total)\n"
-        )
+
         prompt = (
-            f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
-            "inclusive of both endpoints, but adds `i` instead of `i * i`:\n"
-            f"```python\n{shown_bug}```\n"
+            f"The snippet below is meant to compute `sum({term} for i in {fixed_range} if i % {mod} == {rem})` "
+            f"inclusive of both endpoints, but {flaw}:\n"
+            f"```python\n{_script(shown_range, shown_term)}```\n"
             "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
         )
-        golden = shown_bug.replace("total += i\n", "total += i * i\n")
-        buggy = golden.replace(f"range({lo}, {hi} + 1)", f"range({lo}, {hi} + 1, 0)")
+        golden = _script(fixed_range, term)
+        buggy = _script(f"range({lo}, {hi} + 1, 0)", term)
         return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
 
     # family == 7: Calculator-assisted grounding over active vs superseded records (separate augmented track).
@@ -10724,6 +10301,31 @@ def _build_python_debug_steps(
     return [(fam_buggy, fam_err, fam_diag)]
 
 
+def _run_python_turns(
+    call_id: str, think: str | None, code: str, *, stdout: str, error: str | None
+) -> tuple[ChatTurn, ChatTurn]:
+    """Return one `run_python` call and the sandbox's response, successful when `error` is `None`."""
+    return (
+        ChatTurn(
+            role="assistant",
+            content="",
+            think=think,
+            tool_calls=(ToolCall(id=call_id, name="run_python", arguments={"code": code}),),
+        ),
+        ChatTurn(
+            role="tool",
+            content="",
+            tool_responses=(
+                ToolResponse(
+                    id=call_id,
+                    name="run_python",
+                    content={"ok": error is None, "stdout": stdout, "error": error, "truncated": False},
+                ),
+            ),
+        ),
+    )
+
+
 def make_python_tool_task(  # noqa: PLR0914
     seed: int,
     *,
@@ -10733,25 +10335,14 @@ def make_python_tool_task(  # noqa: PLR0914
 ) -> Task:
     """Generate a split-partitioned `run_python` tool-calling task with clean or error-recovery reference trace."""
     rng = _rng_for(f"pytool_{split}", seed)
-    family_name = ""
-    prompt = ""
-    ans = 0
-    golden = ""
-    buggy = ""
-    buggy_err = ""
-    canon = ""
     for _ in range(512):
         if stratum_idx is not None:
             fam = stratum_idx % 8
-            keep_idx: int | None = (stratum_idx // 8) % len(_PYTOOL_KEEP_SETS) if fam == 3 else None
-            dbg_var: int | None = (stratum_idx // 8) % 4 if fam == 6 else None
+            variant = (stratum_idx // 8) % 4
         else:
             fam = rng.randrange(8)
-            keep_idx = None
-            dbg_var = None
-        family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(
-            fam, rng, keep_set_idx=keep_idx, debug_snippet_variant=dbg_var
-        )
+            variant = None
+        family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(fam, rng, variant)
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"pytool:{family_name}:{p_digest}"
         if _split_bucket(canon) == split:
@@ -10779,83 +10370,21 @@ def make_python_tool_task(  # noqa: PLR0914
     debug_prob = 0.18 if split == "train" else 0.30
     use_debug = (rng.random() < debug_prob) if include_debug_turn is None else include_debug_turn
 
+    fail_steps = (
+        _build_python_debug_steps(family_name, golden, buggy, buggy_err, _rng_for(f"pytool_debug_{split}", seed))
+        if use_debug
+        else []
+    )
     turns: list[ChatTurn] = [sys_turn, user_turn]
-    if use_debug:
-        dbg_rng = _rng_for(f"pytool_debug_{split}", seed)
-        fail_steps = _build_python_debug_steps(family_name, golden, buggy, buggy_err, dbg_rng)
-        prev_think: str | None = None
-        for step_idx, (step_code, step_err, fix_think) in enumerate(fail_steps, start=1):
-            call_id = f"call_py_{step_idx}"
-            turns.extend(
-                (
-                    ChatTurn(
-                        role="assistant",
-                        content="",
-                        think=prev_think,
-                        tool_calls=(ToolCall(id=call_id, name="run_python", arguments={"code": step_code}),),
-                    ),
-                    ChatTurn(
-                        role="tool",
-                        content="",
-                        tool_responses=(
-                            ToolResponse(
-                                id=call_id,
-                                name="run_python",
-                                content={"ok": False, "stdout": "", "error": step_err, "truncated": False},
-                            ),
-                        ),
-                    ),
-                )
-            )
-            prev_think = fix_think
-        final_call_id = f"call_py_{len(fail_steps) + 1}"
-        turns.extend(
-            (
-                ChatTurn(
-                    role="assistant",
-                    content="",
-                    think=prev_think,
-                    tool_calls=(ToolCall(id=final_call_id, name="run_python", arguments={"code": golden}),),
-                ),
-                ChatTurn(
-                    role="tool",
-                    content="",
-                    tool_responses=(
-                        ToolResponse(
-                            id=final_call_id,
-                            name="run_python",
-                            content={"ok": True, "stdout": f"{ans}\n", "error": None, "truncated": False},
-                        ),
-                    ),
-                ),
-                ChatTurn(
-                    role="assistant",
-                    content=f"After fixing the script error, the computed result is \\boxed{{{ans}}}.",
-                ),
-            )
-        )
-    else:
-        turns.extend(
-            (
-                ChatTurn(
-                    role="assistant",
-                    content="",
-                    tool_calls=(ToolCall(id="call_py_1", name="run_python", arguments={"code": golden}),),
-                ),
-                ChatTurn(
-                    role="tool",
-                    content="",
-                    tool_responses=(
-                        ToolResponse(
-                            id="call_py_1",
-                            name="run_python",
-                            content={"ok": True, "stdout": f"{ans}\n", "error": None, "truncated": False},
-                        ),
-                    ),
-                ),
-                ChatTurn(role="assistant", content=f"The computed result is \\boxed{{{ans}}}."),
-            )
-        )
+    think: str | None = None
+    for step_idx, (step_code, step_err, fix_think) in enumerate(fail_steps, start=1):
+        turns.extend(_run_python_turns(f"call_py_{step_idx}", think, step_code, stdout="", error=step_err))
+        think = fix_think
+    turns.extend(
+        _run_python_turns(f"call_py_{len(fail_steps) + 1}", think, golden, stdout=f"{ans}\n", error=None)
+    )
+    lead_in = "After fixing the script error, the" if use_debug else "The"
+    turns.append(ChatTurn(role="assistant", content=f"{lead_in} computed result is \\boxed{{{ans}}}."))
 
     return Task(
         task_id=f"pytool_{family_name}_{split}_{seed}",

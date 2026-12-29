@@ -1,6 +1,7 @@
 # ARO-717M CD2 v5 SFT decision
 
-**Option 1. Freeze step 003970 as the SFT parent. Build targeted SimPO pairs, then run a gated RLVR pilot. Withhold release.** The public gate is short by 2 strict prompts, 23 valid stops and 1 recorded HumanEval pass. Two of the 11 code passes use a broken test boundary. Require 12 after isolating the test helpers. The apparent IFEval loose regression vanishes under a common scorer.
+Historical analysis of the selected V5 checkpoint. Use the
+[matched public comparison](SFT_PUBLIC_RESULTS.md) for current scores.
 
 ## Evidence and comparability
 
@@ -136,38 +137,6 @@ I reconstructed the 128 dev families and target lengths from seed suffixes via `
 All nine star failures are shorter than the passing pilot by 5 tokens (3), 6 (5) or 7 (1). Failures by **requested bullets** are 6/11 for two, 3/7 for three, 0/9 for four and 0/4 for five. This fits omission of a line. It cannot identify which line. Pilot transcripts 6020051, 6020105 and 6020126 actually contain header plus four of five bullets. For example CHECK-6466 ends after “* Units count is 73”, omitting latency 94. All three now pass. The full report contains no generated text, only verdicts and lengths. I could inspect pilot output directly but cannot quote full-run failures or establish a source-level cause without replay.
 
 The build contains 49,660 compositional records across six train families. Train already crosses bare/headed KV with four held-out-vocabulary alternatives and varies order, status and count. Header bullets sample 2–5 items and four markers including stars (`posttrain_tasks.py` lines 2432–2460, 2520–2529, 2566–2596, 2754–2812). Scheduled compositional chat is 1,510,004/32,216,418 chat tokens (4.69%). Both correct forms were learned on these same cases. The evidence favors unstable formatting and count selection on held-out combinations. It does not show missing examples of the underlying operations, factual collapse, or one particular HF source teaching blank lines.
-
-## Stage assignment
-
-Each row has one owner. Bucket D is a hypothesis for experimental triage. One model size and one pretraining budget cannot demonstrate a capacity ceiling. Scorer drift, helper shadowing and incomplete provenance are measurement defects to correct before interpreting training effects. They are outside the model-training taxonomy.
-
-| Owner | Root cause or operational diagnosis | Deciding evidence |
-|---|---|---|
-| A · SFT | No demonstrated prerequisite requiring another SFT pass | Even the strongest shortcut, typed contract prose, coexists with 363 compatible public definitions. Test header choice with paired examples before funding a new run. |
-| B · SimPO | Overcontinuation and repetitive endings | 117/131 caps flagged, 65 stopped outputs also flagged |
-| B · SimPO | Delimiter placement, exact copying, word and list bounds | 17/24 two-response misses, 36/37 word misses and 18/18 bullet misses stop |
-| B · SimPO | KV spacing and header/list length | All 21 full failures passed in pilot |
-| B · SimPO | Reliance on named signatures over displayed calls | 61 renamed, 42 short, 20 extra. Controlled header negatives isolate this choice. |
-| C · RLVR | Executable Python semantics, type handling, syntax and edge cases | 102 HumanEval assertion failures, 42 runtime, 6 invalid Python, 333 MBPP assertion/runtime |
-| C · RLVR | Quantity binding, arithmetic, missing operations and reduction on tasks with reward variation | 24/30 sampled setup errors, 9/43 unreduced L2 |
-| D · capability probe | Language production outside reliable coverage | 8/31 language passes. Compare identical prompts with a stronger parent and native-language review. |
-| D · capability probe | Long dependency chains and difficult algorithms that remain unsolved given a scaffold | 2/225 high-marker math wins. No defensible count of capacity-limited code tasks. Probe gold plans, intermediate values and fixed signatures before assigning any individual miss to capacity. |
-
-## Next run specification
-
-These are proposed budgets, allocations and acceptance targets, not predicted lifts. Do not train on any public prompt, failure text, test or dev seed. Keep the frozen parent and existing exclusions. Use fresh held-out equivalents for checkpoint selection. Run the full public suites at stage boundaries only.
-
-1. **Measurement first.** Freeze v2 IFEval and the existing 512-token public cap. Give HumanEval tests a private namespace with original prompt helpers and pass only the candidate callable into check. Regression-test 38 and 50 with the two known bogus answers and canonical positives. Version and rerun that harness on both parents. Keep legacy results separate. Capture full dev chat text on the next evaluation.
-2. **SimPO.** Build a new preference manifest. The current one has zero pairs, and `tools/modal_build_posttrain.py::_make_local_pref_candidate` covers code, math, tools and grounding. Extend it for the following explicit mix. Use 2,048 unique pairs, batch 32, 64 updates, 2,048 positions, LR 3e−6, seed 42, beta 2.0, gamma 0.5 and anchor 0.1 (`pref.json`, `posttrain_losses.py` lines 34–45). Preserve the $10 campaign cap. Check the packed chosen/rejected masks include the intended endings. Compare updates 32 and 64 on fresh development prompts.
-   * 640 ending pairs, split 320 inline loops and 320 repeated lines. Same useful answer before the bad continuation. Include long valid positives and short incomplete negatives elsewhere to control length bias.
-   * 512 instruction pairs, 128 each for two outputs, paragraph dividers, copied prefixes and word bounds. Split the last 64/64 minimum and maximum. Verify all constraints and content.
-   * 384 chat pairs, 192 bare KV with one added blank as rejection and 192 star lists equally split across 2–5 bullets with one added or dropped line.
-   * 384 tests-only contracts, 192 wrong names, 128 missing and 64 extra parameters. Strip signatures from generated prose, show calls, sandbox positives and confirm negatives fail for the intended reason.
-   * 128 retention pairs, 32 each for grounded answers, tools, arithmetic and Python. Keep the exclusion scan and decoded firewall on both sides.
-3. **SimPO targets.** On the stage audit seek ≥433/541 stops, ≥211 strict, ≥224 loose, ≥180 joint strict-and-stopped, ≤50 repeated lines, ≤145 tails, ≥4/24 two responses, ≤95 MBPP signature failures and ≥31 MBPP passes. Dev targets are ≥118 broad chat, ≥123 broad code, ≥89 math, ≥126 tools and ≥127 each grounding and Python tool. Check the blind panel before release. Do not treat success on formatting alone as release.
-4. **RLVR.** Use `rl.json` with 512 training prompts, 16 per batch, group 4, 2,048 rollouts, 32 rollout batches, two optimizer minibatches each, LR 3e−6, KL coefficient 0, maximum 1,024 new tokens within context, mean 256 for costing, $30 ceiling. Change the actual `_RL_TASK_CYCLE` and dispatch in `posttrain_worker.py` lines 826–944. The current cycle has only one basic code slot and no contract slot. Proposed 16 slots are 6 word (3 c1, 3 c2), 4 arithmetic (2 L2, 1 each L1/L3), 4 executable code (2 calls-only, 2 docstring), 1 Python tool and 1 rotating grounding/warehouse. Add contract sandbox verification and keep oracle helpers private. Reward only valid stops with exact reduced answers or all hidden tests passed. Log setup, arithmetic, syntax, signature and test failures separately.
-5. **Pilot before spending the RL budget.** Run eight separate batches, 128 groups, 512 samples. Require an untruncated pilot with ≥32 mixed groups overall per the configured 0.25 gate. Also require ≥12/48 word, ≥8/32 arithmetic and ≥8/32 code groups with both success and failure. If a stratum misses, change difficulty and repeat the pilot inside budget. All-zero groups need easier scaffolds, all-one groups need harder cases. Do not infer mixed rates from greedy pass@1. The existing gate checks the aggregate only (`posttrain_worker.py` lines 1480–1492).
-6. **Final targets.** Seek ≥80/1,319 GSM8K, ≥28/43 L2 with ≤4 unreduced, ≥36/500 MBPP and ≥12/164 helper-isolated HumanEval while retaining instruction and dev targets. Apply the complete public gate after SimPO and again after RLVR. Keep the existing 0.39 strict, 0.80 stop and 12 HumanEval minima. Use them for release, not as a requirement to begin preference training. If the final gate fails, withhold release.
 
 ## Appendix · Exact IFEval flips
 

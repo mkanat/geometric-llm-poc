@@ -27,10 +27,6 @@ gap. The original panel cannot reproduce those results.
   one instruction and broad chat could credit invented facts. The revised
   panel uses paired tasks. Preserve old scores for replay and check whether a
   suspected defect affects the revised task or a decision before rescoring.
-- **Earlier recipes and audits.** The original SFT plan, versioned V4–V9
-  reports, trial limits and reviewer instructions describe specific experiments.
-  Preserve paths for reproduction. A CLI default or the largest version number
-  alone cannot identify the selected checkpoint.
 - **Run chronology.** Entries in the experiment ledger record what was known
   at each stage. Later comparisons supersede statements that evaluation was
   pending. For a new run, verify its own manifest and checkpoint identity.

@@ -86,22 +86,3 @@ All 30 overlap witnesses were blocked. Among the 69 reviewed failures,
 58 imported examples would be excluded and 11 local examples regenerate
 differently. Check the new answers and neighboring valid cases before
 promotion. A changed answer alone is insufficient evidence of correctness.
-
-## Next release
-
-1. Keep the historical campaign and preference parent intact. Select a fresh
-   build ID, such as `pt_cd2_v6`, with `configs/posttrain/data.json`. Use
-   the same `--build-id` and a fresh `--run-name` when planning an SFT job.
-   A review does not launch training or authorize spend.
-2. Require the new policy in the receipt. Check source revisions, quarantine
-   counts, shortfalls, substitutions, domain quotas, packed utilization and
-   scheduled scored-token shares. Keep existing release gates in force.
-3. Use `$sft-review` with the new local bundle and authorized held-out suites.
-   The [packed audit procedure](https://github.com/mkanat/post-training-skills/blob/main/skills/sft-review/references/aro-v5-corpus.md)
-   covers replay of a historical scan and independent inspection of a new
-   one. Freeze a new sample before checking answers. Double-review disputed
-   or high-impact cases. Check old witnesses plus clean controls. Verify
-   split independence again after final packing.
-4. Keep raw examples, judgments and detailed reports private. Record the
-   resulting audit ID, code revision and any remaining limitations with
-   the campaign.

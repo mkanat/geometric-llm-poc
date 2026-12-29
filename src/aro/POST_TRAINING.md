@@ -4,50 +4,10 @@
 
 SFT is complete. V5 remains the preference parent after the [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md). Neither model qualified for public release.
 
-## Historical implementation plan
+## Historical preference and RL design
 
-Sections 1–8 record the proposal against `92be322`. Its commands, costs and launch recommendations are historical. Use the [public evaluation procedure](../../configs/posttrain/SFT_PUBLIC_EVAL.md) for the implemented comparison.
-
-## 1. Spend and expected return
-
-| Preset | Lite | Standard | Max |
-|---|---:|---:|---:|
-| GPU request | H100! | H100:4 | H100:8 |
-| Context, total tokens including answers | 2,048 | 2,048 | 8,192 |
-| Extra pretraining tokens | 0 | 0 | 524,288,000 |
-| SFT packed positions | 16,777,216 | 67,108,864 | 100,663,296 |
-| SFT updates at 65,536 positions | 256 | 1,024 | 1,536 |
-| SimPO pairs / updates at 32 pairs | 2,048 / 64 | 8,192 / 256 | 12,288 / 384 |
-| Preference positions including both prompts | 4,194,304 | 16,777,216 | 25,165,824 |
-| RL prompts × samples | 512 × 4 | 4,096 × 4 | 6,144 × 4 |
-| Trajectories / rollout batches / planned updates | 2,048 / 32 / 64 | 16,384 / 256 / 512 | 24,576 / 384 / 768 |
-| Mean generated tokens assumed / trajectory | 256 | 320 | 384 |
-| Extension, wall hours / USD | — | — | 1.52 / $55.92 |
-| SFT, wall hours / USD | 1.55 / $7.16 | 1.55 / $28.63 | 1.57 / $57.71 |
-| SimPO, wall hours / USD | 0.49 / $2.24 | 0.49 / $8.95 | 0.36 / $13.42 |
-| RL including verification wait and updates | 0.52 / $2.40 | 1.52 / $27.96 | 2.05 / $75.49 |
-| Calibration, compilation, saves and eval allowance | 1.25 / $5.76 | 0.63 / $11.52 | 0.63 / $23.04 |
-| CPU build hours / all extra CPU and sandbox USD | 0.50 / $1.50 | 1.00 / $4 | 1.50 / $7 |
-| **Serial hours / expected compute** | **4.31 / $19.05** | **5.18 / $81.06** | **7.62 / $232.58** |
-| **With 20% reserve / ceiling** | **$22.86 / $25** | **$97.27 / $100** | **$279.10 / $300** |
-
-**How to read the table.** Lite targets reliable turn boundaries, basic answer formats and single calls. Its RL allocation tests whether groups have learning signal. Standard buys 4× the SFT and 8× the trajectories for broader instruction adherence, code, math and short tool chains. Max buys native long training, delayed tool dependencies and longer self-checks. The largest broad gain should come from SFT. SimPO should target preference accuracy and unnecessary verbosity. RL should improve verified pass@1 where some initial samples already succeed. Quantify deltas against each parent using §6. A forecast of benchmark points would require a measured pilot.
-
-**Cost model.** [Modal rates](https://modal.com/pricing) give $4.2912/H100-hour, or $4.607712 with 4 physical cores and 16 GiB requested per GPU as in [the launcher](../../tools/modal_train_sota.py). Multiply GPU count by that rate and by wall hours. Allow separately for CPU building and per-candidate sandbox billing. Excludes queueing, ongoing storage, egress, optional sweeps and previous pretraining. Record actual hardware, runtime, CPU/memory use, storage and billing. [GPU requests](https://modal.com/docs/guide/gpu) can be pinned for comparisons.
-
-- Local `tmp/aro717_v5_c8_7b_final_result.json` measured 328,964 tokens/s aggregate on eight H100s at 2K, fast Hopper, safe FP8, FP32 master. **All post-training rates below are assumptions**, effective per GPU after scaling losses. Use 12,000 positions/s for continuing the parent at 8K, 3,000 for strict short SFT, 800 for long SFT, 2,400 for preferences. Max allocates 1/8 of SFT positions above 2K. Divide positions in each bucket by its rate and GPU count. Each pair uses a 2,048-position slot with two complete EOD-separated branches and masked slack.
-- RL uses **sampled action tokens/s across collection, verification and updates**, including prompts, failures, host turns, idle ranks and replay. Count all sampled actions up to first stop, even wrong ones. Assume 280 / 240 / 160 per GPU. Time = trajectories × mean generated length ÷ aggregate rate. At half the assumed RL rate Standard goes to $109 before reserve. At 6k instead of 12k, the extension alone costs $112. Never price decode at the pretrain token rate.
-- First measure 20 warmed steps per occupied length, peak memory, prefill vs decode, at least eight complete rollout batches and a timed eval slice. Charge pilots to the allowance and count accepted training work once. Project with measured slow-bucket times and observed completion lengths. Reprice after each segment using [`check_cost_admission`](train/scaling_runner.py), `spent + running + 1.20 × remaining ≤ cap`. Reserve evaluation and checkpoint time first. Bound segment deadlines and in-flight sandboxes, stop at a committed boundary before exhaustion. Show an affordable smaller plan if admission fails. Never silently drop a domain or claim a completed tier.
-
-The proposed CLI builds a manifest and previews the GPU plan using the frozen parent path and digest.
-
-```bash
-uv run modal run tools/modal_build_posttrain.py --tier standard --build-id pt01
-uv run modal run tools/modal_posttrain.py --tier standard --build-id pt01 \
-  --parent "$PARENT_STEP" --parent-sha256 "$PARENT_SHA256" --budget-usd 100 --dry-run
-```
-
-Use `--stage calibrate|sft|pref|rl|eval|all`, `--gpu`, `--long-extension off|run|reuse`, `--extension-resume`, `--sft-tokens`, `--sft-steps`, `--pref simpo|dpo|dpo-mean|off`, `--pref-pairs`, `--pref-steps`, `--rl-prompts`, `--rl-steps`, `--group-size`, `--rollouts`, `--max-new-tokens`, `--kl`, `--seed`, `--resume`, `--eval-panel dev|locked`. Overrides replace preset values. Resolve exact counts, reject inconsistent totals or indivisible batches, print the resolved plan, costs and hashes before allocating GPUs. Dry runs stay local. One RL step denotes one optimizer minibatch, two per rollout batch. For example, 2,048 prompts at G=4 give 8,192 rollouts and 256 scheduled steps. At the Standard rate that saves about $14. The budget includes any build receipt. `reuse` requires a verified 8K parent and removes the extension charge.
+The following design notes retain the original section numbers for reference.
+Use the [review walkthroughs](#9-aro-review-walkthroughs) to trace the implementation.
 
 ## 2. Checkpoint, geometry and loss contract
 
@@ -58,22 +18,7 @@ Use `--stage calibrate|sft|pref|rl|eval|all`, `--gpu`, `--long-extension off|run
 5. [`lm_log_probs`](models/aro_lm.py) is decorated with `@torch.no_grad()`. There is no `forward_log_probs` method. Use `ℓ = -model.forward_token_nll(x,y)` for differentiable target scores and `lm_log_probs(model,x).gather(-1,y[...,None])` as the frozen oracle. Compare gradients to gathered `model.forward(x)`. `forward_loss` already averages, so cannot apply these masks. For memory efficiency select predictor points **after** the full document-aware backbone, chunk selected rows, and checkpoint the readout chunks in backward. Preserve all 49,152 vocabulary rows in every normalization. On a tiny two-layer FP64 c8 CPU check, chunked target scores agreed with the oracle within 3.6e−15 and gradients within 1.7e−15 of gathered forward. Reuse `alg_gap_log_probs`. No vocabulary softmax, log of underflowed weights or wrapper dispatch through the generic logits fallback.
 6. Use `CoalescedGradAllReducer.allreduce_sum_`. Backpropagate each local numerator divided by the **global** denominator across ranks and accumulation microbatches. Sum gradients once, then clip and step. Never average local masked means. Include zero contributions on empty ranks. Skip the update collectively when it has no signal.
 
-## 3. SFT and preferences
-
-**SFT.** The [v5 mix](data/v5_recipe.py) already exposes the wire protocol, but main assigns just 4,800 ppm to Magpie and 100 ppm to local loops. Shift training toward answering, choosing when to reason and closing the loop. Minimize `−Σ mℓ / Σ m`. Budget by packed positions, plan the following proportions by **scored assistant tokens**, report both plus padding, unique parents and achieved shares. Keep packing utilization ≥90% and shares within two percentage points or rebuild.
-
-| Share | Source and acceptance rule |
-|---:|---|
-| 25% general chat | [SmolTalk2](https://huggingface.co/datasets/HuggingFaceTB/smoltalk2) Magpie, everyday, persona IF through `adapt_smoltalk2_row(forbid_think=True)`. Include short answers, clarification and later user corrections. |
-| 15% explicit reasoning | Same pinned system and multiturn think splits plus Mid OpenThoughts3 via `adapt_openthoughts_row`. Require complete traces and answers. Pair direct and check-your-work instructions on disjoint problems. |
-| 15% math | [OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2), `train_1M` problem → generated_solution. Verify extracted final against original ground truth. Quarantine majority-vote-only augmented labels from RL. Add generated exact arithmetic and algebra with independent answer keys. |
-| 20% code | [Magicoder OSS](https://huggingface.co/datasets/ise-uiuc/Magicoder-OSS-Instruct-75K) problem → solution, bucket by verified output language. [OpenCodeInstruct](https://huggingface.co/datasets/nvidia/OpenCodeInstruct) input → output, validated Python subset. Cap Python at 40% of code, cover JS/TS, Java, C++, Go, Rust and SQL via checked local templates where needed. Include repair, explanation and infill-as-chat. Track native FIM separately. |
-| 15% tools | ≥75% closed loops using SmolTalk2 Hermes/Smolagents, [local fixtures](data/local_tool_fixtures.py) and new simulators. Balance the remainder across no-call, clarification and [Synth-APIGen](https://huggingface.co/datasets/argilla/Synth-APIGen-v0.1) via `adapt_synth_apigen_row` with `call_only=True`. |
-| 10% grounded | Use the §4 generator with verified evidence IDs, changed-fact twins and missing evidence. In Max, spread long slots across this domain, tools, code and checked reasoning. |
-
-Build once on CPU. Use pinned v5 revisions and split routing. Lock new HF repositories to reviewed 40-hex revisions, configs, columns, shard hashes, terms and attribution before fetching. Check upstream subset conditions, especially synthetic and code sources. Stream Parquet without remote code. Reconstruct conversations from rows because packed pretraining binaries lack role masks. Reuse `BenchmarkFirewall`, full-parent, group and rendered digests, plus normalized prompt/code near-duplicate checks across all stages and both pair sides. Block v5 held-out routes including overflow, frozen eval prompts, solutions and tests. Split by problem, repository, template family and simulator world **before** rendering variants. Record known pretraining overlap and unknown provenance separately. Staging may be removed after v5 certification.
-
-Use deterministic length buckets 512/1,024/2,048 and optionally 4,096/8,192. Store little-endian uint16 IDs, bit masks, offsets, domain, pair/branch ID and hashes. Mount `aro-data` read-only at `/data` and `aro-runs` read-write at `/runs`. Publish immutable builds under `/runs/posttrain/data/<build-id>`, separate from attempt directories. Commit, reload in a fresh reader, verify counts, bytes, splits, masks and digests, then publish `COMPLETE.json` last. Keep private reward keys out of prompts. Follow [Modal volume semantics](https://modal.com/docs/guide/volumes).
+## 3. Preferences
 
 **Preferences.** Start with [SimPO](https://arxiv.org/abs/2405.14734) and a small chosen-response anchor. This saves reference inference and memory. Run [DPO](https://arxiv.org/abs/2305.18290) on identical pairs if SimPO harms calibration or verified accuracy. Cache two reference scalars per pair, keyed by SFT SHA, token IDs, masks, tokenizer and reduction, so DPO also needs no resident second model during updates.
 
@@ -141,60 +86,6 @@ Freeze prompts, scoring code, tool worlds, case seeds, decoding budgets and spli
 - Tier C compares only the selected candidate and parent on locked full public suites, GSM8K, HumanEval, ≥131,072 raw targets, ≥128 long windows and ≥128 independent worlds per primary synthetic cell. Use 10,000 paired bootstrap resamples by problem/world, keeping twins together. Estimate full timing before admission. The table includes dev screens and a fixed eval allowance. At 400 end-to-end generated tokens/s/GPU, each additional million costs 0.69 GPU-hours or $3.20, plus scoring and sandbox charges. Price excess locked evaluation separately and withhold release until it passes.
 - Pre-register the primary gain for each stage. Use strict instruction adherence for SFT, held-out pair accuracy for SimPO and macro verified pass@1 for RL. Require long extension to improve long grounding without short regression. Require a positive paired 95% lower bound on the primary gain for a confirmed claim. Protect against >1 percentage point public macro loss, >2 points loss on any protected domain or >2% raw BPB rise versus parent and track cumulative loss versus base. Inconclusive screens do not justify a quality claim. Compare to size-matched external models on identical problems, native templates and matched output budgets before claiming rank.
 
-## 7. Implementation map
-
-Paths are relative to this file except `tools/` and `tests/`, which are repo-root paths. **Edit** marks existing files. All other rows describe additions. Use typed dataclasses for artifacts and functions for losses and deterministic environments.
-
-| File | Responsibility and principal API |
-|---|---|
-| **Edit** `data/chat_format.py` | Share the existing rendering loop with `render_training_record(tok, conv) -> TrainingRecord` containing the original record and assistant spans. Add `render_tool_continuation(tok, turn) -> tuple[int,...]`. Strict generated-call parsing rejects duplicate keys, extra envelope fields and trailing IDs without changing existing callers' default behavior. |
-| `data/posttrain_sources.py` | `SourceSpec`, `adapt_math(row)`, `adapt_code(row)`, `adapt_pair(row) -> PreferencePair \| None`, revision lock and quarantine counts. Reuse v5 adapters. |
-| `data/posttrain_tasks.py` | `Task`, `make_grounded(seed, tok, budget)`, `make_math(seed, level)`, `make_code(seed, language)`, `make_tool_world(seed, turns)`, `advance(world, calls)`. Expose public prompt and private keys separately. |
-| `data/posttrain_data.py` | `build_shards(rows, recipe, tok)`, `verify_build(path)`, `read_batch(plan, step, rank)`. Dedup, quotas, atomic records, branch offsets, bit masks, stable sharding and resumable cursor. |
-| **Edit** `models/aro_lm.py` | `forward_action_log_probs(ids, targets, positions, *, chunk_size) -> Tensor`. Selected rows of the same gap readout with bounded backward memory. Keep `forward_token_nll` as the initial implementation and oracle. |
-| **Edit** `inference.py` | `prefill_points` tiled path, `fork_state(state, repeats)`, `DecodeWorkspace.bind(session)`, `sample_actions(prompt_ids, *, limits, seeds) -> ActionBatch` with IDs, log-probs, lengths and stop reasons. Keep generic inference independent of chat. |
-| `train/posttrain_config.py` | `PostTrainSpec`, `resolve_plan(tier, overrides)`, `estimate(plan, rates)`, `admit(plan, ledger)`. Resolve extension via `sota_717m`, reuse `scaling_runner.check_cost_admission`. |
-| `train/posttrain_losses.py` | `masked_nll(lp, mask)`, `pair_loss(scores, ref, cfg)`, `advantages(reward, group_ids)`, `policy_loss(lp, old, adv, mask, kl, cfg)`. Return numerator and count for global normalization. |
-| `train/posttrain_rewards.py` | `verify_math`, `verify_tool_turn`, `verify_grounded`, `compare_cases` return typed outcome and failure reason. Bounded exact grammar and type-preserving JSON comparisons. |
-| `train/posttrain_rollouts.py` | `collect(session, groups, env, verifier) -> RolloutBatch`. Manage prompt bins, barriers, raw transcript, action masks, policy version and immutable group/reward records. |
-| `train/posttrain_eval.py` | `evaluate_stage(model, panel, verifier)`, `paired_delta(parent, child)`, `promotion_report(...)`. Reuse public scoring and shared environment. |
-| `train/posttrain_state.py` | `save_boundary`, `resume_boundary`, `record_interval`, `measure_probes`. Reuse atomic writers, `save_model_checkpoint`, `measure_embedding_geometry` and `measure_sim_invariance_breakdown`. |
-| `train/posttrain_runner.py` | `run_stage(spec, ctx, verifier)`, `step_update(...)`, `train_online(...)`. Share optimizer, WSD, gradient reduction, guards and checkpoint hooks. Separate from the pretraining reader and unmasked graph. |
-| **Edit** `train/modal_train.py`, `train/distributed_worker.py` | Factor the existing torchrun launcher and process-group lifecycle into reusable functions. Select only fixed internal worker modules. Preserve the pretrain command. Include new compiled sources, precision and bucket in post-training cache identity. |
-| `train/posttrain_worker.py` | `main()` for torchrun, typed plan load, rank initialization, sandbox broker client and rank-zero result. |
-| `tools/modal_build_posttrain.py` | CPU-only pinned data image, streaming HF loader, manifest publication and independent readback. |
-| `tools/posttrain_sandbox.py`, `tools/posttrain_child.py` | `verify_batch(jobs)` on a bounded broker with fresh sandboxes. Standalone child implements limits and per-language invocation. Only this small runner enters the sandbox image. |
-| `tools/modal_posttrain.py` | Local CLI, dry run, protected extension branch, calibration, stage chaining, budget ledger, evaluation, broker lifecycle and durable volume commits. |
-
-**Runtime.** Use single-node torchrun with NCCL on 4/8 GPUs and Gloo in CPU tests. Replicate FP32 weights, broadcast parameters and buffers, shard whole groups by estimated work, seed by run/iteration/prompt/sample and coordinate verification via a bounded local socket to the Modal parent. No user code in worker processes. Each rank collects, waits for rewards, then replays both minibatches in lockstep with global gradient sums. Start at 1,024–2,048 positions per short training microbatch, one sequence on long buckets with activation checkpointing. Use strict eager tiled attention for long gradients until parity and memory are proven. Cache qualified compiled kernels on `/runs`.
-
-**Persistence.** Follow [SCALING §5](SCALING.md). Rank zero atomically commits an immutable attempt with telemetry, checkpoint, input hashes, reference identity, policy version, optimizer, schedule, per-rank RNG, sampler cursor, consumed vs scored counts and spend. Commit at least every 10 minutes at update boundaries, for RL after complete rollout batches. Replay incomplete work from the last boundary, never mix policy versions. Record interval and cumulative counters, pre/post clip norms, relative updates, loss-gradient cosines, geometry, calibration, exact scored bytes and probe applicability. Preserve failed receipts. Verify resumed vs uninterrupted, probes on vs off. Use ephemeral `modal run`, retries 0, minimum 0, scaledown 2s, one GPU container per job with bounded segments. Reconcile billing and verify job containers exited without disturbing pretraining.
-
-**Bazel edits.** Add matching targets to `data/BUILD.bazel`, `train/BUILD.bazel`, `tools/BUILD.bazel` and `tests/BUILD.bazel`. One alphabetized rule per file, direct deps only, `imports = ["../.."]` under data/train, narrow visibility to train, tools and tests where imported. Expose only the required launcher, config, builder, worker and worker-bootstrap targets. Use `py_library` for importable launchers and the child source as sandbox image data. Include dynamic worker modules with marked runtime deps. Keep HF-only dependencies in the pinned CPU image behind typed loaders. Stage public task rows there too. Use `# keep` for runtime-only deps and update existing test deps for new imports. Existing `BUILD.bazel` and `models/BUILD.bazel` need no new deps for the inference and model edits using their current imports. Include every target in its package's `pyright_test`, use `size = "small"` on `py_test` and end each BUILD file with `check_build_file()`.
-
-## 8. Build and verify in order
-
-| Phase | Test files under `tests/` and acceptance |
-|---|---|
-| 1. Freeze contracts, budgets and eval before 21B | New `test_posttrain_config.py` covers preset arithmetic, invalid combinations, parent phase, cost rejection and override invariance. New `test_posttrain_eval.py` covers exact denominators, matched subsets, bootstrap pairing, contamination and promotion decisions. |
-| 2. Build a tiny release and implement masked SFT | New `test_posttrain_data.py` covers all adapters, prefix bytes, forced headers, controls, literal injection, overlength, holdouts, corrupt masks, partial publications and deterministic rebuild. New `test_posttrain_losses.py` compares FP64 losses and gradients against gathered full forwards, including tiny chunks, ties, zeros and uneven masks. Extend `test_packed_eod.py` with perturbed-prefix suffix loss and gradient parity. |
-| 3. Train, resume and compare preferences | New `test_posttrain_runner.py` covers tiny overfit, optimizer groups, restart identity, telemetry failure and stale reference cache. Extend loss tests with pair swap, identical pair, anchor, normalized vs summed DPO. Extend `test_distributed.py` and `test_modal_train.py` with two-rank Gloo vs single-rank updates, empty ranks, worker dispatch and cleanup. |
-| 4. Validate environments and rollout speed | New `test_posttrain_rewards.py` covers adversarial math, exact types, duplicate/trailing JSON, mismatched IDs, world swaps, missing evidence and delayed recovery. New `test_posttrain_sandbox.py` uses fake clients and benign child fixtures for limits, overflow, timeout, cleanup and bad receipts. Test actual network denial, runaway jobs and isolation only inside disposable sandboxes. Extend `test_inference_stage_b2.py` with tiles, EOD left-fill, branch independence, mixed stops and stale graph/session rejection. |
-| 5. Integrate RL, then calibrate on 7B | New `test_posttrain_rollouts.py` checks raw tool append parity, stop slicing, stable sharding and replay ratios. Extend loss tests with both clipping signs, zero variance, exact KL and fixed-H length scaling. New `test_posttrain_cli.py` checks dry-run, volume roles, admission, fail/restart and stage handoff with fake calls. Run a tiny end-to-end CPU chain, then a separately budgeted H100 smoke and 4/8-rank parity check before scaling. |
-| 6. Run the accepted plan on 21B | Verify the parent again. Measure extension if selected. Train and gate each stage, publish the best passing checkpoint, tokenizer, generation defaults, metrics, lineage and spend. Update [the experiment ledger](EXPERIMENT_LEDGER.md) after each completed experiment. |
-
-At each merge check both aggregate and per-module branch-inclusive coverage ≥97% using the coverage JSON report. Keep the existing exclusions unchanged.
-
-```bash
-uv run ruff check src/aro tests tools/modal_build_posttrain.py tools/modal_posttrain.py tools/posttrain_{child,sandbox}.py
-uv run basedpyright
-uv run pytest --cov=aro --cov-branch --cov-report=term-missing --cov-report=json:tmp/posttrain-coverage.json --cov-fail-under=97
-bazelisk test //src/aro/... //tests:all //tools:pyright_test
-bazelisk coverage --combined_report=lcov //...
-```
-
-Require exact EOD isolation, FP64 parity ≤1e−12, strict FP32 probability/log-probability errors ≤2e−5/1e−4, five-transform Sim(N) error ≤1e−4 and unchanged training trajectories under telemetry. Confirm actual peak VRAM, graph stability, old-policy replay and cost on trained weights at each supported length. Keep failed optimizations off the release path.
-
 ## 9. ARO review walkthroughs
 
 The [post-training skills](https://github.com/mkanat/post-training-skills) provide general checks. Install them once per user from any directory with the following command.
@@ -207,7 +98,7 @@ Use the walkthrough for the stage under review alongside the corresponding skill
 
 ### Supervised fine-tuning (`$sft-review`)
 
-Begin with the [decision guide](../../configs/posttrain/README.md). Identify the checkpoint and panel under review before tracing the pipeline. The [v7 findings and v8 checks](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) describe an earlier recipe. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
+Begin with the [decision guide](../../configs/posttrain/README.md). Identify the checkpoint and panel under review before tracing the pipeline. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
 
 Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.
 
@@ -218,10 +109,8 @@ Paths below are relative to the repository root. They are starting points for th
 5. **Check outcomes.** Compare development tasks in `src/aro/train/posttrain_eval.py` with `posttrain_public_eval.py`, the parser and `posttrain_sandbox.py`. Check prediction IDs, scorer version, visible output, stop and release gate. Inspect relevant `tests/test_posttrain_*.py` and their Bazel targets, including worker and public evaluation tests.
 6. **Select regression checks.** For example, for a scoring-only change start with `bazelisk test //tests:test_posttrain_public_eval`. For target accounting include data, losses, runner and worker targets. Check current target names and follow applicable repository validation instructions. A local fixture cannot certify a production GPU path.
 
-#### Historical examples for targeted investigations
+#### Historical accounting example
 
-- [SFT diagnosis](../../configs/posttrain/SFT_DIAGNOSIS.md) describes a missing EOD in development prompts. Compare parent and candidate under the corrected context. This defect alone could not explain a regression on a separate public path.
-- [v4 failure analysis](../../configs/posttrain/SFT_V4_FAILURE_REPORT.md) reports 128 correct tool calls across 32 warehouse cases. Correct intermediate actions did not guarantee correct arithmetic in the final answer. Score the stages independently before changing tool supervision.
 - [v5 failure analysis](../../configs/posttrain/SFT_V5_FAILURE_REPORT.md) reports 100,663,296 requested, 100,675,063 scheduled and 100,701,602 packed scored tokens. It also records a loose IFEval comparison of 235 versus 224 passes that became 215 versus 224 under common scoring. Inspect both exposure and scorer identity before attributing a delta to model quality.
 
 ### Preference training (`$preference-review`)
@@ -249,7 +138,7 @@ For dev runs, `dev_preference/` in the attempt contains `roster.jsonl`, `parent.
 | `tools/modal_build_posttrain.py`, `src/aro/data/posttrain_sources.py` and `posttrain_data.py` | Follow `adapt_pair`, local generation, `build_validated_preference_pair`, split exclusions, `pack_preference_pair` and `read_pref_batch`. Check actual scheduled mixture, final assistant masks, EOD boundaries and wrapped indices. `_read_pref_rows_checked` already shifts both masks with the labels |
 | `src/aro/train/posttrain_worker.py` and `posttrain_runner.py` | Follow `_run_pref_stage` and `preference_log_probs`. SimPO training and calibration compute vocabulary scores only on marked tokens with full context. Check scores and gradients against dense readout. Start a new SimPO stage and recalibrate when switching readouts. DPO keeps dense chunks aligned with `_build_or_load_dpo_ref_cache`. Confirm reference identity at stage entry and resume, per-rank slicing and global denominator |
 | `src/aro/train/posttrain_losses.py` | Inspect `PairLossConfig`, `PairScores`, `ReferencePairScores`, `pair_loss` and `LossTerms`. Defaults here use absolute SimPO γ=0.5, β=2 for SimPO and dpo-mean, 0.1 for dpo, and chosen anchor λ=0.1. Trace whether a requested override actually reaches construction |
-| `src/aro/train/posttrain_eval.py` and `build_eval_panel_and_tasks` in the worker | `score_preference_case` compares mean log probabilities including the stop under a shared prompt. Ties fail. SimPO training uses that direction with γ in the margin. DPO training wins are reference-relative. Preference evaluation uses the stopping, formatting and contract cases in `posttrain_preferences.py`. SFT keeps its historical Python guard. Check the complete roster and grouping before interpreting deltas |
+| `src/aro/train/posttrain_eval.py` and `build_eval_panel_and_tasks` in the worker | `score_preference_case` compares mean log probabilities including the stop under a shared prompt. Ties fail. SimPO training uses that direction with γ in the margin. DPO training wins are reference-relative. Preference evaluation uses the stopping, formatting and contract cases in `posttrain_preferences.py`. SFT uses [paired ranking and capability tests](../../configs/posttrain/SFT_CAPABILITY_EVAL.md). Check the complete roster and grouping before interpreting deltas |
 | `src/aro/train/posttrain_state.py` | Inspect `save_boundary`, `resume_boundary`, RNG, lineage, recovery forks and the distinction between inference and resume artifacts |
 | `src/aro/train/posttrain_{rollouts,rewards}.py` and worker paths when relevant | Separate downstream RL from pref. Verify selected parent, private keys, behavior snapshot, group rewards, action mask, step budget and independent verifier |
 | `tests/BUILD.bazel` and `tests/test_posttrain_*.py` | Start with preferences, losses, data, runner, worker, eval, config and CLI. Include public eval, rewards, sandbox, rollouts and affected builder or distribution tests when relevant. Check the actual target graph |

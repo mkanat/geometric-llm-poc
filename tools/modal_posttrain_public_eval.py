@@ -575,7 +575,6 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
     max_containers=len(_MODELS),
     retries=_RETRIES,
     timeout=_CONTROL.timeout_s,
-    block_network=True,
     scaledown_window=_SCALEDOWN_SECONDS,
 )
 def external_chat(name: str, *, smoke: bool) -> list[JsonObject]:

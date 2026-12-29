@@ -305,3 +305,7 @@ Canonical, compact record of every validated architectural/training gain, deferr
 ## Public SFT evaluation automation
 
 The [offline preflight](https://modal.com/apps/avatraxiom/main/ap-wEDWEHaBPZTRN7sdoBYlK1) verified 13 existing suites, 80 MT-Bench conversations, reference answers and two frozen chat controls. The [smoke test](https://modal.com/apps/avatraxiom/main/ap-qaunviWwhyFMuF5C92GCq5) ran two examples per suite on V10 in 34.01 seconds of H100 worker time and generated both turns for each control on L4. This validates wiring only. No full comparison, locked evaluation or promotion was performed. Use the [public SFT runner](../../configs/posttrain/SFT_PUBLIC_EVAL.md).
+
+## V5 and V10 full public comparison
+
+The [14-suite results](../../configs/posttrain/SFT_PUBLIC_RESULTS.md) favor keeping V5 as the preference parent. V5 scored 38.45% versus 32.53% on strict IFEval and 2.36 versus 2.13 on Sol-rated MT-Bench. Neither checkpoint qualified for release. Both ARO archives verified. Two external controls required a result-upload retry. Modal charges totaled about $2.10. No training, promotion or locked evaluation followed.

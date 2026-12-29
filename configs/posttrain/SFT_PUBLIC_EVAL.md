@@ -76,6 +76,10 @@ lengths affect both. The $5 planning allowance is not an enforced cap.
   samples overlap these records.
 - The two external controls run concurrently on one L4 each for MT-Bench
   only, in BF16 with native templates, greedy decoding and KV caching.
+  Keep the L4 workers on read-only mounts with Hugging Face offline and
+  local files required. Allow network access for Modal to upload large
+  result payloads. Blocking the whole network can pass a two-question
+  smoke test and fail on return of a full 80-question result.
   All models see their own first answer on turn two. This comparison
   measures chat under these settings. It is not a training-scale control.
 - The four workers have no retries. ARO timeouts are 1,200 seconds each

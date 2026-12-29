@@ -579,3 +579,26 @@ Keep the useful math and Python-tool practice. Within the same prompt budget, tr
 The two private artifacts are under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v6_f79d0592/rl_pilot/`. SHA-256 for `rl_pilot_report.json` is `1de3cda296950c6c865365d293dc79e921552bbc27702facabcd240de123bcc6` and for `rl_pilot_samples.json` is `034852654155481a1ffaed362d672d4561714b58e48395f0fdedd9fe4d0fba73`. Local replay matched all 128 distinct prompts and 512 masks, rescored all 352 non-Python draws and reproduced 128 warehouse calls. The Python results use the original isolated sandbox verdicts.
 
 **Verifier checks.** Swapping the owner and zone in reference answers earned full credit on 28/30 applicable prompts before the fix and 0/30 after it. All 32 references still passed. The change affected none of the 32 sampled chat rewards. A separate reporting correction counted malformed controls even when the sampler emitted an end token. Replaying saved records corrected the invalid-stop rates from 7/128 to 30/128 on Python tools and from 0/64 to 3/64 on arithmetic. Count either a raw stop other than `im_end` or a `bad_stop:` failure once per draw. All rewards and the pilot decision stayed the same.
+
+## V5 frozen RL pilot with broader tasks (2026-12-29)
+
+**Keep the v7 Python and chat changes. Adjust grounding and warehouse practice before training.** At revision `00133c7`, the [second frozen pilot](https://modal.com/apps/avatraxiom/main/ap-jmWKk43teL6d8GEWZ2t4RO) produced 63 mixed outcomes among 128 prompts, up from [53 on v6](#v5-frozen-rl-pilot-2026-12-29). All 320 draws on the 80 math and Python-tool prompts matched exactly, including the sampled tokens, masks, rewards and stop reasons. The remaining 48 groups went from 4 to 14 mixed, 38 to 8 all correct and 6 to 26 all wrong. Those groups produced 4,512 action tokens in mixed groups versus 1,391 before. This is a change in training opportunities on a frozen policy. It does not measure a capability gain.
+
+| Task | Correct draws | Mixed prompts | All correct | All failed |
+| --- | ---: | ---: | ---: | ---: |
+| Python tool | 79/128 | 23/32 | 8 | 1 |
+| Word problems | 95/128 | 18/32 | 13 | 1 |
+| Arithmetic | 44/64 | 8/16 | 7 | 1 |
+| Broad Python | 18/32 | 5/8 | 2 | 1 |
+| Chat including worked examples | 16/32 | 6/8 | 1 | 1 |
+| Grounding with a matching price | 8/32 | 0/8 | 2 | 6 |
+| Grounding with the price missing | 8/32 | 0/8 | 2 | 6 |
+| Separate price changes and reordered records | 8/32 | 2/8 | 1 | 5 |
+| Warehouse quotes, four to seven calls | 1/32 | 1/8 | 0 | 7 |
+| **Total** | **277/512** | **63/128** | **36** | **29** |
+
+In chat, missing facts fell from 24 draws to seven. The examples were part of the prompt. On the eight grounding pairs the model answered all 16 draws using the familiar request correctly, including all eight abstentions. It failed all 48 draws with the new instructions. Across grounding, 56 of 96 draws failed JSON validation. In the warehouse, 17 of 32 draws used the budget as the shipment quantity. All 24 draws on routes longer than four calls failed.
+
+**Reproduction.** Use the [pilot walkthrough](POST_TRAINING.md#reproduce-the-frozen-v5-pilot) at `00133c7` with the same V5 checkpoint, release, sampling settings and one H100 as v6. Worker time was 212.997 s for 66,077 action tokens. Maximum first-batch replay ratio error was 5.50 × 10⁻⁵. The RL ledger charged $0.3028 including sandboxes, or $0.3114 with the existing build receipt. Total mixed groups per RL dollar fell from 224 to 208. No containers remained. No weight updates, promotion or held-out evaluation ran.
+
+Private files under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v7_08738f7a/rl_pilot/` have SHA-256 `066830fcf3cd9216cfdaf2a34aa3abda051295861921bd97f5315e271cefb307` for `rl_pilot_report.json` and `6d479ab448d2bd18eca7477d7c7515f769344f9484f2f2c5cd4acd7cc7ce4127` for `rl_pilot_samples.json`. Local verification matched the report and 512 masks, rescored 352 non-Python draws and reproduced 83 successful warehouse calls. Python verdicts came from the original isolated sandboxes.

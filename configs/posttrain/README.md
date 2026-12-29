@@ -7,10 +7,10 @@ The [configured recipe](campaign_pref.json) reproduces the completed corrective
 trial. No preference checkpoint advanced to the full public comparison or RL.
 The locked panel is untouched. Neither SFT checkpoint qualified for public release.
 
-**The [frozen RL pilot](../../src/aro/EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29) passed its aggregate check.**
-V5 produced both successes and failures on 53 of 128 training prompts. Math and
-Python tools accounted for 49 of those 53. Revise the mix before spending on
-updates. No RL weights were produced.
+**Keep V5 frozen for now.** The [broader RL pilot](../../src/aro/EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-broader-tasks-2026-12-29)
+produced both successes and failures on 63 of 128 prompts, up from 53.
+The additional opportunities came from Python programming and assisted chat.
+Grounding and warehouse routes still need work. No RL weights were produced.
 
 ## Which evidence answers the question?
 

@@ -197,7 +197,20 @@ For the [current recipe](../../configs/posttrain/rl.json), distinguish the pilot
 | 8 pilot batches and minimum mixed fraction .25 | 128 pilot groups and 512 draws. At least 32 groups must contain both a correct and an incorrect answer. Collection must finish. |
 | `kl_coeff = 0` | No reference penalty. The old-to-current diagnostic can still trigger a guard. |
 
-Compare `mixed_outcomes` with `mixed` in each stratum. The former counts variation in task success. The latter includes differences solely from a requested math trace bonus. The gate uses the unrounded aggregate fraction of mixed outcomes. Python tools alone occupy 32 of the 128 groups, so passing cannot establish useful signal elsewhere. Inspect successes, invalid stops, truncations and representative failures in each domain. The measured mix includes basic Python and easy answerable grounding. Broad Python and missing-evidence behavior require separate evidence of transfer.
+Compare `mixed_outcomes` with `mixed` in each stratum. The former counts variation in task success. The latter includes differences solely from a requested math trace bonus. The gate uses the unrounded aggregate fraction of mixed outcomes. Python tools alone occupy 32 of the 128 groups, so passing cannot establish useful signal elsewhere. Inspect successes, invalid stops, truncations and representative failures in each domain.
+
+The pilot and training call the same [task builder](train/posttrain_worker.py). Recipe v7 generates training tasks inside the worker from deterministic seeds. No public benchmark questions or private developer transcripts enter the prompts. Each batch of 16 has the following composition.
+
+| Prompts | Task | What to check |
+|---:|---|---|
+| 4 + 2 | Word problems and arithmetic | Use correctness for the pilot gate. A trace bonus alone can change the training advantage. |
+| 4 | Python tool use | Both a verified tool result and a correct final answer are required. |
+| 1 | Python programming | The first eight batches cover eight categories. The first 18 cover all 18 families. Require one Python block and passing hidden cases. |
+| 1 | Chat | Short rewrites can include an earlier worked example with a different subject and owner. Only the new answer is scored. Report this as assisted practice. |
+| 2 + 1 | Grounding | Slots 4 and 8 (zero-based) share a question. The second changes the price record to an unrelated one. Reject both if either is excluded. Slot 12 uses a separate price change or document order. Test cost, fees and remaining budget. |
+| 1 | Warehouse | At 2K, the first eight batches cover four through seven calls with both guided and concise requests. Check where a route first failed before attributing errors to arithmetic. |
+
+Use the 80 math and Python-tool prompts across the eight batches as controls when comparing with [v6](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29), available at revision `3a8aeae`. Compare the remaining 48 prompts separately. Count the four draws for each prompt as one group, even when two prompts share a grounding scenario. More mixed outcomes indicate more opportunities for learning. Only evaluation of updated weights on independent tasks can establish transfer.
 
 #### Follow a trajectory
 

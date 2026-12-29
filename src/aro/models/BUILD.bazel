@@ -13,7 +13,6 @@ py_library(
     deps = [
         ":config_dict",
         "//src/aro:geometry",
-        "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:layers",
         "//src/aro:nn_utils",
@@ -41,6 +40,7 @@ py_library(
     srcs = ["config_dict.py"],
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
+    deps = ["//src/aro:spec_parsing"],
 )
 
 py_library(

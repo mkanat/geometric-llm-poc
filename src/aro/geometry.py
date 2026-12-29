@@ -107,11 +107,9 @@ def prewarm_static_geometry_cache(
     dtype: torch.dtype,
 ) -> None:
     """Populate static read-only geometry buffers for `seq_len` before `torch.compile` tracing."""
-    dev = _canonical_device(device)
-    work_dtype = work_float_dtype(dtype)
-    _ = cached_eye_bool(seq_len, dev)
-    _ = cached_causal_mask(seq_len, dev)
-    _ = time_ruler_matrix(seq_len, device=dev, dtype=work_dtype)
+    _ = cached_eye_bool(seq_len, device)
+    _ = cached_causal_mask(seq_len, device)
+    _ = time_ruler_matrix(seq_len, device=device, dtype=work_float_dtype(dtype))
 
 
 def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -119,16 +117,16 @@ def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
     return torch.float64 if dtype == torch.float64 else torch.float32
 
 
-def safe_sqrt(x: Tensor, min_val: float = 1e-30) -> Tensor:
-    """Compute exact sqrt(x) for x > min_val and 0 elsewhere with finite zero grad."""
-    mask = x > min_val
+def safe_sqrt(x: Tensor) -> Tensor:
+    """Compute exact sqrt(x) for x > 1e-30 and 0 elsewhere with finite zero grad."""
+    mask = x > 1e-30
     safe_x = torch.where(mask, x, 1.0)
     return torch.where(mask, torch.sqrt(safe_x), 0.0)
 
 
-def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
-    """Perform scale-faithful guarded division (exact wherever |den| > min_den)."""
-    mask = den.abs() > min_den
+def safe_div(num: Tensor, den: Tensor) -> Tensor:
+    """Perform scale-faithful guarded division (exact wherever |den| > 1e-30)."""
+    mask = den.abs() > 1e-30
     safe_den = torch.where(mask, den, 1.0)
     return torch.where(mask, num / safe_den, 0.0)
 
@@ -173,8 +171,13 @@ class EmergentSpatialFrame:
     vocab_sq_norms: Tensor
     vocab_scale_sq: Tensor
 
+    @property
+    def vocab_stats(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Readout distance operands: `(centroid, centered_flat, sq_norms, scale_sq)`."""
+        return self.vocab_centroid, self.vocab_centered_flat, self.vocab_sq_norms, self.vocab_scale_sq
 
-def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777) -> Tensor:
+
+def zero_sum_contrast_matrix(num_axes: int, num_points: int) -> Tensor:
     """Build `(num_axes, num_points)` zero-sum unit-norm contrast rows."""
     if num_points <= num_axes:
         msg = (
@@ -182,7 +185,7 @@ def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777)
             + "emergent spatial reference frame."
         )
         raise ValueError(msg)
-    gen = torch.Generator().manual_seed(seed)
+    gen = torch.Generator().manual_seed(777)
     weights = torch.randn((num_axes, num_points), generator=gen, device="cpu", dtype=torch.float32)
     centered = weights - weights.mean(dim=-1, keepdim=True)
     squared = (centered * centered).sum(dim=-1, keepdim=True)
@@ -282,7 +285,7 @@ def measure_embedding_geometry(
     v_scale = float(safe_sqrt(2.0 * (rel * rel).sum(dim=(-2, -1)).mean()).item())
     centroid_norm = math.sqrt(float((mu * mu).sum().item()))
     pts = rel.reshape(-1, e_w.shape[-1])
-    cov = torch.matmul(pts.transpose(0, 1), pts) / float(max(1, pts.shape[0]))
+    cov = torch.matmul(pts.transpose(0, 1), pts) / float(pts.shape[0])
     eigvalsh_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.eigvalsh)
     evals = eigvalsh_fn(cov).clamp_min(0.0)
     tot = float(evals.sum().item())
@@ -343,17 +346,16 @@ def random_orthogonal(
     dim: int,
     *,
     include_reflection: bool = True,
-    device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Sample a random orthogonal matrix R in O(dim) (or SO(dim) if include_reflection=False)."""
     # Sign-canonical QR of a Gaussian matrix is already Haar-distributed on O(dim)
     # (equal probability of det = +1 and det = -1). Flip row 0 only when SO(dim) is requested.
-    mat = torch.randn((dim, dim), device=device, dtype=dtype, generator=generator)
+    mat = torch.randn((dim, dim), dtype=dtype, generator=generator)
     q = qr_orthonormal_rows(mat)
     if not include_reflection and float(torch.det(q.to(torch.float64)).item()) < 0.0:
-        flip = torch.ones((dim, 1), device=q.device, dtype=dtype)
+        flip = torch.ones((dim, 1), dtype=dtype)
         flip[(0, 0)] = -1.0
         return q * flip
     return q
@@ -362,22 +364,21 @@ def random_orthogonal(
 def time_ruler_matrix(
     seq_len: int,
     *,
-    device: torch.device | str | None = None,
-    dtype: torch.dtype = torch.float32,
+    device: torch.device,
+    dtype: torch.dtype,
 ) -> Tensor:
     """Compute cached 1D straight time ruler distances `|i - j|`."""
-    dev = torch.device("cpu") if device is None else torch.device(device)
 
     def _build(d: torch.device) -> Tensor:
         pos = torch.arange(seq_len, device=d, dtype=dtype)
         return (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
 
-    return _get_static_tensor(("time_ruler", seq_len, dtype), dev, _build)
+    return _get_static_tensor(("time_ruler", seq_len, dtype), device, _build)
 
 
-def rational_subquad_tau(raw: Tensor, *, base_scale: float = 256.0) -> Tensor:
-    """Pure-algebraic positive crossover length `tau = base_scale * (u + sqrt(1 + u^2))`."""
-    return base_scale * (raw + torch.sqrt(1.0 + raw * raw))
+def rational_subquad_tau(raw: Tensor) -> Tensor:
+    """Pure-algebraic positive crossover length `tau = 256 * (u + sqrt(1 + u^2))`."""
+    return 256.0 * (raw + torch.sqrt(1.0 + raw * raw))
 
 
 def time_ruler_dist_sq(
@@ -400,10 +401,10 @@ def cosine_sim_dimless(u: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     return cos_theta, nu, nk
 
 
-def bounded_norm_ratio(nu: Tensor, nk: Tensor, max_ratio: float = 4.0) -> Tensor:
-    """Compute scale- and rotation-invariant bounded norm ratio in [0, max_ratio)."""
+def bounded_norm_ratio(nu: Tensor, nk: Tensor) -> Tensor:
+    """Compute scale- and rotation-invariant bounded norm ratio in [0, 4)."""
     rho = safe_div(nu, nk)
-    return rho / (1.0 + rho / max_ratio)
+    return rho / (1.0 + rho / 4.0)
 
 
 def alg_tanh(z: Tensor) -> Tensor:

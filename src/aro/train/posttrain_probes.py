@@ -225,14 +225,14 @@ def _attention(  # noqa: PLR0914
     d_scale = fused_causal_prefix_rms_scale(
         u, ref_scale=layer.head_reference_scale(scale, x.dtype), ref_weight=REF_SCALE_WEIGHT, starts=starts
     ).repeat_interleave(2, dim=1)
-    beta, gamma, tau, _ = layer.head_params(x.dtype)
+    beta, gamma, tau, lam_s = layer.head_params(x.dtype)
     spatial = document_distances(u, None, starts, fast_hopper=False, already_anchored=True)
     semantic = bipolar_pair_dist_sq(spatial, u, layer.compute_role_shifts(axes, x.dtype))
     lag = time_ruler_matrix(length, device=x.device, dtype=x.dtype)
     clock = time_ruler_dist_sq(gamma[None, :, None, None], d_scale, lag, tau[None, :, None, None])
     den = d_scale.square()
     partial = safe_div(semantic + clock, den)
-    total, sv = layer.scalar_branch.fuse_metric_sq(partial, s, starts, None)
+    total, sv = layer.scalar_branch.fuse_metric_sq(partial, s, starts, None, lam_s_scaled=lam_s, fast_hopper=False)
     alpha = layer.radial_kernel.weights(total, cached_causal_mask(length, x.device), beta=beta)
     components = {
         "spatial_d2": safe_div(spatial.repeat_interleave(2, dim=1), den),

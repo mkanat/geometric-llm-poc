@@ -11,7 +11,6 @@ from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import (
     AROLanguageModel,
     AROLMConfig,
-    lm_log_probs,
 )
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
@@ -174,42 +173,6 @@ def test_sim_invariance_preserves_training_mode(*, eod_token_id: int | None) -> 
         _ = model.train(training)
         assert measure_lm_sim_invariance(model, ids) < 1e-10
         assert model.training is training
-
-
-def test_aro_generate_matches_between_eval_sessions_and_train_mode_loop() -> None:
-    model = _tiny_aro(eod_token_id=0).float()
-    prompt = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
-
-    # Eval mode: short generation uses StaticInferenceSession.generate, long uses generate_rolling.
-    _ = model.eval()
-    short_eval = model.generate(prompt, max_new_tokens=3, temperature=0.0)
-    rolling_eval = model.generate(
-        prompt, max_new_tokens=14, temperature=0.8, top_k=8, generator=torch.Generator().manual_seed(5)
-    )
-    stoch_eval = model.generate(
-        prompt, max_new_tokens=2, temperature=0.9, top_k=0, generator=torch.Generator().manual_seed(6)
-    )
-    assert short_eval.shape == (1, 7)
-    assert rolling_eval.shape == (1, 18)
-    assert torch.equal(rolling_eval[:, :4], prompt)
-
-    # Train mode runs the eager generate loop, which samples the same tokens.
-    _ = model.train()
-    short_train = model.generate(prompt, max_new_tokens=3, temperature=0.0)
-    assert torch.equal(short_train, short_eval)
-    rolling_train = model.generate(
-        prompt, max_new_tokens=14, temperature=0.8, top_k=8, generator=torch.Generator().manual_seed(5)
-    )
-    assert torch.equal(rolling_train, rolling_eval)
-    stoch_train = model.generate(
-        prompt, max_new_tokens=2, temperature=0.9, top_k=0, generator=torch.Generator().manual_seed(6)
-    )
-    assert torch.equal(stoch_train, stoch_eval)
-
-    _ = model.eval()
-    aro_lp = lm_log_probs(model, prompt)
-    with torch.no_grad():
-        assert torch.equal(aro_lp, model.forward(prompt))
 
 
 def test_load_token_tensor_reads_uint16_and_rejects_truncated_files(

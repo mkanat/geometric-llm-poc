@@ -1,29 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import pytest
 import torch
 
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import sample_from_probs, seed_all
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-
-def _greedy_reference(
-    forward: Callable[[torch.Tensor], torch.Tensor],
-    prompt: torch.Tensor,
-    steps: int,
-    window: int,
-) -> torch.Tensor:
-    """Re-run the full model on the trailing `window` tokens and append the argmax each step."""
-    out = prompt
-    for _ in range(steps):
-        logits = forward(out[:, -window:])[:, -1, :]
-        out = torch.cat([out, logits.argmax(dim=-1, keepdim=True)], dim=1)
-    return out
 
 
 @pytest.fixture(scope="module")
@@ -79,25 +61,14 @@ def test_aro_lm_strict_causality(
     assert not torch.equal(probs_a[:, 4:], probs_b[:, 4:])
 
 
-@pytest.mark.parametrize("new_tokens", [2, 5], ids=["within_window", "rolling_window"])
-def test_aro_lm_greedy_generation_matches_full_forward(
-    small_lm: AROLanguageModel, new_tokens: int
-) -> None:
-    prompt = torch.tensor([[1, 2, 3, 4], [7, 0, 19, 4]])
-    generated = small_lm.generate(prompt, max_new_tokens=new_tokens, temperature=0.0)
-    expected = _greedy_reference(
-        small_lm.forward, prompt, new_tokens, small_lm.cfg.max_seq_len
-    )
-    assert torch.equal(generated, expected)
-
-
 def test_aro_lm_sampling_is_seeded_and_respects_top_k(
     small_lm: AROLanguageModel,
 ) -> None:
+    session = StaticInferenceSession(small_lm)
     prompt = torch.tensor([[1, 2, 3]])
     top_k = 3
     samples = [
-        small_lm.generate(
+        session.generate(
             prompt,
             max_new_tokens=1,
             temperature=0.9,
@@ -113,7 +84,7 @@ def test_aro_lm_sampling_is_seeded_and_respects_top_k(
 
     def sample(seed: int) -> torch.Tensor:
         gen = torch.Generator().manual_seed(seed)
-        return small_lm.generate(
+        return session.generate(
             prompt, max_new_tokens=3, temperature=1.0, top_k=0, generator=gen
         )
 

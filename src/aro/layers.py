@@ -229,14 +229,15 @@ class _ScalarAttentionBranch(nn.Module):
         lam_s = alg_positive(self.log_lambda_s.to(work_dtype))
         return (lam_s * lam_s) / float(self.s_metric_head_dim)
 
-    def fuse_metric_sq(
+    def fuse_metric_sq(  # noqa: PLR0913
         self,
         d2_hat: Tensor,
         s: Tensor,
         starts: Tensor,
-        packed_scalar: Tensor | None = None,
+        packed_scalar: Tensor | None,
         *,
-        fast_hopper: bool = False,
+        lam_s_scaled: Tensor,
+        fast_hopper: bool,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric `||W_Q s_i - W_K s_j||^2` into `d2_hat`."""
         s_normed = self.s_norm.forward(s)
@@ -244,8 +245,7 @@ class _ScalarAttentionBranch(nn.Module):
         d2_s = document_distances(
             sq.unsqueeze(-2), sk.unsqueeze(-2), starts, fast_hopper=fast_hopper
         )
-        lam_scale = self.lam_s_scaled(d2_hat.dtype).view(1, self.n_heads, 1, 1)
-        return d2_hat + lam_scale * d2_s, sv
+        return d2_hat + lam_s_scaled.view(1, self.n_heads, 1, 1) * d2_s, sv
 
     def project_qkv_for_flash(
         self, s: Tensor, work_dtype: torch.dtype, packed_scalar: Tensor | None = None
@@ -286,7 +286,6 @@ class _ScalarAttentionBranch(nn.Module):
 class MetricGapAttention(nn.Module):
     """Causal paired-bipolar metric-gap attention with rational-subquadratic time ruler."""
 
-    cfg: AROLayerConfig
     num_ch: int
     n_heads: int
     n_metric_heads: int
@@ -305,7 +304,6 @@ class MetricGapAttention(nn.Module):
     def __init__(self, cfg: AROLayerConfig) -> None:
         """Initialize causal paired-bipolar metric-gap attention from `cfg`."""
         super().__init__()
-        self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.n_heads = cfg.n_heads
         self.head_ch = cfg.head_channels
@@ -630,7 +628,7 @@ class MetricGapAttention(nn.Module):
         d2_total = d2_sem + time_ruler_dist_sq(gamma_t, d_scale, phi, tau_t)
         d2_hat = safe_div(d2_total, d_scale * d_scale)
         d2_hat, sv = self.scalar_branch.fuse_metric_sq(
-            d2_hat, s, eff_starts, packed_scalar, fast_hopper=fast_hopper
+            d2_hat, s, eff_starts, packed_scalar, lam_s_scaled=lam_s_1d, fast_hopper=fast_hopper
         )
 
         valid = cached_causal_mask(seq_len, x.device)
@@ -687,7 +685,7 @@ class _ScalarFFNBranch(nn.Module):
         dg1, dg2 = scalar_projection(s_normed, self.s_to_gates.weight).to(work_dtype).chunk(
             2, dim=-1
         )
-        return s_normed, dg1.unsqueeze(-1), dg2.unsqueeze(-1)
+        return s_normed, dg1, dg2
 
     def update(self, s: Tensor, s_normed: Tensor, cos_theta: Tensor, nu: Tensor) -> Tensor:
         """Update Sim(N)-invariant scalar stream from cosine angles and relative norms."""
@@ -712,7 +710,6 @@ class _ScalarFFNBranch(nn.Module):
 class GeometricEquivariantBlock(nn.Module):
     """Flat, round Vector-Neuron geometric FFN block coupled to `_ScalarFFNBranch`."""
 
-    cfg: AROLayerConfig
     num_ch: int
     hid_ch: int
     w1: nn.Parameter
@@ -727,7 +724,6 @@ class GeometricEquivariantBlock(nn.Module):
     def __init__(self, cfg: AROLayerConfig) -> None:
         """Initialize the flat, round geometric equivariant block from `cfg`."""
         super().__init__()
-        self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.hid_ch = cfg.hidden_channels
 
@@ -755,7 +751,7 @@ class GeometricEquivariantBlock(nn.Module):
                 vc,
                 (self.w1, self.w2, self.w3),
                 (self.g1_w, self.g1_b, self.g2_w, self.res_alpha_vec),
-                (dg1.squeeze(-1), dg2.squeeze(-1)),
+                (dg1, dg2),
             )
             if fused is not None:  # pragma: no cover
                 x_out, cos_theta, nu = fused
@@ -767,11 +763,11 @@ class GeometricEquivariantBlock(nn.Module):
         g1_logit = (
             cos_theta * self.g1_w.to(work_dtype).view(1, 1, -1, 1)
             + self.g1_b.to(work_dtype).view(1, 1, -1, 1)
-            + dg1
+            + dg1.unsqueeze(-1)
         )
-        g2_arg = cos_theta * self.g2_w.to(work_dtype).view(1, 1, -1, 1) + dg2
+        g2_arg = cos_theta * self.g2_w.to(work_dtype).view(1, 1, -1, 1) + dg2.unsqueeze(-1)
         g1, g2 = alg_sigmoid(g1_logit), alg_tanh(g2_arg)
-        ratio = bounded_norm_ratio(nu, nk, max_ratio=4.0)
+        ratio = bounded_norm_ratio(nu, nk)
         z = g1.to(x.dtype) * u + (g2 * ratio).to(x.dtype) * k
         x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w3, z)
         return x_out, self.scalar_branch.update(s, s_normed, cos_theta, nu)

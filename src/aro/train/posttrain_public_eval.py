@@ -1035,7 +1035,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914
     pending: dict[str, Future[JsonObject]] = {}
     predictions: dict[str, list[JsonObject]] = {task: [] for task in tasks}
     with (
-        highest_precision_scope(enabled=True), aro_runtime_mode("reference"), torch.no_grad(),
+        highest_precision_scope(), aro_runtime_mode("reference"), torch.no_grad(),
         ThreadPoolExecutor(max_workers=1) as verifier,
     ):
         for task in sorted(tasks, key=lambda name: name not in {"openai_humaneval", "mbpp"}):

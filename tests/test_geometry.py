@@ -189,7 +189,7 @@ def test_prewarmed_buffers_serve_graph_capture_and_are_never_evicted(
     monkeypatch.setattr(geometry, "_MAX_STATIC_CACHE_ENTRIES", 4)
 
     def buffers() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return cached_eye_bool(7, dev), cached_causal_mask(7, dev), time_ruler_matrix(7, device=dev)
+        return cached_eye_bool(7, dev), cached_causal_mask(7, dev), time_ruler_matrix(7, device=dev, dtype=torch.float32)
 
     def capturing(_device: torch.device) -> bool:
         return True

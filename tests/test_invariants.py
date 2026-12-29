@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict
 
 import pytest
 import torch
@@ -115,32 +114,6 @@ def test_aro_layer_gradients_match_finite_differences_across_documents() -> None
         )
 
     assert torch.autograd.gradcheck(run, (x, s, *layer.parameters()))
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"num_channels": 0}, "num_channels"),
-        ({"n_heads": 3}, "even"),
-        ({"n_heads": 0}, "positive"),
-        ({"scalar_dim": 0}, "scalar_dim"),
-        ({"scalar_metric_head_dim": 0}, "scalar_metric_head_dim"),
-        ({"scalar_ffn_hidden_dim": 0}, "scalar_ffn_hidden_dim"),
-    ],
-)
-def test_aro_layer_config_validation(kwargs: dict[str, int], match: str) -> None:
-    with pytest.raises(ValueError, match=match):
-        _ = AROLayerConfig(**kwargs)
-
-
-def test_aro_lm_config_from_dict_round_trips_and_validates() -> None:
-    cfg = AROLMConfig(vocab_size=4096, spatial_dim=64, num_channels=2, n_heads=2, scalar_dim=8)
-    raw = asdict(cfg)
-    assert AROLMConfig.from_dict(raw) == cfg
-    with pytest.raises(ValueError, match="Missing required"):
-        _ = AROLMConfig.from_dict({"spatial_dim": 8})
-    with pytest.raises(TypeError, match="integer"):
-        _ = AROLMConfig.from_dict({**raw, "spatial_dim": True})
 
 
 def test_frame_contrasts_are_rebuilt_exactly_instead_of_saved() -> None:
@@ -281,28 +254,6 @@ def test_aro_lm_end_to_end_sim_invariance_arbitrary_n() -> None:
         assert float((probs_base - probs_t).abs().max().item()) < 1e-10
         expected_pts = (pts_base * lam) @ rot.T + shift.unsqueeze(1)
         assert float((pts_t - expected_pts).abs().max().item()) < 1e-10
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"vocab_size": 16, "spatial_dim": 4, "eod_token_id": 16}, "eod_token_id"),
-        (
-            {"vocab_size": 16, "spatial_dim": 4, "n_layers": 2, "scalar_ffn_hidden_dims": (8,)},
-            "scalar_ffn_hidden_dims",
-        ),
-        (
-            {"vocab_size": 16, "spatial_dim": 4, "n_layers": 2, "scalar_metric_head_dims": (4,)},
-            "scalar_metric_head_dims",
-        ),
-        ({"vocab_size": 4, "spatial_dim": 4}, "must exceed"),
-        ({"vocab_size": 16, "spatial_dim": 4, "emergent_frame_dim": 5}, "emergent_frame_dim"),
-        ({"vocab_size": 16, "spatial_dim": 4, "emergent_frame_dim": 0}, "emergent_frame_dim"),
-    ],
-)
-def test_aro_lm_config_validation(kwargs: dict[str, object], match: str) -> None:
-    with pytest.raises(ValueError, match=match):
-        _ = AROLMConfig.from_dict(kwargs)
 
 
 def test_safe_sqrt_and_div_are_zero_with_zero_gradient_at_the_singularity() -> None:

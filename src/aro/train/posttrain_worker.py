@@ -2242,7 +2242,7 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     wiki_sums: dict[str, list[float]] = {}
     lambada_sums: list[float] = []
     truncated = False
-    with highest_precision_scope(enabled=True), torch.no_grad():
+    with highest_precision_scope(), torch.no_grad():
         for task in POSTTRAIN_PUBLIC_EVAL_TASKS:
             started = time.perf_counter()
             if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
@@ -2352,7 +2352,7 @@ def _screen_preference_parent(  # noqa: PLR0913
     was_training = model.training
     try:
         _ = model.eval()
-        with highest_precision_scope(enabled=True), torch.no_grad():
+        with highest_precision_scope(), torch.no_grad():
             local = [score_preference_case(model, c, dev) for c in cases[ctx.rank::ctx.world_size]]
     finally:
         _ = model.train(was_training)

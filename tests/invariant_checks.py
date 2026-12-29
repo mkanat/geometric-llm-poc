@@ -13,6 +13,7 @@ from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
 from aro.geometry import anchor_to_starts, cached_eye_bool, work_float_dtype
 from aro.kernels import fused_causal_prefix_rms_scale
+from aro.nn_utils import sample_from_probs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -344,6 +345,26 @@ def measure_causal_leakage(
         return float((out_base - out_pert).abs().max().item())
     finally:
         _ = model.train(was_train)
+
+
+@torch.no_grad()
+def eager_generate(  # noqa: PLR0913
+    model: AROLanguageModel,
+    prompt_ids: Tensor,
+    *,
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int = 40,
+    generator: torch.Generator | None = None,
+) -> Tensor:
+    """Re-run the full forward for every token, as a reference for `StaticInferenceSession.generate`."""
+    out = prompt_ids
+    greedy = temperature <= 0.0
+    for _ in range(max_new_tokens):
+        probs = model.forward_pure_probs(out, temperature=1.0 if greedy else temperature)[:, -1]
+        next_tok = sample_from_probs(probs, greedy=greedy, top_k=top_k, generator=generator)
+        out = torch.cat([out, next_tok], dim=1)
+    return out
 
 
 def channel_pairwise_dist_sq(u: Tensor) -> Tensor:

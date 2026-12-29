@@ -51,7 +51,7 @@ from aro.kernels import (
 )
 from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix, resolve_starts
 from aro.models.config_dict import config_from_dict
-from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs
+from aro.nn_utils import TypedLinear, TypedRMSNorm
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -59,7 +59,6 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import EmergentSpatialFrame
-    from aro.inference import StaticInferenceSession
 
 
 def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object) -> T:
@@ -99,7 +98,7 @@ class AROLMConfig:
 
     def __post_init__(self) -> None:
         """Reject configs that `AROLanguageModel` cannot build, before any weights exist."""
-        if type(self.readout_gap_version) is not int or self.readout_gap_version not in {1, 2}:
+        if self.readout_gap_version not in {1, 2}:
             raise ValueError("Unsupported readout gap version")
         if self.eod_token_id is not None and not 0 <= self.eod_token_id < self.vocab_size:
             raise ValueError("eod_token_id outside vocabulary")
@@ -256,9 +255,6 @@ class AROLanguageModel(nn.Module):
     _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor]]] | None
     _compiled_readout_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
     _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor], bool], Tensor] | None
-    _cached_session: (
-        tuple[tuple[tuple[int, int, torch.device, torch.dtype], ...], StaticInferenceSession] | None
-    )
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
     log_gamma: nn.Parameter
@@ -280,7 +276,6 @@ class AROLanguageModel(nn.Module):
         self._compiled_layer_fns = None
         self._compiled_readout_fn = None
         self._compiled_loss_fn = None
-        self._cached_session = None
         self._force_eager: bool = False
         self.layers = nn.ModuleList(self._typed_layers)
         self.readout = _SpatialFrameReadout(cfg.num_channels, frame_dim, cfg.scalar_dim)
@@ -322,8 +317,7 @@ class AROLanguageModel(nn.Module):
         pred_pts: Tensor,
         vocab_stats: tuple[Tensor, Tensor, Tensor, Tensor],
         *,
-        use_fast_hopper: bool,
-        omit_common_norm: bool = False,
+        omit_common_norm: bool,
     ) -> Tensor:
         """Return squared distances, optionally shifted by a query-specific common offset.
 
@@ -336,7 +330,7 @@ class AROLanguageModel(nn.Module):
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
         dot = (
             scalar_projection(p_w, vocab_centered_flat)
-            if use_fast_hopper and work_dtype == torch.float32
+            if fast_hopper_enabled() and work_dtype == torch.float32
             else torch.matmul(p_w, vocab_centered_flat.transpose(0, 1))
         )
         if omit_common_norm:
@@ -350,29 +344,11 @@ class AROLanguageModel(nn.Module):
             vocab_scale_sq,
         )
 
-    @staticmethod
-    def normalized_vocab_dist_sq(
-        pred_pts: Tensor,
-        frame: EmergentSpatialFrame,
-        *,
-        omit_common_norm: bool = False,
-    ) -> Tensor:
-        """Compute absolute squared distances by default, with an optional shared shift."""
-        return AROLanguageModel.vocab_dist_sq_from_stats(
-            pred_pts,
-            (
-                frame.vocab_centroid,
-                frame.vocab_centered_flat,
-                frame.vocab_sq_norms,
-                frame.vocab_scale_sq,
-            ),
-            use_fast_hopper=fast_hopper_enabled(),
-            omit_common_norm=omit_common_norm,
-        )
-
     def vocab_gap_scores(self, pred_pts: Tensor, frame: EmergentSpatialFrame) -> Tensor:
         """Use the checkpoint's readout arithmetic for gap weights and ranking."""
-        return self.normalized_vocab_dist_sq(pred_pts, frame, omit_common_norm=self.cfg.readout_gap_version == 2)
+        return self.vocab_dist_sq_from_stats(
+            pred_pts, frame.vocab_stats, omit_common_norm=self.cfg.readout_gap_version == 2
+        )
 
     def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
         return alg_positive(self.log_gamma.to(dtype))
@@ -431,8 +407,7 @@ class AROLanguageModel(nn.Module):
                 log2_power=self.cfg.readout_log2_power,
             )
         d2_hat = self.vocab_dist_sq_from_stats(
-            pred_pts, vocab_stats, use_fast_hopper=fast_hopper_enabled(),
-            omit_common_norm=self.cfg.readout_gap_version == 2,
+            pred_pts, vocab_stats, omit_common_norm=self.cfg.readout_gap_version == 2
         )
         return alg_gap_nll(
             d2_hat,
@@ -594,29 +569,15 @@ class AROLanguageModel(nn.Module):
             if (self._compiled_loss_fn is not None and self._use_compiled_regions())
             else self._vocab_loss_from_tensors
         )
-        vocab_stats = (
-            frame.vocab_centroid,
-            frame.vocab_centered_flat,
-            frame.vocab_sq_norms,
-            frame.vocab_scale_sq,
-        )
-        return loss_fn(pred_pts, targets, vocab_stats, use_panel)
+        return loss_fn(pred_pts, targets, frame.vocab_stats, use_panel)
 
-    def _selected_chunk_lp(  # noqa: PLR0913, PLR0917
+    def _selected_chunk_lp(
         self,
         pts_chunk: Tensor,
-        vocab_centroid: Tensor,
-        vocab_centered_flat: Tensor,
-        vocab_sq_norms: Tensor,
-        vocab_scale_sq: Tensor,
+        frame: EmergentSpatialFrame,
         targets_chunk: Tensor | None = None,
     ) -> Tensor:
-        d2_hat = self.vocab_dist_sq_from_stats(
-            pts_chunk.unsqueeze(0),
-            (vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq),
-            use_fast_hopper=fast_hopper_enabled(),
-            omit_common_norm=self.cfg.readout_gap_version == 2,
-        ).squeeze(0)
+        d2_hat = self.vocab_gap_scores(pts_chunk.unsqueeze(0), frame).squeeze(0)
         gamma = self._readout_gamma(d2_hat.dtype)
         if targets_chunk is None:
             return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
@@ -624,37 +585,28 @@ class AROLanguageModel(nn.Module):
             d2_hat, targets_chunk, gamma, log2_power=self.cfg.readout_log2_power
         )
 
-    def forward_action_log_probs(  # noqa: PLR0914
+    def forward_action_log_probs(
         self,
         ids: Tensor,
         targets: Tensor,
-        positions: Tensor | None = None,
+        mask: Tensor | None = None,
         *,
         chunk_size: int = 256,
     ) -> Tensor:
         """Differentiable target log-probs over selected predictor points via chunked gap readout.
 
-        Runs the full document-aware backbone, then selects predictor rows (`positions` as `(B, L)`
-        boolean mask, `(M, 2)` `(batch, seq)` indices, or `None` for all `(B, L)` positions),
-        preserves all `V` vocabulary rows in every normalization, and checkpoints readout chunks
-        in backward so memory stays bounded.
+        Runs the full document-aware backbone, then selects predictor rows (`mask` as a `(B, L)`
+        boolean mask, or `None` for all `(B, L)` positions), preserves all `V` vocabulary rows in
+        every normalization, and checkpoints readout chunks in backward so memory stays bounded.
         """
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         batch, seq_len = ids.shape
-        if positions is None:
+        if mask is None:
             sel_targets = targets.reshape(batch * seq_len)
             out_shape: tuple[int, ...] = (batch, seq_len)
-        elif positions.dtype == torch.bool:
-            sel_targets = targets[positions]
-            out_shape = (int(sel_targets.shape[0]),)
         else:
-            if positions.ndim != 2 or positions.shape[1] != 2:
-                raise ValueError(
-                    f"Integer positions must have shape (M, 2), got {tuple(positions.shape)}"
-                )
-            b_idx, t_idx = positions[:, 0], positions[:, 1]
-            sel_targets = targets[(b_idx, t_idx)]
+            sel_targets = targets[mask]
             out_shape = (int(sel_targets.shape[0]),)
 
         n_sel = int(sel_targets.shape[0])
@@ -664,12 +616,11 @@ class AROLanguageModel(nn.Module):
             )
 
         pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) > 2048)
-        if positions is None:
-            sel_pts = pred_pts.reshape(batch * seq_len, self.cfg.num_channels, self.cfg.spatial_dim)
-        elif positions.dtype == torch.bool:
-            sel_pts = pred_pts[positions]
-        else:
-            sel_pts = pred_pts[(positions[:, 0], positions[:, 1])]
+        sel_pts = (
+            pred_pts.reshape(batch * seq_len, self.cfg.num_channels, self.cfg.spatial_dim)
+            if mask is None
+            else pred_pts[mask]
+        )
 
         use_ckpt = torch.is_grad_enabled() and (
             sel_pts.requires_grad or self.token_emb.requires_grad or self.log_gamma.requires_grad
@@ -680,24 +631,9 @@ class AROLanguageModel(nn.Module):
             pts_c = sel_pts[start:end]
             tgt_c = sel_targets[start:end]
             if use_ckpt:
-                lp_c = _checkpoint_preserving_ctx(
-                    self._selected_chunk_lp,
-                    pts_c,
-                    frame.vocab_centroid,
-                    frame.vocab_centered_flat,
-                    frame.vocab_sq_norms,
-                    frame.vocab_scale_sq,
-                    tgt_c,
-                )
+                lp_c = _checkpoint_preserving_ctx(self._selected_chunk_lp, pts_c, frame, tgt_c)
             else:
-                lp_c = self._selected_chunk_lp(
-                    pts_c,
-                    frame.vocab_centroid,
-                    frame.vocab_centered_flat,
-                    frame.vocab_sq_norms,
-                    frame.vocab_scale_sq,
-                    tgt_c,
-                )
+                lp_c = self._selected_chunk_lp(pts_c, frame, tgt_c)
             chunks.append(lp_c)
         return torch.cat(chunks, dim=0).reshape(out_shape)
 
@@ -706,33 +642,19 @@ class AROLanguageModel(nn.Module):
         pts_chunk: Tensor,
         ref_pts_chunk: Tensor,
         targets_chunk: Tensor,
-        vocab_centroid: Tensor,
-        vocab_centered_flat: Tensor,
-        vocab_sq_norms: Tensor,
-        vocab_scale_sq: Tensor,
-        ref_vocab_centroid: Tensor,
-        ref_vocab_centered_flat: Tensor,
-        ref_vocab_sq_norms: Tensor,
-        ref_vocab_scale_sq: Tensor,
+        frame: EmergentSpatialFrame,
+        ref_frame: EmergentSpatialFrame,
         ref_model: AROLanguageModel,
     ) -> tuple[Tensor, Tensor]:
-        lp_v = self._selected_chunk_lp(
-            pts_chunk, vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq
-        )
+        lp_v = self._selected_chunk_lp(pts_chunk, frame)
         with torch.no_grad():
-            ref_lp_chunk = ref_model._selected_chunk_lp(
-                ref_pts_chunk,
-                ref_vocab_centroid,
-                ref_vocab_centered_flat,
-                ref_vocab_sq_norms,
-                ref_vocab_scale_sq,
-            )
+            ref_lp_chunk = ref_model._selected_chunk_lp(ref_pts_chunk, ref_frame)
         probs_v = torch.exp(lp_v)
         kl_c = (probs_v * (lp_v - ref_lp_chunk)).sum(dim=-1)
         lp_c = lp_v.gather(-1, targets_chunk.unsqueeze(-1)).squeeze(-1)
         return lp_c, kl_c
 
-    def forward_action_log_probs_and_kl(
+    def forward_action_log_probs_and_kl(  # noqa: PLR0914
         self,
         ids: Tensor,
         targets: Tensor,
@@ -766,37 +688,11 @@ class AROLanguageModel(nn.Module):
         kl_chunks: list[Tensor] = []
         for start in range(0, n_sel, chunk_size):
             end = min(n_sel, start + chunk_size)
+            args = (sel_pts[start:end], sel_ref_pts[start:end], sel_targets[start:end], frame, ref_frame, ref_model)
             if use_ckpt:
-                lp_c, kl_c = _checkpoint_preserving_ctx(
-                    self._selected_chunk_lp_and_kl,
-                    sel_pts[start:end],
-                    sel_ref_pts[start:end],
-                    sel_targets[start:end],
-                    frame.vocab_centroid,
-                    frame.vocab_centered_flat,
-                    frame.vocab_sq_norms,
-                    frame.vocab_scale_sq,
-                    ref_frame.vocab_centroid,
-                    ref_frame.vocab_centered_flat,
-                    ref_frame.vocab_sq_norms,
-                    ref_frame.vocab_scale_sq,
-                    ref_model,
-                )
+                lp_c, kl_c = _checkpoint_preserving_ctx(self._selected_chunk_lp_and_kl, *args)
             else:
-                lp_c, kl_c = self._selected_chunk_lp_and_kl(
-                    sel_pts[start:end],
-                    sel_ref_pts[start:end],
-                    sel_targets[start:end],
-                    frame.vocab_centroid,
-                    frame.vocab_centered_flat,
-                    frame.vocab_sq_norms,
-                    frame.vocab_scale_sq,
-                    ref_frame.vocab_centroid,
-                    ref_frame.vocab_centered_flat,
-                    ref_frame.vocab_sq_norms,
-                    ref_frame.vocab_scale_sq,
-                    ref_model,
-                )
+                lp_c, kl_c = self._selected_chunk_lp_and_kl(*args)
             lp_chunks.append(lp_c)
             kl_chunks.append(kl_c)
         return torch.cat(lp_chunks, dim=0), torch.cat(kl_chunks, dim=0)
@@ -811,7 +707,7 @@ class AROLanguageModel(nn.Module):
         """Compute exact per-token NLL `(B, L)` chunking readout logits to `<= max_chunk_tokens` (`P0-9`)."""
         pred_pts, frame = self._forward_points(token_ids)
         batch, seq_len = token_ids.shape
-        t_chunk = max(1, max_chunk_tokens // max(1, batch))
+        t_chunk = max(1, max_chunk_tokens // batch)
         out_chunks: list[Tensor] = []
         for t0 in range(0, seq_len, t_chunk):
             t1 = min(seq_len, t0 + t_chunk)
@@ -839,57 +735,6 @@ class AROLanguageModel(nn.Module):
         return alg_gap_log_probs(
             d2_hat, self._readout_gamma(d2_hat.dtype), log2_power=self.cfg.readout_log2_power
         )
-
-    def _get_or_build_eval_session(self) -> StaticInferenceSession:
-        versions = self.param_versions()
-        if self._cached_session is not None and self._cached_session[0] == versions:
-            return self._cached_session[1]
-        from aro.inference import StaticInferenceSession  # noqa: PLC0415
-
-        session = StaticInferenceSession(self)
-        self._cached_session = (versions, session)
-        return session
-
-    @torch.no_grad()
-    def generate(
-        self,
-        prompt_ids: Tensor,
-        *,
-        max_new_tokens: int = 32,
-        temperature: float = 0.8,
-        top_k: int = 40,
-        generator: torch.Generator | None = None,
-    ) -> Tensor:
-        """Autoregressively generate new tokens (zero `exp`/`log`; `temperature <= 0` is greedy)."""
-        if not self.training:
-            session = self._get_or_build_eval_session()
-            if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
-                return session.generate(
-                    prompt_ids,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    top_k=top_k,
-                    generator=generator,
-                )
-            return session.generate_rolling(
-                prompt_ids,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                top_k=top_k,
-                generator=generator,
-            )
-        out = prompt_ids.clone()
-        greedy = temperature <= 0.0
-        for _ in range(max_new_tokens):
-            ctx = out[:, -self.cfg.max_seq_len :]
-            next_tok = sample_from_probs(
-                self.forward_pure_probs(ctx, temperature=1.0 if greedy else temperature)[:, -1, :],
-                greedy=greedy,
-                top_k=top_k,
-                generator=generator,
-            )
-            out = torch.cat([out, next_tok], dim=1)
-        return out
 
 
 @torch.no_grad()

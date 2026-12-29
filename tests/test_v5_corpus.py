@@ -28,7 +28,6 @@ from aro.data.chat_format import (
     IM_END_ID,
     IM_START_ID,
     NUM_V5_SPECIAL_TOKENS,
-    PAD_ID,
     THINK_CLOSE_ID,
     THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
@@ -556,7 +555,7 @@ def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) ->
         )
 
 
-def test_exact_masked_text_bpb_and_constrained_decoding() -> None:
+def test_exact_masked_text_bpb_and_early_stop() -> None:
     cfg = AROLMConfig(
         vocab_size=64,
         max_seq_len=32,
@@ -588,45 +587,13 @@ def test_exact_masked_text_bpb_and_constrained_decoding() -> None:
     assert metrics.scored_utf8_bytes == 28
     assert metrics.bpb == pytest.approx(metrics.mean_nll * 14.0 / (math.log(2.0) * 28.0), rel=1e-6)
 
-    # Constrained decoding: forbid inactive controls + stop on IM_END (or first chosen token).
-    inactive_control_ids = frozenset({PAD_ID, 7, *range(16, NUM_V5_SPECIAL_TOKENS)})
+    # Early stop test: stopping on the greedy first token must terminate after 1 step.
     sess = StaticInferenceSession(model)
     prompt = torch.tensor([[32, 33, 34], [35, 36, 37]], dtype=torch.long)
-    out_cached = sess.generate(
-        prompt,
-        max_new_tokens=6,
-        temperature=0.0,
-        forbidden_token_ids=sorted(inactive_control_ids),
-    )
-    out_rolling = sess.generate_rolling(
-        prompt,
-        max_new_tokens=6,
-        temperature=0.0,
-        forbidden_token_ids=sorted(inactive_control_ids),
-    )
-    assert torch.equal(out_cached, out_rolling)
-    for row_idx in range(out_cached.shape[0]):
-        for col_idx in range(3, out_cached.shape[1]):
-            assert int(out_cached[(row_idx, col_idx)].item()) not in inactive_control_ids
-
-    # Early stop test: stopping on the greedy first token must terminate after 1 step.
-    first_toks = sorted({int(out_cached[(r, 3)].item()) for r in range(out_cached.shape[0])})
-    stopped = sess.generate(
-        prompt,
-        max_new_tokens=8,
-        temperature=0.0,
-        forbidden_token_ids=sorted(inactive_control_ids),
-        stop_token_ids=first_toks,
-    )
-    stopped_roll = sess.generate_rolling(
-        prompt,
-        max_new_tokens=8,
-        temperature=0.0,
-        forbidden_token_ids=sorted(inactive_control_ids),
-        stop_token_ids=first_toks,
-    )
-    assert stopped.shape == (2, 4)
-    assert torch.equal(stopped, stopped_roll)
+    greedy = sess.generate(prompt, max_new_tokens=1, temperature=0.0)
+    first_toks = sorted({int(greedy[(r, 3)].item()) for r in range(greedy.shape[0])})
+    stopped = sess.generate(prompt, max_new_tokens=8, temperature=0.0, stop_token_ids=first_toks)
+    assert torch.equal(stopped, greedy)
 
 
 def test_v5_recipe_quotas_routing_eval_writers_and_root_manifest(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915

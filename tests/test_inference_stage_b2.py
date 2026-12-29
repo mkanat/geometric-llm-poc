@@ -362,7 +362,6 @@ def test_sample_actions_left_fills_prompts_and_records_teacher_forced_log_probs(
         temperature=1.0,
         top_k=0,
         seeds=[11, 22, 33, 44],
-        tile_size=3,
         check_every=2,
     )
     assert ab.group_indices == (0, 0, 1, 1)

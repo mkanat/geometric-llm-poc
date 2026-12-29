@@ -9,7 +9,7 @@ eager execution while owning only static precomputation and KV/anchor cache mana
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol, cast, final
+from typing import TYPE_CHECKING, Literal, cast, final
 
 import torch
 
@@ -42,57 +42,13 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from aro.geometry import EmergentSpatialFrame, ReadoutFrame
+    from aro.geometry import EmergentSpatialFrame
     from aro.layers import AROLayer, MetricGapAttention
+    from aro.models.aro_lm import AROLanguageModel
     from aro.nn_utils import TypedRMSNorm
 
 
 DECODE_GRAPH_WARMUP = 4
-
-
-class _AROModelConfigProto(Protocol):
-    @property
-    def max_seq_len(self) -> int: ...
-    @property
-    def num_channels(self) -> int: ...
-    @property
-    def spatial_dim(self) -> int: ...
-    @property
-    def readout_log2_power(self) -> int: ...
-    @property
-    def eod_token_id(self) -> int | None: ...
-
-
-class _AROModelProto(Protocol):
-    @property
-    def training(self) -> bool: ...
-    @property
-    def cfg(self) -> _AROModelConfigProto: ...
-    @property
-    def token_emb(self) -> Tensor: ...
-    @property
-    def frame_contrasts(self) -> Tensor: ...
-    @property
-    def log_gamma(self) -> Tensor: ...
-    @property
-    def aro_layers(self) -> tuple[AROLayer, ...]: ...
-
-    def param_versions(self) -> tuple[tuple[int, int, torch.device, torch.dtype], ...]: ...
-
-    def encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor: ...
-
-    def vocab_gap_scores(
-        self, pred_pts: Tensor, frame: EmergentSpatialFrame
-    ) -> Tensor: ...
-
-    def readout_centered(
-        self,
-        x_centered: Tensor,
-        s: Tensor,
-        frame: ReadoutFrame | EmergentSpatialFrame,
-        *,
-        frame_disp_mat: Tensor | None = None,
-    ) -> Tensor: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,8 +109,8 @@ class IncrementalDecodeState:
     readout_centroid_sum: Tensor
     doc_start: Tensor
     prev_eod: Tensor
-    session_id: int = 0
-    param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...] = ()
+    session_id: int
+    param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...]
     graph_replays: int = 0
 
 
@@ -234,29 +190,27 @@ def _prepare_layer_static(
     frame: EmergentSpatialFrame,
     roles: Tensor,
     work_dtype: torch.dtype,
-    model_dtype: torch.dtype,
 ) -> _LayerStaticCache:
     attn = layer.attn
     sb = attn.scalar_branch
     ffn = layer.geom_ffn
     beta_1d, gamma_1d, tau_1d, lam_s_1d = attn.head_params(work_dtype)
-    head_ref = attn.head_reference_scale(frame.vocab_scale, work_dtype).detach()
-    r_pos = attn.compute_role_shifts(roles, work_dtype).detach().flatten(-2)
+    head_ref = attn.head_reference_scale(frame.vocab_scale, work_dtype)
+    r_pos = attn.compute_role_shifts(roles, work_dtype).flatten(-2)
     r_sq = (r_pos * r_pos).sum(dim=-1, keepdim=True)
-    w_s_mv = torch.cat([w.detach() for w in sb.projection_weights()]).to(model_dtype)
     return _LayerStaticCache(
-        w_uv=torch.cat([attn.w_proj.detach(), attn.w_v.detach()], dim=0).to(model_dtype),
-        w_12=torch.cat([ffn.w1.detach(), ffn.w2.detach()], dim=0).to(model_dtype),
+        w_uv=torch.cat([attn.w_proj, attn.w_v], dim=0),
+        w_12=torch.cat([ffn.w1, ffn.w2], dim=0),
         head_ref_d2=(head_ref * head_ref) * REF_SCALE_WEIGHT,
-        gamma_t=gamma_1d.detach().view(1, attn.n_heads, 1, 1),
-        tau_t=tau_1d.detach().view(1, attn.n_heads, 1, 1),
-        beta_attn=beta_1d.detach().view(1, attn.n_heads, 1, 1),
+        gamma_t=gamma_1d.view(1, attn.n_heads, 1, 1),
+        tau_t=tau_1d.view(1, attn.n_heads, 1, 1),
+        beta_attn=beta_1d.view(1, attn.n_heads, 1, 1),
         log2_power=attn.radial_kernel.log2_power,
         bipolar=_BipolarStatic(r_pos=r_pos, r_sq=r_sq),
         scalar=_ScalarAttnStatic(
             s_norm=sb.s_norm,
-            w_s_mv=w_s_mv,
-            lam_s_scale=lam_s_1d.detach().view(1, attn.n_heads, 1, 1),
+            w_s_mv=torch.cat(sb.projection_weights()),
+            lam_s_scale=lam_s_1d.view(1, attn.n_heads, 1, 1),
             s_head_dim=sb.s_head_dim,
             s_metric_head_dim=sb.s_metric_head_dim,
         ),
@@ -276,13 +230,12 @@ def _aggregate_attn_outputs(
     attn: MetricGapAttention,
     l_st: _LayerDecodeState,
     x_s: tuple[Tensor, Tensor],
-    v_pair: tuple[Tensor, Tensor],
+    v_self: Tensor,
     alpha_and_d2: tuple[Tensor, Tensor],
 ) -> tuple[Tensor, Tensor]:
     x, s = x_s
-    v_self, v_src = v_pair
     alpha, d2_hat = alpha_and_d2
-    v_agg_flat = torch.matmul(alpha.to(v_src.dtype), v_src) - v_self
+    v_agg_flat = torch.matmul(alpha.to(l_st.v_cache.dtype), l_st.v_cache) - v_self
     s_agg_heads = torch.matmul(alpha.to(l_st.sv_cache.dtype), l_st.sv_cache)
     mean_d = (alpha * safe_sqrt(d2_hat)).sum(dim=-1)
     mean_d2 = (alpha * d2_hat).sum(dim=-1)
@@ -367,7 +320,7 @@ def _make_compiled_decode_layer(
 
 
 def compile_decode_layers(
-    model: _AROModelProto,
+    model: AROLanguageModel,
 ) -> tuple[
     Callable[
         [StaticInferenceSession, _LayerStaticCache, _LayerDecodeState, Tensor, Tensor, _StepMasks, Tensor],
@@ -383,7 +336,7 @@ def compile_decode_layers(
 class StaticInferenceSession:
     """Immutable eval-mode inference session with selected-row readout and exact `O(t)` decoding."""
 
-    model: _AROModelProto
+    model: AROLanguageModel
     graph_decode: bool
     work_dtype: torch.dtype
     model_dtype: torch.dtype
@@ -418,7 +371,7 @@ class StaticInferenceSession:
     @torch.inference_mode()
     def __init__(
         self,
-        model: _AROModelProto,
+        model: AROLanguageModel,
         *,
         graph_decode: bool = False,
         compiled_decode_layers: Sequence[
@@ -453,22 +406,20 @@ class StaticInferenceSession:
         self.model = model
         self._param_versions = model.param_versions()
         self.eod_token_id = model.cfg.eod_token_id
-        self.emb = model.token_emb.detach().clone()
+        self.emb = model.token_emb.detach()
         self.model_dtype = self.emb.dtype
         self.work_dtype = work_float_dtype(self.model_dtype)
         self.frame = build_emergent_spatial_frame(self.emb, model.frame_contrasts)
         self.roles = frame_role_axes(self.frame, model.cfg.num_channels)
         self.init_scalar_table = model.encode_initial_scalars(
             self.emb.unsqueeze(0), self.frame
-        ).squeeze(0).detach()
+        ).squeeze(0)
         self.layer_static = tuple(
-            _prepare_layer_static(layer, self.frame, self.roles, self.work_dtype, self.model_dtype)
+            _prepare_layer_static(layer, self.frame, self.roles, self.work_dtype)
             for layer in model.aro_layers
         )
-        self.frame_disp_mat = (
-            self.frame.q_axes * self.frame.coord_scale.to(self.frame.q_axes.dtype)
-        ).to(self.model_dtype)
-        self.readout_gamma = alg_positive(model.log_gamma.detach().to(self.work_dtype))
+        self.frame_disp_mat = self.frame.q_axes * self.frame.coord_scale.to(self.model_dtype)
+        self.readout_gamma = alg_positive(model.log_gamma.to(self.work_dtype))
         self._compiled_decode_layers = (
             None if compiled_decode_layers is None else tuple(compiled_decode_layers)
         )
@@ -526,35 +477,29 @@ class StaticInferenceSession:
             d2_hat, self.readout_gamma, log2_power=self.model.cfg.readout_log2_power
         )
 
-    def _forward_tail_points_unchecked(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
-        seq_len = int(token_ids.shape[1])
-        eff_tail = min(seq_len, max(1, n_tail))
-        tail_start = seq_len - eff_tail
+    @torch.inference_mode()
+    def forward_tail_points(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
+        """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
+        self._verify_model_unmodified()
         starts = document_starts(token_ids, self.eod_token_id)
         x, s = self._run_backbone_full(
             token_ids, None if self.eod_token_id is None else starts
         )
         x_centered = document_center(x, starts)
         return self.model.readout_centered(
-            x_centered[:, tail_start:],
-            s[:, tail_start:],
+            x_centered[:, -n_tail:],
+            s[:, -n_tail:],
             self.frame,
             frame_disp_mat=self.frame_disp_mat,
         )
 
     @torch.inference_mode()
-    def forward_tail_points(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
-        """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
-        self._verify_model_unmodified()
-        return self._forward_tail_points_unchecked(token_ids, n_tail=n_tail)
-
-    @torch.inference_mode()
-    def forward_tail_probs(self, token_ids: Tensor, *, n_tail: int = 1) -> Tensor:
+    def forward_tail_probs(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
         """Compute normalized next-token probabilities `(B, n_tail, V)` (zero `exp`/`log`)."""
         return self.probs_from_points(self.forward_tail_points(token_ids, n_tail=n_tail))
 
     @torch.inference_mode()
-    def forward_tail_log_probs(self, token_ids: Tensor, *, n_tail: int = 1) -> Tensor:
+    def forward_tail_log_probs(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
         """Compute normalized next-token log-probabilities `(B, n_tail, V)` for fast evaluation."""
         return self._log_probs_from_points(self.forward_tail_points(token_ids, n_tail=n_tail))
 
@@ -821,9 +766,7 @@ class StaticInferenceSession:
             log2_power=l_stat.log2_power,
             mask=step.valid,
         )
-        return _aggregate_attn_outputs(
-            attn, l_st, (x_t, s_t), (v_t, l_st.v_cache), (alpha, d2_hat)
-        )
+        return _aggregate_attn_outputs(attn, l_st, (x_t, s_t), v_t, (alpha, d2_hat))
 
     def _document_step(
         self, next_token_id: Tensor, cur_pos_idx: Tensor, state: IncrementalDecodeState
@@ -983,7 +926,7 @@ class StaticInferenceSession:
             raise ValueError("prompt_ids must have non-zero sequence length")
         if tile_size <= 0:
             raise ValueError(f"tile_size must be positive, got {tile_size}")
-        state = self._alloc_decode_state(bsz, max(max_capacity, prompt_len))
+        state = self._alloc_decode_state(bsz, max_capacity)
         starts = document_starts(prompt_ids, self.eod_token_id)
         last_start = starts[:, -1]
         _ = state.doc_start.copy_(last_start)
@@ -1043,82 +986,6 @@ class StaticInferenceSession:
         last_pts, state = self.prefill_points(prompt_ids, max_capacity=max_capacity)
         return self.probs_from_points(last_pts).squeeze(1), state
 
-    def _sample_from_points(
-        self,
-        pred_pts: Tensor,
-        *,
-        temperature: float,
-        top_k: int,
-        generator: torch.Generator | None,
-        forbidden_idx: Tensor | None = None,
-    ) -> Tensor:
-        greedy = temperature <= 0.0
-        probs = self.probs_from_points(
-            pred_pts, temperature=1.0 if greedy else temperature
-        ).squeeze(1)
-        if forbidden_idx is not None:
-            # Zero forbidden control IDs *after* computing the full algebraic-gap distribution
-            # so ARO's minimum-gap geometry over all V vocabulary rows stays exact.
-            _ = probs.index_fill_(-1, forbidden_idx, 0.0)
-            mass = probs.sum(dim=-1, keepdim=True)
-            if not bool((mass > 0.0).all()):
-                raise ValueError("Constrained decoding zeroed all probability mass")
-            probs /= mass
-        return sample_from_probs(
-            probs,
-            greedy=greedy,
-            top_k=top_k,
-            generator=generator,
-        )
-
-    def _generate(  # noqa: PLR0913
-        self,
-        prompt_ids: Tensor,
-        next_points: Callable[[Tensor, int], Tensor],
-        *,
-        max_new_tokens: int,
-        temperature: float,
-        top_k: int,
-        generator: torch.Generator | None,
-        forbidden_token_ids: Sequence[int] | None,
-        stop_token_ids: Sequence[int] | None,
-    ) -> Tensor:
-        """Sample tokens after `prompt_ids`, where `next_points(out, end)` predicts from `out[:, :end]`."""
-        self._verify_model_unmodified()
-        with torch.inference_mode():
-            bsz, prompt_len = prompt_ids.shape
-            dev = prompt_ids.device
-            out = torch.empty((bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=dev)
-            out[:, :prompt_len] = prompt_ids
-            forbidden_idx = (
-                torch.tensor(list(forbidden_token_ids), device=dev, dtype=torch.long)
-                if forbidden_token_ids
-                else None
-            )
-            stop_set = (
-                torch.tensor(list(stop_token_ids), device=dev, dtype=prompt_ids.dtype)
-                if stop_token_ids
-                else None
-            )
-            finished = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
-            out_len = prompt_len
-            while out_len < prompt_len + max_new_tokens:
-                next_tok = self._sample_from_points(
-                    next_points(out, out_len),
-                    temperature=temperature,
-                    top_k=top_k,
-                    generator=generator,
-                    forbidden_idx=forbidden_idx,
-                )
-                if stop_set is not None:
-                    next_tok = torch.where(finished, out[:, out_len - 1 : out_len], next_tok)
-                    finished |= (next_tok.unsqueeze(-1) == stop_set).any(dim=-1)
-                out[:, out_len : out_len + 1] = next_tok
-                out_len += 1
-                if stop_set is not None and bool(finished.all()):
-                    break
-        return out[:, :out_len].clone()
-
     def generate(  # noqa: PLR0913
         self,
         prompt_ids: Tensor,
@@ -1127,7 +994,6 @@ class StaticInferenceSession:
         temperature: float = 0.8,
         top_k: int = 40,
         generator: torch.Generator | None = None,
-        forbidden_token_ids: Sequence[int] | None = None,
         stop_token_ids: Sequence[int] | None = None,
     ) -> Tensor:
         """Autoregressively generate tokens under exact growing-prefix `O(t)` incremental caching.
@@ -1135,53 +1001,42 @@ class StaticInferenceSession:
         When `stop_token_ids` is provided, tracks per-row stop state and stops early once every
         row has emitted a stop token (holding stopped rows on their stop token).
         """
-        state: IncrementalDecodeState | None = None
-
-        def next_points(out: Tensor, end: int) -> Tensor:
-            nonlocal state
-            if state is None:
-                pts, state = self._prefill_points_unchecked(prompt_ids, max_capacity=out.shape[1])
-                return pts
-            return self._decode_step_unchecked(out[:, end - 1 : end], state)
-
-        return self._generate(
-            prompt_ids,
-            next_points,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            generator=generator,
-            forbidden_token_ids=forbidden_token_ids,
-            stop_token_ids=stop_token_ids,
-        )
-
-    def generate_rolling(  # noqa: PLR0913
-        self,
-        prompt_ids: Tensor,
-        *,
-        max_new_tokens: int = 32,
-        temperature: float = 0.8,
-        top_k: int = 40,
-        generator: torch.Generator | None = None,
-        forbidden_token_ids: Sequence[int] | None = None,
-        stop_token_ids: Sequence[int] | None = None,
-    ) -> Tensor:
-        """Autoregressively generate tokens under exact rolling `max_seq_len` selected-row readout."""
-        max_win = self.model.cfg.max_seq_len
-
-        def next_points(out: Tensor, end: int) -> Tensor:
-            return self._forward_tail_points_unchecked(out[:, max(0, end - max_win) : end], n_tail=1)
-
-        return self._generate(
-            prompt_ids,
-            next_points,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            generator=generator,
-            forbidden_token_ids=forbidden_token_ids,
-            stop_token_ids=stop_token_ids,
-        )
+        self._verify_model_unmodified()
+        greedy = temperature <= 0.0
+        with torch.inference_mode():
+            bsz, prompt_len = prompt_ids.shape
+            dev = prompt_ids.device
+            capacity = prompt_len + max_new_tokens
+            out = torch.empty((bsz, capacity), dtype=prompt_ids.dtype, device=dev)
+            out[:, :prompt_len] = prompt_ids
+            stop_set = (
+                torch.tensor(stop_token_ids, device=dev, dtype=prompt_ids.dtype)
+                if stop_token_ids
+                else None
+            )
+            finished = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
+            state: IncrementalDecodeState | None = None
+            out_len = prompt_len
+            while out_len < capacity:
+                last_tok = out[:, out_len - 1 : out_len]
+                if state is None:
+                    pts, state = self._prefill_points_unchecked(prompt_ids, max_capacity=capacity)
+                else:
+                    pts = self._decode_step_unchecked(last_tok, state)
+                next_tok = sample_from_probs(
+                    self.probs_from_points(pts, temperature=1.0 if greedy else temperature).squeeze(1),
+                    greedy=greedy,
+                    top_k=top_k,
+                    generator=generator,
+                )
+                if stop_set is not None:
+                    next_tok = torch.where(finished, last_tok, next_tok)
+                    finished |= (next_tok.unsqueeze(-1) == stop_set).any(dim=-1)
+                out[:, out_len : out_len + 1] = next_tok
+                out_len += 1
+                if stop_set is not None and bool(finished.all()):
+                    break
+        return out[:, :out_len].clone()
 
     def _left_fill_eod_prompts(self, prompts: Sequence[Sequence[int]]) -> Tensor:
         if not prompts:
@@ -1210,7 +1065,6 @@ class StaticInferenceSession:
         top_k: int = 0,
         im_end_token_id: int = 2,
         seeds: Sequence[int] | None = None,
-        tile_size: int = 256,
         check_every: int = 8,
         max_new_tokens_per_prompt: Sequence[int] | None = None,
     ) -> ActionBatch:
@@ -1244,9 +1098,7 @@ class StaticInferenceSession:
             raise ValueError(
                 f"Prompt ({prompt_cap}) + max_new_tokens ({eff_max_new}) exceeds max_seq_len ({self.model.cfg.max_seq_len})"
             )
-        pts_p, state_p = self._prefill_points_unchecked(
-            padded, max_capacity=total_cap, tile_size=tile_size
-        )
+        pts_p, state_p = self._prefill_points_unchecked(padded, max_capacity=total_cap)
         if group_size > 1:
             pts = pts_p.repeat_interleave(group_size, dim=0)
             state = fork_state(state_p, group_size)
@@ -1267,7 +1119,7 @@ class StaticInferenceSession:
         gens = (
             [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
             if seeds is not None
-            else [None] * total_rows
+            else None
         )
         greedy = temperature <= 0.0
         eff_temp = 1.0 if greedy else temperature
@@ -1295,7 +1147,7 @@ class StaticInferenceSession:
                 )
                 if top_k <= 0:
                     probs = weights / z
-                    if seeds is None:
+                    if gens is None:
                         raw_toks = torch.multinomial(probs, num_samples=1).squeeze(-1)
                     else:
                         raw_toks = torch.cat(
@@ -1315,7 +1167,7 @@ class StaticInferenceSession:
                     k_eff = min(top_k, int(weights.shape[-1]))
                     top_v, top_i = torch.topk(weights, k_eff, dim=-1)
                     norm_v = top_v / top_v.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                    if seeds is None:
+                    if gens is None:
                         sel_pos = torch.multinomial(norm_v, num_samples=1)
                     else:
                         sel_pos = torch.cat(
@@ -1351,7 +1203,7 @@ class StaticInferenceSession:
             if row_limits is not None:
                 finished_t |= active & (lengths_t >= row_limits)
 
-            if (step + 1) % max(1, check_every) == 0 and bool(finished_t.all().item()):
+            if (step + 1) % check_every == 0 and bool(finished_t.all().item()):
                 break
             if step + 1 < eff_max_new:
                 pts = next_step(step_toks_1d.unsqueeze(1))

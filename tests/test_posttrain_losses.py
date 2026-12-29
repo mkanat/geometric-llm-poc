@@ -70,11 +70,6 @@ def test_forward_action_log_probs_fp64_parity_and_chunking() -> None:  # noqa: P
     lp_sel = model.forward_action_log_probs(x, y, mask, chunk_size=2)
     torch.testing.assert_close(lp_sel, oracle_full[mask], atol=1e-12, rtol=1e-12)
 
-    # Explicit `(M, 2)` index selection matches boolean mask selection.
-    pos_idx = mask.nonzero(as_tuple=False)
-    lp_idx = model.forward_action_log_probs(x, y, pos_idx, chunk_size=3)
-    torch.testing.assert_close(lp_idx, lp_sel, atol=1e-12, rtol=1e-12)
-
     # Exact FP64 gradient parity vs gathered full `model.forward(x)`.
     params = tuple(model.parameters())
     full_diff = model.forward(x).gather(-1, y.unsqueeze(-1)).squeeze(-1)
@@ -92,8 +87,6 @@ def test_forward_action_log_probs_fp64_parity_and_chunking() -> None:  # noqa: P
     assert model.forward_action_log_probs(x, y, empty_mask).shape == (0,)
     with pytest.raises(ValueError, match="chunk_size"):
         _ = model.forward_action_log_probs(x, y, mask, chunk_size=0)
-    with pytest.raises(ValueError, match="Integer positions"):
-        _ = model.forward_action_log_probs(x, y, torch.zeros((3,), dtype=torch.long))
 
 
 def test_exact_reverse_kl_fp64_parity() -> None:  # noqa: PLR0914

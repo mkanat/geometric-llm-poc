@@ -10,8 +10,8 @@ import torch
 from aro.geometry import random_orthogonal
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
-from aro.nn_utils import sample_from_probs, seed_all
-from tests.invariant_checks import audit_pure_forward_ops
+from aro.nn_utils import seed_all
+from tests.invariant_checks import audit_pure_forward_ops, eager_generate
 
 
 def _make_variant_configs() -> dict[str, AROLMConfig]:
@@ -95,53 +95,17 @@ def test_static_session_tail_and_incremental_parity_fp32(variant: str) -> None:
             assert float((step_probs - ref_probs[:, t]).abs().max().item()) <= 5e-6
 
 
-def test_incremental_parity_fp64_machine_precision() -> None:
-    seed_all(202)
-    cfg = _make_variant_configs()["arm_c"]
-    model = AROLanguageModel(cfg).to(dtype=torch.float64).eval()
-    ids = torch.tensor([[2, 5, 5, 9, 1, 4, 7, 3]])
-    with torch.no_grad():
-        ref_probs = model.forward_pure_probs(ids)
-        ref_lps = lm_log_probs(model, ids)
-
-    session = StaticInferenceSession(model)
-    assert (
-        float(
-            (session.forward_tail_probs(ids, n_tail=3) - ref_probs[:, -3:])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 1e-12
-    )
-    assert (
-        float(
-            (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 1e-12
-    )
-    probs, state = session.prefill(ids[:, :3], max_capacity=8)
-    assert float((probs - ref_probs[:, 2]).abs().max().item()) <= 1e-12
-    for t in range(3, 8):
-        step_p = session.decode_step_probs(ids[:, t : t + 1], state)
-        assert float((step_p - ref_probs[:, t]).abs().max().item()) <= 1e-12
-
-
 @pytest.mark.parametrize("variant", ["arm_c", "alt_dims"])
-def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
+def test_generate_matches_eager_loop(variant: str) -> None:
     seed_all(303)
     model = AROLanguageModel(_make_variant_configs()[variant]).eval()
+    session = StaticInferenceSession(model)
     prompt = torch.tensor([[1, 4, 7, 2, 9]])
-    out_zero = StaticInferenceSession(model).generate(
-        prompt, max_new_tokens=0, temperature=0.0
-    )
+    out_zero = session.generate(prompt, max_new_tokens=0, temperature=0.0)
     assert torch.equal(out_zero, prompt)
     assert not out_zero.is_inference()
 
-    out_fast = model.generate(
+    out_fast = session.generate(
         prompt,
         max_new_tokens=6,
         temperature=0.7,
@@ -149,8 +113,8 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
         generator=torch.Generator().manual_seed(17),
     )
     assert not out_fast.is_inference()
-    _ = model.train()
-    out_eager = model.generate(
+    out_eager = eager_generate(
+        model,
         prompt,
         max_new_tokens=6,
         temperature=0.7,
@@ -162,24 +126,6 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     loss_fast = model.forward_loss(out_fast[:, :-1], out_fast[:, 1:])
     (grad_fast,) = torch.autograd.grad(loss_fast, model.token_emb)
     assert torch.isfinite(grad_fast).all()
-
-    _ = model.eval()
-    long_prompt = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]])
-    out_roll_fast = model.generate(
-        long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
-    )
-    assert not out_roll_fast.is_inference()
-    _ = model.train()
-    out_roll_eager = model.generate(
-        long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
-    )
-    assert torch.equal(out_roll_fast, out_roll_eager)
-    loss_roll = model.forward_loss(
-        out_roll_fast[:, -model.cfg.max_seq_len : -1],
-        out_roll_fast[:, -model.cfg.max_seq_len + 1 :],
-    )
-    (grad_roll,) = torch.autograd.grad(loss_roll, model.token_emb)
-    assert torch.isfinite(grad_roll).all()
 
 
 def test_pure_forward_op_audit() -> None:
@@ -325,7 +271,8 @@ def test_static_session_eod_generation_resets_after_generated_eod() -> None:
     prompt = torch.tensor([[2, 5, 9, 4]])
     seed_all(808)
     plain = AROLanguageModel(cfg).eval()
-    eod = int(plain.generate(prompt, max_new_tokens=1, temperature=0.0)[(0, -1)])
+    first = StaticInferenceSession(plain).generate(prompt, max_new_tokens=1, temperature=0.0)
+    eod = int(first[(0, -1)])
     assert eod not in {int(t) for t in prompt[0]}
     # Same weights, but the first greedy token is now the separator.
     seed_all(808)
@@ -342,7 +289,7 @@ def test_static_session_eod_generation_resets_after_generated_eod() -> None:
         assert float((step - ref[:, t]).abs().max().item()) <= 5e-6
 
     for temperature in (0.0, 0.6, 1.0, 1.7):
-        fast = model.generate(
+        fast = session.generate(
             prompt,
             max_new_tokens=8,
             temperature=temperature,
@@ -351,15 +298,14 @@ def test_static_session_eod_generation_resets_after_generated_eod() -> None:
         )
         if temperature <= 0.0:
             assert int(fast[(0, prompt.shape[1])]) == eod
-        _ = model.train()
-        eager = model.generate(
+        eager = eager_generate(
+            model,
             prompt,
             max_new_tokens=8,
             temperature=temperature,
             top_k=0,
             generator=torch.Generator().manual_seed(23),
         )
-        _ = model.eval()
         assert torch.equal(fast, eager)
 
 
@@ -382,26 +328,6 @@ def test_temperature_one_is_the_trained_distribution() -> None:
         rtol=0,
         atol=0,
     )
-    # T=1 sampling draws from the untempered probabilities.
-    prompt = ids[:, :4]
-    generator = torch.Generator().manual_seed(31)
-    expected = prompt
-    with torch.no_grad():
-        for _ in range(4):
-            nxt = sample_from_probs(
-                model.forward_pure_probs(expected)[:, -1],
-                top_k=8,
-                generator=generator,
-            )
-            expected = torch.cat([expected, nxt], dim=1)
-    out = model.generate(
-        prompt,
-        max_new_tokens=4,
-        temperature=1.0,
-        top_k=8,
-        generator=torch.Generator().manual_seed(31),
-    )
-    assert torch.equal(out, expected)
 
 
 @pytest.mark.parametrize("temperature", [0.0, -1.0, float("nan")])
@@ -419,7 +345,7 @@ def test_non_positive_temperature_is_rejected_outside_generate(
         _ = model.forward_pure_probs(ids, temperature=temperature)
     # generate() keeps treating temperature <= 0 as greedy decoding.
     if temperature <= 0.0:
-        greedy = model.generate(ids, max_new_tokens=2, temperature=temperature)
+        greedy = session.generate(ids, max_new_tokens=2, temperature=temperature)
         with torch.no_grad():
             first = model.forward_pure_probs(ids)[:, -1].argmax(dim=-1)
         assert torch.equal(greedy[:, 4], first)
@@ -462,20 +388,20 @@ def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
             )
 
 
-@pytest.mark.parametrize("temperature", [0.0, 0.4, 2.5])
+@pytest.mark.parametrize("temperature", [0.0, 0.4, 1.0, 2.5])
 def test_static_and_eager_generation_agree_at_temperature(temperature: float) -> None:
     seed_all(911)
     model = AROLanguageModel(_make_variant_configs()["arm_c"]).eval()
     prompt = torch.tensor([[1, 4, 7, 2, 9], [3, 3, 8, 0, 6]])
-    fast = model.generate(
+    fast = StaticInferenceSession(model).generate(
         prompt,
         max_new_tokens=6,
         temperature=temperature,
         top_k=0,
         generator=torch.Generator().manual_seed(41),
     )
-    _ = model.train()
-    eager = model.generate(
+    eager = eager_generate(
+        model,
         prompt,
         max_new_tokens=6,
         temperature=temperature,

@@ -12,6 +12,8 @@ from typing import (
     get_type_hints,
 )
 
+from aro.spec_parsing import reject_unknown_keys
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -43,9 +45,7 @@ def config_from_dict[C](cls: type[C], raw: Mapping[str, object]) -> C:
     """
     hints = cast("dict[str, object]", get_type_hints(cls))
     cls_fields = {f.name: f for f in fields(cls)}  # pyright: ignore[reportArgumentType]
-    unknown = sorted(set(raw) - set(cls_fields))
-    if unknown:
-        raise ValueError(f"Unknown {cls.__name__} keys: {unknown}")
+    reject_unknown_keys(cls.__name__, raw, cls_fields)
     kwargs: dict[str, object] = {}
     for name, fld in cls_fields.items():
         if name in raw:

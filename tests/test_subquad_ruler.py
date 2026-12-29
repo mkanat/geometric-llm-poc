@@ -54,7 +54,7 @@ def test_rational_subquad_formula_and_gradients() -> None:
     expected = 256.0 * (u + torch.sqrt(1.0 + u * u))
     assert float((tau - expected).abs().max().item()) < 1e-12
 
-    phi = time_ruler_matrix(16, dtype=torch.float64)
+    phi = time_ruler_matrix(16, device=torch.device("cpu"), dtype=torch.float64)
     pos = torch.arange(16, dtype=torch.float64)
     phi_lin = (pos[:, None] - pos[None, :]).abs()
     assert float((phi - phi_lin).abs().max().item()) <= 1e-15

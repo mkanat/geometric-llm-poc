@@ -69,6 +69,7 @@ py_library(
         ":kernels",
         ":layers",
         ":nn_utils",
+        "//src/aro/models:aro_lm",
         "@pypi//torch",
     ],
 )

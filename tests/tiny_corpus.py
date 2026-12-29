@@ -13,7 +13,6 @@ from aro.data.chat_format import (
     EOD_ID,
     V5_PRETOKENIZER_REGEX,
     V5_SPECIAL_TOKENS,
-    EncodedStructuredRecord,
 )
 from aro.data.scaling_corpus import (
     LongDocumentRecord,
@@ -30,7 +29,6 @@ from aro.data.v5_packer import (
     write_v5_blocks_manifest,
 )
 from aro.data.v5_recipe import (
-    write_v5_capability_eval_panel,
     write_v5_complete_marker,
     write_v5_raw_eval_split,
     write_v5_root_manifest,
@@ -184,7 +182,6 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
     seed: int = 42,
     include_extension: bool = True,
     include_long_docs: bool = True,
-    with_cap_eval: bool = False,
 ) -> Path:
     """Write a minimal valid `sota_v5` sharded corpus release and return `corpus_dir`."""
     if update_tokens % seq_len != 0:
@@ -302,20 +299,6 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
         manifest_fields["extension_blocks_sha256"] = ext_blocks_sha
         manifest_fields["extension_tokens"] = ext_tokens
         manifest_fields["extension_utf8_bytes"] = ext_utf8_bytes
-
-    if with_cap_eval:
-        cap_rec = EncodedStructuredRecord(
-            (_tok_id(1), _tok_id(2)),
-            (False, False),
-            (True, True),
-            "chat",
-        )
-        manifest_fields["dev_capability_panel"] = write_v5_capability_eval_panel(
-            corpus_dir / "eval" / "dev_capability.jsonl", [("magpie", "p0", cap_rec)]
-        )
-        manifest_fields["final_capability_panel"] = write_v5_capability_eval_panel(
-            corpus_dir / "eval" / "final_capability.jsonl", [("magpie", "p1", cap_rec)]
-        )
 
     _ = write_v5_complete_marker(corpus_dir, manifest_fields, write_v5_root_manifest(corpus_dir, manifest_fields))
     return corpus_dir

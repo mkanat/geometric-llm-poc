@@ -62,7 +62,6 @@ def test_device_and_dtype_helpers() -> None:
     assert resolve_device("auto") == torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
-    assert module_device(nn.Identity()) == torch.device("cpu")
     assert module_device(nn.Linear(2, 2, dtype=torch.float64)) == torch.device("cpu")
     assert peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
 

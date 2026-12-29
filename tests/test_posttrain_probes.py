@@ -41,8 +41,8 @@ def test_cancel_common_norm_before_rounding() -> None:
     vocab = torch.tensor([[-0.0001, 1.0], [0.0001, 1.0], [0.0, -2.0]])
     squared = vocab.square().sum(-1)
     stats = torch.zeros(1, 2), vocab, squared, 2 * squared.mean()
-    absolute = AROLanguageModel.vocab_dist_sq_from_stats(pred, stats, use_fast_hopper=False)
-    signed = AROLanguageModel.vocab_dist_sq_from_stats(pred, stats, use_fast_hopper=False, omit_common_norm=True)
+    absolute = AROLanguageModel.vocab_dist_sq_from_stats(pred, stats, omit_common_norm=False)
+    signed = AROLanguageModel.vocab_dist_sq_from_stats(pred, stats, omit_common_norm=True)
     ref = (pred.double() - vocab.double()).square().sum(-1) / stats[-1].double()
     assert float(absolute.min()) > 0
     assert float(signed.min()) < 0
@@ -72,7 +72,6 @@ def test_readout_gradient_and_action_parity() -> None:
     chosen = log_probs.gather(-1, y.unsqueeze(-1)).squeeze(-1)
     torch.testing.assert_close(-chosen, model.forward_token_nll(x, y, max_chunk_tokens=3))
     torch.testing.assert_close(chosen[mask], model.forward_action_log_probs(x, y, mask, chunk_size=2))
-    torch.testing.assert_close(chosen[mask], model.forward_action_log_probs(x, y, mask.nonzero(), chunk_size=3))
 
 
 def test_gap_mode_reload_and_generation(tmp_path: Path) -> None:

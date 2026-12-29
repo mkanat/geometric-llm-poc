@@ -15,7 +15,7 @@ from aro._triton_ops import launch_hopper_muon_pack
 from aro.kernels import fast_hopper_enabled, triton_kernels_available
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Sequence
+    from collections.abc import Generator, Iterable, Sequence
 
     from torch import Tensor
 
@@ -59,8 +59,8 @@ def configure_highest_precision() -> None:
 
 
 @contextmanager
-def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
-    """Apply `configure_highest_precision` when `enabled`; restore all matmul precision flags on exit.
+def highest_precision_scope() -> Generator[None]:
+    """Apply `configure_highest_precision`; restore all matmul precision flags on exit.
 
     Restores `torch.get_float32_matmul_precision()`, CUDA/cuDNN TF32, and the CUDA BF16
     reduced-precision reduction flag, so callers never leak process-wide backend state.
@@ -74,8 +74,7 @@ def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
         matmul.allow_bf16_reduced_precision_reduction_split_k,
     )
     try:
-        if enabled:
-            configure_highest_precision()
+        configure_highest_precision()
         yield
     finally:
         torch.set_float32_matmul_precision(saved[0])
@@ -84,7 +83,7 @@ def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
         matmul.allow_bf16_reduced_precision_reduction = (saved[3], saved[4])
 
 
-def resolve_device(device: str = "auto") -> torch.device:
+def resolve_device(device: str) -> torch.device:
     """Resolve `'auto'` to CUDA when available (else CPU), or parse an explicit device string."""
     if device == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -92,9 +91,8 @@ def resolve_device(device: str = "auto") -> torch.device:
 
 
 def module_device(module: nn.Module) -> torch.device:
-    """Return the device of `module`'s first parameter (defaulting to CPU if parameterless)."""
-    first = next(module.parameters(), None)
-    return first.device if first is not None else torch.device("cpu")
+    """Return the device of `module`'s first parameter."""
+    return next(module.parameters()).device
 
 
 @contextmanager
@@ -157,7 +155,7 @@ def clip_and_step_optimizer(
 
 
 def _all_cuda_fp32(tensors: Sequence[Tensor]) -> bool:
-    return bool(tensors) and all(p.is_cuda and p.dtype == torch.float32 for p in tensors)
+    return all(p.is_cuda and p.dtype == torch.float32 for p in tensors)
 
 
 def build_adamw(
@@ -201,8 +199,7 @@ def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
         return opt.adamw is not None and adamw_is_fused(opt.adamw)
     return (
         isinstance(opt, torch.optim.AdamW)
-        and bool(opt.param_groups)
-        and bool(cast("object", opt.param_groups[0].get("fused", False)))
+        and bool(cast("object", opt.param_groups[0]["fused"]))
     )
 
 
@@ -311,14 +308,12 @@ class HybridMuonAdamW(torch.optim.Optimizer):
     adamw: torch.optim.AdamW | None
     muon_delta_sink: dict[int, Tensor] | None
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         muon_groups: Sequence[dict[str, object]],
         adamw_groups: Sequence[dict[str, object]],
         *,
-        muon_momentum: float = 0.95,
         adamw_betas: tuple[float, float] = (0.9, 0.999),
-        adamw_weight_decay: float = 0.05,
         use_fused_adamw: bool = True,
         batched_muon: bool = False,
     ) -> None:
@@ -330,7 +325,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         self.muon = (
             torch.optim.Muon(
                 nonempty_muon,
-                momentum=muon_momentum,
+                momentum=0.95,
                 nesterov=True,
                 ns_steps=5,
                 adjust_lr_fn="match_rms_adamw",
@@ -339,12 +334,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             else None
         )
         self.adamw = (
-            build_adamw_groups(
-                nonempty_adam,
-                betas=adamw_betas,
-                weight_decay=adamw_weight_decay,
-                use_fused=use_fused_adamw,
-            )
+            build_adamw_groups(nonempty_adam, betas=adamw_betas, use_fused=use_fused_adamw)
             if nonempty_adam
             else None
         )
@@ -366,12 +356,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
 
     @torch.no_grad()
     @override
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def step(self) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         """Execute one paired Muon + AdamW update step."""
-        loss: float | None = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
         if self.muon is not None:
             if self.batched_muon and all(
                 all(p.dtype == torch.float32 for p in cast("list[Tensor]", group["params"]))
@@ -385,7 +371,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 step_optimizer(self.muon)
         if self.adamw is not None:
             step_optimizer(self.adamw)
-        return loss
 
     @override
     def state_dict(self) -> dict[str, object]:
@@ -418,8 +403,6 @@ class ModelOptimizerConfig:
     betas: tuple[float, float] = (0.9, 0.999)
     weight_decay: float = 0.05
     emb_weight_decay: float | None = None
-    muon_momentum: float = 0.95
-    muon_weight_decay: float | None = None
     use_fused: bool = True
 
 
@@ -430,16 +413,13 @@ def _build_muon_adamw_optimizer(
     oc: ModelOptimizerConfig,
     emb_wd: float,
 ) -> HybridMuonAdamW:
-    muon_wd = oc.weight_decay if oc.muon_weight_decay is None else oc.muon_weight_decay
     return HybridMuonAdamW(
-        [{"params": muon_params, "lr": oc.lr, "weight_decay": muon_wd}],
+        [{"params": muon_params, "lr": oc.lr, "weight_decay": oc.weight_decay}],
         [
             {"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd},
             {"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay},
         ],
-        muon_momentum=oc.muon_momentum,
         adamw_betas=oc.betas,
-        adamw_weight_decay=oc.weight_decay,
         use_fused_adamw=oc.use_fused,
         batched_muon=fast_hopper_enabled(),
     )
@@ -447,10 +427,9 @@ def _build_muon_adamw_optimizer(
 
 def build_model_optimizer(
     model: nn.Module,
-    cfg: ModelOptimizerConfig | None = None,
+    oc: ModelOptimizerConfig,
 ) -> torch.optim.Optimizer:
     """Build standard fused AdamW or `HybridMuonAdamW`."""
-    oc = ModelOptimizerConfig() if cfg is None else cfg
     emb_params: list[nn.Parameter] = []
     muon_params: list[nn.Parameter] = []
     other_params: list[nn.Parameter] = []

@@ -175,7 +175,6 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
     rot = random_orthogonal(
         dim,
         include_reflection=True,
-        device=torch.device("cpu"),
         generator=torch.Generator(device="cpu").manual_seed(7),
     ).to(dev)
     lam = 19.5
@@ -253,7 +252,6 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914
     rot = random_orthogonal(
         dim,
         include_reflection=True,
-        device=torch.device("cpu"),
         generator=torch.Generator(device="cpu").manual_seed(9),
     ).to(dev)
     lam = 7.25
@@ -374,7 +372,6 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     rot = random_orthogonal(
         dim,
         include_reflection=True,
-        device=torch.device("cpu"),
         generator=torch.Generator(device="cpu").manual_seed(11),
     ).to(dev)
     lam = 13.0
@@ -617,7 +614,6 @@ def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: P
     rot = random_orthogonal(
         16,
         include_reflection=True,
-        device=torch.device("cpu"),
         generator=torch.Generator(device="cpu").manual_seed(19),
     ).to(dev)
     shift = torch.full((1, 1, 1, 16), 1000.0, device=dev)
@@ -1423,7 +1419,6 @@ def test_fast_hopper_geom_block_mixed_sim_equivariance(  # noqa: PLR0914
     rot = random_orthogonal(
         dim,
         include_reflection=True,
-        device=torch.device("cpu"),
         generator=torch.Generator(device="cpu").manual_seed(31),
     ).to(dev)
     lam = 7.5

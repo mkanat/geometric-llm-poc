@@ -624,7 +624,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     long_intact: dict[int, float] | None = None
     long_corrupt: dict[int, float] | None = None
 
-    with highest_precision_scope(enabled=True), torch.no_grad():
+    with highest_precision_scope(), torch.no_grad():
         _ = model.eval()
         pool = ThreadPoolExecutor(max_workers=_EVAL_POOL_WORKERS)
         try:

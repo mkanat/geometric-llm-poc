@@ -125,7 +125,9 @@ def test_checked_in_campaigns_agree_with_their_data_recipes() -> None:
         assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
     # Only a consumer that pins the published manifest may reuse an existing data build.
     assert len({loaded.run_name for loaded in campaigns}) == len(campaigns)
-    builds = [loaded for loaded in campaigns if loaded.spec.release_manifest_sha256 is None]
+    # An SFT campaign may itself pin a locally produced release. Every consumer
+    # must still trace back to exactly one producer with the same data recipe.
+    builds = [loaded for loaded in campaigns if loaded.spec.stage == "sft" or loaded.spec.release_manifest_sha256 is None]
     assert len({loaded.spec.build_id for loaded in builds}) == len(builds)
     assert len({loaded.data_config.canonical_sha256() for loaded in builds}) == len(builds)
     for campaign in campaigns:
@@ -133,6 +135,16 @@ def test_checked_in_campaigns_agree_with_their_data_recipes() -> None:
             source.spec.build_id == campaign.spec.build_id and source.data_config == campaign.data_config
             for source in builds
         )
+
+
+def test_maintenance_sft_pins_the_checked_single_pass() -> None:
+    run = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_maintenance.json"))
+    assert run.spec.release_manifest_sha256 == "3ddd4c75cde2ea5d6166b1678cd5e9cd5e3c05f581fc2016cda2d58cf6f50111"
+    assert run.spec.parent_sha256 == load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_rl.json")).spec.parent_sha256
+    assert (run.spec.sft_scored_tokens, run.spec.sft_batch_positions, run.spec.world_size) == (114_183, 16_384, 1)
+    assert run.spec.stage == "sft"
+    assert run.spec.eval_after == "off"
+    assert run.data_config.domain_shares == run.data_config.local_shares
 
 
 def test_spec_derives_steps_and_positions_from_counts() -> None:

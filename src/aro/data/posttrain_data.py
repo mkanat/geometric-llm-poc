@@ -79,6 +79,7 @@ class PostTrainBuildRecipe:
     batch_positions: int = 65_536
     balance_block_updates: int = 32
     exclusion_cases_per_domain: int | None = None
+    sft_final_only_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +166,7 @@ class PostTrainManifest:
     total_records: int = 0
     think_scored_tokens: int = 0
     concise_python_scored_tokens: int = 0
+    sft_final_only_sources: tuple[str, ...] = ()
 
     @property
     def python_scored_tokens(self) -> int:
@@ -177,9 +179,17 @@ class PostTrainManifest:
         return sum(v for s, v in self.scored_tokens_by_source.items() if _is_local_source(s))
 
 
+def _manifest_fields(manifest: PostTrainManifest) -> dict[str, object]:
+    """Keep the original byte identity of all-turn releases and their receipts."""
+    fields = asdict(manifest)
+    if not manifest.sft_final_only_sources:
+        del fields["sft_final_only_sources"]
+    return fields
+
+
 def build_receipt_digest(manifest: PostTrainManifest) -> str:
     """Bind a build receipt to the verified manifest, including every shard digest."""
-    return hashlib.sha256(json.dumps(asdict(manifest), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(_manifest_fields(manifest), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def verified_code_config_sha256(manifest: PostTrainManifest, receipt: Mapping[str, object]) -> str | None:
@@ -788,6 +798,12 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
 
     for row in rows:
         conv = row.conversation
+        final_only = row.source in recipe.sft_final_only_sources
+        if final_only and (
+            conv is None or conv.turns[-1].role != "assistant" or row.body_ids is not None
+            or row.assistant_action_mask is not None or row.scored_tokens is not None
+        ):
+            raise ValueError("Final-reply SFT requires a conversation ending in an assistant turn and no cached labels")
         if conv is not None:
             user_fp = row.user_fp or normalize_fingerprint(
                 "\n".join(t.content for t in conv.turns if t.role == "user")
@@ -817,6 +833,9 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             rendered = render_training_record(tok, conv)
             body = rendered.record.body_ids
             asst_mask = rendered.assistant_action_mask
+            if final_only:
+                start, end = rendered.assistant_spans[-1]
+                asst_mask = (False,) * start + (True,) * (end - start)
         chosen_bucket = next((b for b in sorted_buckets if len(body) + 2 <= b + 1), None)
         if chosen_bucket is None:
             dropped_over += 1
@@ -966,9 +985,10 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         total_records=total_records,
         think_scored_tokens=think_scored,
         concise_python_scored_tokens=concise_python_scored,
+        sft_final_only_sources=recipe.sft_final_only_sources,
     )
     payload: dict[str, object] = {
-        **asdict(manifest),
+        **_manifest_fields(manifest),
         "buckets": {str(k): asdict(v) for k, v in manifest.buckets.items()},
     }
     _ = atomic_write_json(out_dir / "manifest.json", payload)
@@ -1050,7 +1070,7 @@ def _derive_wire_assistant_spans_1d(
 
 
 def _derive_wire_assistant_mask_2d(
-    ids_t: torch.Tensor, asst_hdr: tuple[int, ...]
+    ids_t: torch.Tensor, asst_hdr: tuple[int, ...], *, final_only: Sequence[Sequence[bool]] | None = None,
 ) -> torch.Tensor:
     """Vectorized wire-derived assistant action mask across an entire `(N, L+1)` shard tensor."""
     n_rows = int(ids_t.shape[0])
@@ -1069,7 +1089,18 @@ def _derive_wire_assistant_mask_2d(
     for r, c in cast("list[tuple[int, int]]", hits.tolist()):  # pyright: ignore[reportUnknownMemberType]
         hits_by_row.setdefault(r, []).append(c)
     for r, cols in hits_by_row.items():
+        boundaries: list[int] = []
+        if final_only is not None:
+            boundaries = cast("list[int]", (ids_t[r] == EOD_ID).nonzero().flatten().tolist())  # pyright: ignore[reportUnknownMemberType]
+            if len(boundaries) != len(final_only[r]) + 1:
+                raise ValueError("SFT source count does not match packed records")
         for start, end in _spans_from_header_hits(ids_t[r], cols, h_len):
+            # Every packed record ends with IM_END immediately followed by EOD.
+            # Earlier assistant turns instead have a separator and another turn.
+            if final_only is not None and final_only[r][bisect_left(boundaries, start) - 1] and (
+                end == row_len or ids_t[r, end - 1].item() != IM_END_ID or ids_t[r, end].item() != EOD_ID
+            ):
+                continue
             out[r, start:end] = True
     return out
 
@@ -1148,6 +1179,10 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
                 verify_masks = True
 
     asst_hdr = tuple(int(str(x)) for x in cast("list[object]", raw["assistant_header_ids"]))
+    sources = raw.get("sft_final_only_sources", [])
+    if not isinstance(sources, list) or not all(isinstance(v, str) and v for v in cast("list[object]", sources)):
+        raise TypeError("sft_final_only_sources must be a list of source names")
+    final_sources = tuple(cast("list[str]", sources))
     if not asst_hdr:
         raise ValueError("Manifest missing non-empty assistant_header_ids")
     raw_buckets = cast("dict[str, dict[str, object]]", raw["buckets"])
@@ -1187,6 +1222,14 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
             ids_mm = np.memmap(ids_path, dtype="<u2", mode="r", shape=(st.num_windows, row_len))
             mask_all = _unpack_bool_bits(mask_bytes, expected_elems).reshape(st.num_windows, row_len)
             chunk_rows = 4096
+            flags = None
+            if final_sources:
+                flags = [
+                    [src in final_sources for src in cast("list[str]", window["sources"])]
+                    for window in _read_bucket_window_meta(path, b_len)
+                ]
+                if len(flags) != st.num_windows:
+                    raise ValueError("Missing SFT window source metadata")
             first_wire_mismatch: int | None = None
             for start_r in range(0, st.num_windows, chunk_rows):
                 end_r = min(st.num_windows, start_r + chunk_rows)
@@ -1197,7 +1240,9 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
                 if bool((mask_t & ((ids_t == EOD_ID) | (ids_t == PAD_ID))).any().item()):
                     raise ValueError(f"Bucket L={b_len} scored an EOD or PAD position")
                 if first_wire_mismatch is None:
-                    exp_mask_t = _derive_wire_assistant_mask_2d(ids_t, asst_hdr)
+                    exp_mask_t = _derive_wire_assistant_mask_2d(
+                        ids_t, asst_hdr, final_only=None if flags is None else flags[start_r:end_r],
+                    )
                     if not torch.equal(mask_t, exp_mask_t):
                         bad_rows = torch.nonzero((mask_t != exp_mask_t).any(dim=1), as_tuple=False).reshape(-1)
                         first_wire_mismatch = start_r + int(bad_rows[0].item())
@@ -1307,6 +1352,7 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
         total_records=int(str(raw["total_records"])),
         think_scored_tokens=int(str(raw["think_scored_tokens"])),
         concise_python_scored_tokens=int(str(raw["concise_python_scored_tokens"])),
+        sft_final_only_sources=final_sources,
     )
     return manifest, man_sha
 

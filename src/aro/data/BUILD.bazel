@@ -119,6 +119,7 @@ py_library(
     visibility = [
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":chat_format",

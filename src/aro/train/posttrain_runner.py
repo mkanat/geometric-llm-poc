@@ -841,12 +841,13 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     last_saved_step = start_step
     measure_pref = cfg.stage == "pref" and bool(cfg.execution_policy) and dev.type == "cuda"
+    measure_sft = cfg.stage == "sft" and dev.type == "cuda" and trial is None
     warm_positions = 0
     warm_seconds = 0.0
     if cfg.stage == "sft" or measure_pref:
         check_sft_execution(model, cfg.execution_policy)
     for step in range(start_step, end_step):
-        tick = time.perf_counter() if trial is not None or measure_pref else 0.0
+        tick = time.perf_counter() if trial is not None or measure_pref or measure_sft else 0.0
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
         if bool(allreduce_any_bool_(torch.tensor(p0_pre_dl, device=dev, dtype=torch.bool), ctx).item()):
             if committed_step != last_saved_step:
@@ -921,23 +922,29 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     phase = "cooldown"
                 recorder.update(step + 1, res.metrics, phase, opt)
         committed_step = step + 1
-        if measure_pref:
+        if measure_pref or measure_sft:
             # step_update has already synchronized to check the optimizer state. Exclude cold compilation
             # and checkpoint writes from the three-step throughput check, keeping the updates themselves.
             elapsed = time.perf_counter() - tick
             res.metrics["step_seconds"] = elapsed
             res.metrics["peak_allocated_bytes"] = float(torch.cuda.max_memory_allocated(dev))
+            if measure_sft:
+                first = cast("tuple[Tensor, ...]", mbs[0])[0]
+                res.metrics["microbatch_rows"] = float(first.size(0))
+                res.metrics["microbatch_positions"] = float(first.numel())
             if step > start_step:
                 warm_positions += int(res.metrics.get("consumed_tokens", 0))
                 warm_seconds += elapsed
             if step == start_step + 3:
-                rate = warm_positions / max(warm_seconds, 1e-6)
+                rate = warm_positions / (ctx.world_size * max(warm_seconds, 1e-6))
                 res.metrics["pilot_positions_per_s"] = rate
-                print(f"[pref] warmed throughput {rate:,.0f} positions/s on {torch.cuda.get_device_name(dev)}", flush=True)
-                if rate < 8_000:
+                print(f"[{cfg.stage}] warmed throughput {rate:,.0f} positions/s on {torch.cuda.get_device_name(dev)}", flush=True)
+                if measure_pref and rate < 8_000:
                     stopped_reason = "slow_preference_pilot"
+                if measure_sft and ctx.world_size == 1 and res.metrics["microbatch_positions"] == 16_384 and rate < 25_000:
+                    stopped_reason = "slow_sft_pilot"
             if committed_step % 16 == 0:
-                print(f"[pref] step={committed_step} loss={res.loss:.5f} step_s={elapsed:.3f}", flush=True)
+                print(f"[{cfg.stage}] step={committed_step} loss={res.loss:.5f} step_s={elapsed:.3f}", flush=True)
         if res.stepped:
             losses.append(res.loss)
             consumed += int(res.metrics.get("consumed_tokens", 0.0))

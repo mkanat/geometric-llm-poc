@@ -152,13 +152,36 @@ def _history(rng: Random) -> _Exercise:
     )
 
 
-_REPAIRS = {"setting": _setting, "window": _window, "field": _field, "history": _history}
+def _rerun(rng: Random) -> _Exercise:
+    """A green run of another suite cannot confirm a fix to the failed suite."""
+    job, other = rng.sample(_CHECKS, 2)
+    version = rng.randrange(1, 100)
+    check = f"[{job!r}, {version}, 'pass']"
+    success: list[JsonValue] = [job, version, "pass"]
+    wrong_suite: list[JsonValue] = [other, version, "pass"]
+    stale: list[JsonValue] = [job, version - 1, "pass"]
+    failed: list[JsonValue] = [job, version, "fail"]
+    return _repair(
+        rng, f"verified_{job}(runs)",
+        f"Each run is [suite, revision, status]. Return True if any {job!r} run passed on revision {version}. "
+        + "Statuses are 'pass' or 'fail'.",
+        f"return any(r[1:] == [{version}, 'pass'] for r in runs)",
+        f"return {check} in runs",
+        [
+            _case([failed, wrong_suite], False), _case([], False), _case([success], True),
+            _case([stale, failed], False), _case([stale, wrong_suite], False),
+            _case([failed, success, failed], True), _case([wrong_suite, failed, success], True),
+        ],
+    )
 
 
-def _reproducer(rng: Random, family: str) -> _Exercise:
+_REPAIRS = {"setting": _setting, "window": _window, "field": _field, "history": _history, "rerun": _rerun}
+
+
+def _reproducer(rng: Random, family: str, *, wide: bool = False) -> _Exercise:
     """Ask for a new regression case. Accept every input that distinguishes the two behaviors."""
-    n = rng.randint(3, 24)
-    size = rng.randint(2, 9)
+    n = rng.randint(3, 256 if wide else 24)
+    size = rng.randint(2, 32 if wide else 9)
     limit = n + rng.randint(4, 18)
     # Exercise different page sizes. A fixed one-record example would always work.
     low = n - 1 if family == "pages" else 0
@@ -229,12 +252,14 @@ def _revision(rng: Random, family: str) -> _Exercise:
     )
 
 
-def _checks(rng: Random) -> _Exercise:
+def _checks(rng: Random, *, wide: bool = False) -> _Exercise:
     """Replay unfinished work after a failed check. Independent checks can be interleaved."""
     build = rng.choice(("build", "compile", "generate"))
     test = rng.choice(("test", "unit", "smoke"))
     lint = rng.choice(("lint", "style", "format"))
     end = rng.choice(("bundle", "package", "release"))
+    if wide:
+        build, test, lint = rng.sample(_CHECKS, 3)
     requires: dict[str, JsonValue] = {build: [], test: [build], lint: [], end: [test, lint]}
     # A previously successful prerequisite survives a failure of its dependent.
     if rng.choice((True, False)):
@@ -298,16 +323,40 @@ def _exercise(rng: Random, family: str) -> _Exercise:
     raise ValueError(f"Unknown developer exercise {family!r}")
 
 
-def _training_problem(seed: int, family: str) -> tuple[_Exercise, str]:
+def _training_problem(seed: int, family: str, *, practice: bool = False) -> tuple[_Exercise, str]:
     """Partition the underlying request before adding any review hints."""
     rng = _rng_for(f"developer_{family}", seed)
     for _ in range(128):
-        item = _exercise(rng, family)
+        if practice and family in DEBUG_CYCLE[1::2]:
+            item = _reproducer(rng, family, wide=True)
+        elif practice and family == "checks":
+            item = _checks(rng, wide=True)
+        else:
+            item = _exercise(rng, family)
         digest = hashlib.sha256(f"{item.request}\n{item.draft}\n{item.followup}".encode()).hexdigest()
         group = f"developer:{family}:{digest}"
         if _split_bucket(group) == "train":
             return item, group
     raise RuntimeError(f"No training variant for {family}, seed {seed}")  # pragma: no cover
+
+
+def developer_practice(seed: int, family: str) -> Task:
+    """Unaided SFT practice. Broaden thresholds and job names while preserving v9's RL stream."""
+    item, group = _training_problem(seed, family, practice=True)
+    if seed % 2:
+        followup = (
+            item.followup.replace("Give only the step names in order, separated by spaces.", "Just list the steps, space separated.")
+            .replace("Actually leave", "Wait, leave")
+            .replace("Update from the runner.", "Here is what happened on the last run.")
+            .replace("I meant put", "Sorry, move")
+            .replace("I think there's a bug.", "This looks off.")
+            .replace("Before fixing it, give me one regression test that fails on your version.",
+                     "Can you reproduce this? Give me one test case where your function fails.")
+            .replace("Correction,", "I missed something,")
+            .replace("Return only the complete function in one", "Send back the corrected function by itself in one")
+        )
+        item = item._replace(followup=followup)
+    return _as_task(item, _turns(item, reverse=None), group, f"practice_{family}_{seed}", family)
 
 
 def _turns(item: _Exercise, *, reverse: bool | None) -> tuple[ChatTurn, ...]:
@@ -344,9 +393,14 @@ def make_developer_task(seed: int, *, family: str, layout: int | None = None) ->
         prompt = _turns(item, reverse=None)
     else:
         prompt = (*_demonstration(seed, family, item, layout), *_turns(item, reverse=bool(layout & 1)))
+    return _as_task(item, prompt, group, f"developer_train_{family}_{seed}", family)
+
+
+def _as_task(item: _Exercise, prompt: tuple[ChatTurn, ...], group: str, name: str, family: str) -> Task:
+    code = item.key["developer_kind"] == "repair"
     variant = hashlib.sha256("\n".join(turn.content for turn in prompt).encode()).hexdigest()[:12]
     return Task(
-        task_id=f"developer_train_{family}_{seed}_{variant}", group_id=group, domain="code" if code else "chat",
+        task_id=f"{name}_{variant}", group_id=group, domain="code" if code else "chat",
         prompt_turns=prompt, private_key={**item.key, "family": family, "canonical_key": group},
         max_new_tokens=256 if code else 64,
         reference_conversation=ChatConversation((*prompt, ChatTurn("assistant", item.answer))),
@@ -404,3 +458,116 @@ def verify_developer_answer(task: Task, text: str) -> tuple[bool, str | None]:
     """Accept any working test case or valid plan, regardless of the suggested answers."""
     reason = _check_answer(task.private_key, text)
     return reason is None, reason
+
+
+def _changed_requirement(rng: Random, kind: str, side: int) -> _Exercise:
+    """Evaluation only. One changed fact must reverse which answer is correct."""
+    where = "Return only the step names separated by spaces."
+    if kind == "revision":
+        steps = rng.sample(("test", "parse", "index", "scan", "docs", "build", "lint", "check", "sign", "push"), 5)
+        a, b = rng.sample(steps, 2)
+        keep = (a, b)[side]
+        draft = [s for s in steps if s not in (a, b)]
+        target = [s for s in steps if s in draft or s == keep]
+        return _Exercise(
+            f"Here is the pipeline in order. {' '.join(steps)}. Cut out both {a} and {b}. {where}",
+            " ".join(draft), f"One clarification. Put {keep} back where it was. Leave the other removal alone. {where}",
+            " ".join(target), {"developer_kind": kind, "steps": list(target)},
+        )
+    if kind == "checks":
+        a, b, c, d = rng.sample(("parse", "scan", "pack", "build", "sign", "test", "docs", "check", "push"), 4)
+        passed, todo = (a, b) if side == 0 else (b, a)
+        return _Exercise(
+            f"To finish {d}, first complete {c}. Before {c} we need both {a} and {b}. "
+            + f"List all four jobs in a working order. {where}",
+            f"{a} {b} {c} {d}",
+            f"After the restart I checked the logs. Only {passed} finished successfully. "
+            + f"List the jobs I still need to run, without repeats. {where}",
+            f"{todo} {c} {d}",
+            {"developer_kind": kind, "passed": [passed], "requires": {a: [], b: [], c: [a, b], d: [c]}},
+        )
+    if kind == "timing":
+        a, b, c, d = rng.sample(("north", "east", "south", "west", "pine", "oak", "ash", "elm"), 4)
+        names = [a, b, c, d]
+        runs = dict(zip(names, sorted(rng.sample(range(10, 100), 4)), strict=True))
+        rng.shuffle(names)
+        log = "\n".join(f"{name} took {runs[name]} seconds" for name in names)
+        cached, best = (b, c) if side == 0 else (c, b)
+        return _Exercise(
+            f"Which job finished first? Give just its name and time in seconds.\n{log}",
+            f"{a} {runs[a]}",
+            f"I checked again. {a} crashed and {cached} had a warm cache. Which of the remaining jobs was fastest? "
+            + "Give just the name and number, with a space between them.",
+            f"{best} {runs[best]}",
+            {"developer_kind": kind, "runs": dict(runs), "failed": a, "cached": cached},
+        )
+    n = rng.randint(4, 30)
+    low, high = sorted(rng.sample(range(1, 10), 2))
+    threshold = n + 2 * side
+    witness = n + side
+    result = high if side == 0 else low
+    return _Exercise(
+        f"Write price(q) in Python for integer quantities 0 through 50. Charge {low} up to {n} units and {high} above.",
+        f"```python\ndef price(q):\n    return {high} if q > {n} else {low}\n```",
+        f"The supplier changed the rule. Now the higher rate starts at {threshold} units, inclusive. "
+        + "Give one test that the old code fails. Reply with two integers only, quantity then new price, separated by a space.",
+        f"{witness} {result}",
+        {"developer_kind": "reproduce", "minimum": 0,
+         "expected": [high if x >= threshold else low for x in range(51)],
+         "actual": [high if x > n else low for x in range(51)]},
+    )
+
+
+def _unseen_repair(i: int) -> _Exercise:
+    """Use three bug types absent from the training generator, with separate hidden regressions."""
+    rng = _rng_for("maintenance_transfer", i)
+    if i < 8:
+        size = 3 + i
+        return _repair(
+            rng, f"boxes_{size}(n)", f"For n nonnegative items, return the number of boxes of capacity {size} "
+            + "needed to store all the items. Empty orders use no boxes.",
+            f"return n // {size}", f"return (n + {size - 1}) // {size}",
+            [_case(x, len(range(0, x, size))) for x in (size + 1, 0, 1, size, size - 1, 2 * size, 6 * size - 1)],
+        )
+    if i < 16:
+        k = i - 7
+        vals = [[k, 0, -1], [], [k], [1, -2, 0], [k + 1, k, k - 1, k], [k * 2, 9, 4]]
+        return _repair(
+            rng, f"count_{k}(values)", f"Return how many integers in the list are at least {k}, counting duplicates.",
+            f"return sum(x > {k} for x in values)", f"return sum(x >= {k} for x in values)",
+            [_case(list(xs), len([x for x in xs if x >= k])) for xs in vals],
+        )
+    ext = (".py", ".log", ".zip", ".tar", ".sh", ".xml", ".txt", ".js")[i - 16]
+    paths = ("copy" + ext * 2, "", "dir", "dir" + ext, "dir" + ext + ".old", ext, "x" + ext[-1])
+    return _repair(
+        rng, "stem(path)", f"Remove exactly one trailing {ext!r} from the string. Leave all other text intact.",
+        f"return path.rstrip({ext!r})", f"return path.removesuffix({ext!r})",
+        [_case(p, p[:-len(ext)] if p.endswith(ext) else p) for p in paths],
+    )
+
+
+def developer_transfer_tasks() -> tuple[Task, ...]:
+    """Frozen supplementary checks. Keep these new templates out of SFT and RL."""
+    tasks: list[Task] = []
+    for kind in ("revision", "checks", "timing", "reproduce"):
+        for i in range(8):
+            group = f"transfer_{kind}_{i}"
+            for side in (0, 1):
+                item = _changed_requirement(_rng_for(group, 100), kind, side)
+                tasks.append(_as_task(item, _turns(item, reverse=None), group, f"{group}_{side}", kind))
+    for i in range(24):
+        group = f"transfer_repair_{i}"
+        item = _unseen_repair(i)
+        tasks.append(_as_task(item, _turns(item, reverse=None), group, group, ("boxes", "count", "suffix")[i // 8]))
+    return tuple(tasks)
+
+
+def developer_diagnostics() -> tuple[Task, ...]:
+    """Reproduce v9's 64 unaided problems, followed by new counterfactual pairs and repairs."""
+    offsets = {(7, 15): 1000, (9, 15): 2000, (11, 11): 1000, (22, 11): 1000}
+    prior = tuple(
+        make_developer_task(6_200_000 + 16 * b + slot + offsets.get((b, slot), 0), family=cycle[b % 8])
+        for b in range(32)
+        for slot, cycle in ((11, DEBUG_CYCLE), (15, WORKFLOW_CYCLE))
+    )
+    return (*prior, *developer_transfer_tasks())

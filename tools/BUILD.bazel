@@ -10,6 +10,25 @@ py_binary(
 )
 
 py_library(
+    name = "build_developer_sft",
+    srcs = ["build_developer_sft.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":modal_build_posttrain",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_developer",
+        "//src/aro/data:posttrain_eval_tasks",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/train:posttrain_sandbox",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_build_corpus",
     srcs = ["modal_build_corpus.py"],
     visibility = ["//tests:__pkg__"],
@@ -193,6 +212,7 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":basedpyright_cli",
+        ":build_developer_sft",
         ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_cd2_sft",

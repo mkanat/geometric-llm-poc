@@ -11,10 +11,13 @@ from aro.data import posttrain_tasks
 from aro.data.posttrain_developer import (
     DEBUG_CYCLE,
     WORKFLOW_CYCLE,
+    developer_diagnostics,
+    developer_practice,
     make_developer_task,
     verify_developer_answer,
 )
 from aro.train.posttrain_sandbox import SandboxJob, SubprocessSandboxBackend, verify_one
+from tools.build_developer_sft import check_fixture
 
 if TYPE_CHECKING:
     from aro.data.posttrain_tasks import Task
@@ -130,3 +133,27 @@ def test_unknown_exercises_and_inappropriate_grades_fail_closed() -> None:
     task = make_developer_task(5, family="window", layout=0)
     with pytest.raises(ValueError, match="Unsupported developer"):
         _ = verify_developer_answer(task, _answer(task))
+
+
+def test_transfer_pairs_change_the_answer_while_preserving_the_initial_request() -> None:
+    tasks = developer_diagnostics()
+    assert len({task.task_id for task in tasks}) == 152
+    assert len({tuple(t.content for t in task.prompt_turns) for task in tasks}) == 152
+    for a, b in zip(tasks[64:128:2], tasks[65:128:2], strict=True):
+        assert a.group_id == b.group_id
+        assert a.prompt_turns[:2] == b.prompt_turns[:2]
+        assert a.prompt_turns[-1] != b.prompt_turns[-1]
+        for task, other in ((a, b), (b, a)):
+            assert verify_developer_answer(task, _answer(task))[0]
+            assert not verify_developer_answer(task, _answer(other))[0]
+            assert not verify_developer_answer(task, task.prompt_turns[1].content)[0]
+    for family in ("checks", "timing", "restore", "rename", "move", *DEBUG_CYCLE[1::2]):
+        for seed in range(24):
+            practice = developer_practice(seed, family)
+            assert len(practice.prompt_turns) == 3
+            assert verify_developer_answer(practice, _answer(practice))[0]
+
+
+def test_changed_repair_contracts_detect_mutations() -> None:
+    for task in (*developer_diagnostics()[128:], developer_practice(51, "rerun")):
+        check_fixture(task)

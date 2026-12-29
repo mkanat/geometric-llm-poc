@@ -1,0 +1,40 @@
+{
+  "sft_scored_tokens": 114183,
+  "pref_pairs": 0,
+  "max_seq_len": 2048,
+  "include_long_buckets": false,
+  "batch_positions": 16384,
+  "world_size": 1,
+  "local_seed_offset": 0,
+  "tokenizer_relpath": "scaling_v5/sota_v5_21b/b01/tokenizer.json",
+  "firewall_relpath": "scaling_v5/sota_v5_21b/b01/firewall_bin",
+  "share_tolerance": 0.01,
+  "max_local_scored_share": 1.0,
+  "max_local_record_share": 1.0,
+  "max_local_code_examples": 800,
+  "opencodeinstruct_concise_share": 0.0,
+  "min_concise_python_share": 0.0,
+  "min_closed_tool_loop_share": 1.0,
+  "min_local_pref_share": 0.0,
+  "domain_shares": {
+    "chat": 0.5098657418354746,
+    "code": 0.2596358477181367,
+    "math": 0.1142551868491807,
+    "tools": 0.11624322359720798
+  },
+  "hf_source_shares": {
+    "chat": {},
+    "code": {},
+    "math": {},
+    "tools": {}
+  },
+  "magicoder_python_share": 0.0,
+  "magicoder_non_python_share": 0.0,
+  "local_shares": {
+    "chat": 0.5098657418354746,
+    "code": 0.2596358477181367,
+    "math": 0.1142551868491807,
+    "tools": 0.11624322359720798
+  },
+  "local_python_tool_share": 0.11624322359720798
+}

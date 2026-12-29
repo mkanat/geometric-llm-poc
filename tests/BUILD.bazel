@@ -484,6 +484,7 @@ py_test(
         "//src/aro/data:posttrain_developer",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/train:posttrain_sandbox",
+        "//tools:build_developer_sft",
         "@pypi//pytest",
     ],
 )

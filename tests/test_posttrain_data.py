@@ -583,6 +583,56 @@ def test_tool_world_simulator_answers_each_call_from_the_world_state() -> None:
         _ = make_tool_world(0, turns=2)
 
 
+def test_final_reply_only_packs_each_correction_and_masks_broken_drafts(tmp_path: Path) -> None:  # noqa: PLR0914
+    """Verify both endpoints in one real shifted window and reject an all-turn policy substitution."""
+    import json  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    turns = [
+        (ChatTurn("user", f"Add {n} and 1"), ChatTurn("assistant", "99"), ChatTurn("user", "Try again."))
+        for n in (1, 2)
+    ]
+    conversations = [ChatConversation((*t, ChatTurn("assistant", str(i + 2)))) for i, t in enumerate(turns)]
+    rows = [PostTrainRow(str(i), str(i), "chat", "local", conv) for i, conv in enumerate(conversations)]
+    # Both assistant turns are valid in a regular dialogue in the same packed window.
+    regular = (ChatTurn("user", "Count to one"), ChatTurn("assistant", "1"), ChatTurn("user", "Now double two"))
+    turns.append(regular)
+    rows.append(PostTrainRow("good", "good", "chat", "dialogue", ChatConversation((*regular, ChatTurn("assistant", "4")))))
+    recipe = PostTrainBuildRecipe(build_id="correct", sft_final_only_sources=("local",))
+    manifest = build_shards(rows, recipe, tok, tmp_path, tokenizer_sha256="a" * 64)
+    assert manifest == verify_build(tmp_path, require_complete=False)
+    assert manifest.sft_final_only_sources == ("local",)
+    assert manifest.buckets[2048].num_windows == 1
+    batch = read_batch(tmp_path, 0, 0)
+    y, mask = batch.y[0], batch.mask[0]
+    ends = cast("list[int]", (y == EOD_ID).nonzero().flatten().tolist())  # pyright: ignore[reportUnknownMemberType]
+    start = 0
+    for end in ends:
+        hits = [i for i, t in enumerate(turns) if torch.equal(
+            y[start:start + len(render_generation_prefix(tok, t))], torch.tensor(render_generation_prefix(tok, t)),
+        )]
+        assert len(hits) == 1
+        answer = [*tok.encode(str(hits[0] + 2), add_special_tokens=False).ids, IM_END_ID]
+        if hits[0] == 2:
+            assert y[start:end][mask[start:end]].tolist() == [*tok.encode("1").ids, IM_END_ID, *answer]  # pyright: ignore[reportUnknownMemberType]
+        else:
+            assert not mask[start:end - len(answer)].any()
+        assert mask[end - len(answer):end].all()
+        assert torch.equal(y[end - len(answer):end], torch.tensor(answer))
+        start = end + 1
+    assert len(ends) == 3
+    assert not mask[start:].any()
+    assert mask.sum().item() == manifest.domain_scored_tokens["chat"]
+    with pytest.raises(ValueError, match="cached labels"):
+        _ = build_shards([replace(rows[0], scored_tokens=5)], recipe, tok, tmp_path, tokenizer_sha256="a" * 64)
+    path = tmp_path / "manifest.json"
+    raw = cast("dict[str, object]", json.loads(path.read_text()))
+    del raw["sft_final_only_sources"]
+    _ = path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="wire-derived"):
+        _ = verify_build(tmp_path, require_complete=False)
+
+
 def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Builds, packs, deduplicates, firewalls, reads back the packed tokens, and detects corrupt/partial builds."""
     import json  # noqa: PLC0415

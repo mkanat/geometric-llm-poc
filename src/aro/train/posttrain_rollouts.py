@@ -25,7 +25,7 @@ from aro.data.posttrain_tasks import (
     advance,
     expected_next_call,
 )
-from aro.train.posttrain_rewards import verify_tool_turn
+from aro.train.posttrain_rewards import check_tool_call
 from aro.train.posttrain_runner import OnlineRolloutMinibatch
 from aro.train.posttrain_sandbox import SandboxInfraError, execute_python_script
 
@@ -60,7 +60,6 @@ PYTHON_TOOL_MAX_TURNS = 3
 class RolloutTrajectory:
     """One complete raw sampled RL trajectory with exact behavior log-probs and action mask."""
 
-    task_id: str
     group_id: int
     domain: str
     stratum: str
@@ -70,7 +69,6 @@ class RolloutTrajectory:
     reward: float
     stop_reason: str
     failure_reason: str | None
-    num_turns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +144,9 @@ def shard_global_minibatches(
     def _is_warehouse_tool(task: Task) -> bool:
         return task.domain == "tools" and task.private_key.get("tool_kind") != "python_repl"
 
+    def _est_work(task: Task) -> int:
+        return task.max_new_tokens * (5 if _is_warehouse_tool(task) else (4 if task.domain == "tools" else 1))
+
     by_dom: dict[str, list[tuple[int, Task]]] = {}
     for orig_idx, task in enumerate(tasks):
         strat_key = "tools_warehouse" if _is_warehouse_tool(task) else task.domain
@@ -164,7 +165,6 @@ def shard_global_minibatches(
 
     def _assign_half(half: list[tuple[int, Task]]) -> list[tuple[int, Task]]:
         per_rank = len(half) // world_size
-        counts = [0] * world_size
         assigned: list[list[tuple[int, Task]]] = [[] for _ in range(world_size)]
         ranked = sorted(
             half,
@@ -172,7 +172,7 @@ def shard_global_minibatches(
                 -int(_is_warehouse_tool(it[1])),
                 -int(it[1].domain == "tools"),
                 -int(it[1].domain == "code"),
-                -(it[1].max_new_tokens * (5 if _is_warehouse_tool(it[1]) else (4 if it[1].domain == "tools" else 1))),
+                -_est_work(it[1]),
                 it[0],
             ),
         )
@@ -180,8 +180,7 @@ def shard_global_minibatches(
             is_wh = _is_warehouse_tool(task)
             is_tool = task.domain == "tools"
             is_code = task.domain == "code"
-            est_work = task.max_new_tokens * (5 if is_wh else (4 if is_tool else 1))
-            eligible = [r for r in range(world_size) if counts[r] < per_rank]
+            eligible = [r for r in range(world_size) if len(assigned[r]) < per_rank]
             target_r = min(
                 eligible,
                 key=lambda r: (
@@ -189,7 +188,7 @@ def shard_global_minibatches(
                     tool_counts[r] if is_tool else 0,
                     code_counts[r] if is_code else 0,
                     loads[r],
-                    counts[r],
+                    len(assigned[r]),
                     r,
                 ),
             )
@@ -200,8 +199,7 @@ def shard_global_minibatches(
                 tool_counts[target_r] += 1
             if is_code:
                 code_counts[target_r] += 1
-            loads[target_r] += est_work
-            counts[target_r] += 1
+            loads[target_r] += _est_work(task)
         return sorted(assigned[rank], key=operator.itemgetter(0))
 
     return _assign_half(mb_global[0]), _assign_half(mb_global[1])
@@ -224,19 +222,19 @@ def step_tool_world_turn(
         return world_state, None, f"bad_stop:{p.stop_reason}"
     if not p.tool_calls or not allow_tool_calls:
         return world_state, None, None
-    if len(p.tool_calls) > 1:
+    if len(p.tool_calls) != 1:
         return world_state, None, "multiple_dependent_calls_in_one_turn"
     exp_next = expected_next_call(world_state)
     if exp_next is None:
         return world_state, None, "unexpected_extra_tool_call"
-    schema_v = verify_tool_turn(
-        p,
+    call_err = check_tool_call(
+        p.tool_calls[0],
         world_state.tools,
         prior_call_ids=world_state.used_call_ids,
-        expected_calls=[exp_next],
+        expected_call=exp_next,
     )
-    if not schema_v.passed:
-        return world_state, None, schema_v.failure_reason
+    if call_err is not None:
+        return world_state, None, call_err
     next_world, tool_turn = advance(world_state, p.tool_calls)
     return next_world, render_tool_continuation(tok, tool_turn), None
 
@@ -317,7 +315,6 @@ class _PendingTrajectory:
     action_mask: tuple[bool, ...]
     behavior_log_probs: tuple[float, ...]
     stop_reason: str
-    num_turns: int
     last_act: tuple[int, ...]
     world_state: ToolWorldState | None
     preset_result: tuple[float, str | None] | None = None
@@ -359,7 +356,6 @@ class _LiveMultiTurn:
             action_mask=tuple(self.hist_mask),
             behavior_log_probs=tuple(self.hist_lps),
             stop_reason=self.stop_reason,
-            num_turns=self.turns_taken,
             last_act=self.last_act,
             world_state=self.world_state,
             preset_result=preset,
@@ -499,8 +495,6 @@ def _run_multiturn_continuations(  # noqa: PLR0913
             max_seq_len=max_seq_len,
             finalize_fn=finalize_fn,
         )
-        if not next_round:
-            return False
         cont_chunks = chunk_by_capacity(
             next_round,
             prompt_len_fn=lambda it: len(it[0].hist_ids),
@@ -634,7 +628,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         action_mask=(*([False] * len(base_prompt)), *([True] * len(act))),
                         behavior_log_probs=(*([0.0] * len(base_prompt)), *lps),
                         stop_reason=stop_r,
-                        num_turns=1,
                         last_act=act,
                         world_state=None,
                         preset_result=preset,
@@ -642,13 +635,13 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
 
     # 2. Multi-turn stateful tool worlds & `run_python`: batch Turn-0 + lockstep continuations!
-    turn0_ready: list[tuple[int, Task, int, tuple[int, ...], list[int], bool, ToolWorldState | None, int, int, int]] = []
+    turn0_ready: list[tuple[int, Task, int, tuple[int, ...], list[int], ToolWorldState | None, int, int, int]] = []
     for local_i, task, g_idx, base_prompt, seeds in tool_items:
-        is_python_tool = task.private_key.get("tool_kind") == "python_repl"
-        world_init = None if is_python_tool else worlds[task.task_id]
-        if is_python_tool and sandbox_backend is None:
+        # The remaining tool tasks have no world and run Python.
+        world_init = worlds.get(task.task_id)
+        if world_init is None and sandbox_backend is None:
             raise ValueError(f"python_repl task {task.task_id!r} requires sandbox_backend")
-        eff_max_turns = (PYTHON_TOOL_MAX_TURNS + 1) if is_python_tool else (world_init.max_turns + 1)  # pyright: ignore[reportOptionalMemberAccess]
+        eff_max_turns = (PYTHON_TOOL_MAX_TURNS if world_init is None else world_init.max_turns) + 1
         cum_budget = (
             cumulative_action_budget
             if cumulative_action_budget is not None
@@ -667,7 +660,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         action_mask=tuple([False] * len(base_prompt)),
                         behavior_log_probs=tuple([0.0] * len(base_prompt)),
                         stop_reason="max_tokens",
-                        num_turns=0,
                         last_act=(),
                         world_state=world_init,
                     ),
@@ -680,7 +672,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 g_idx,
                 base_prompt,
                 seeds,
-                is_python_tool,
                 world_init,
                 eff_max_turns,
                 cum_budget,
@@ -692,7 +683,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     turn0_chunks = chunk_by_capacity(
         turn0_ready,
         prompt_len_fn=lambda it: len(it[3]),
-        budget_fn=operator.itemgetter(9),
+        budget_fn=operator.itemgetter(8),
         rows_per_item=group_size,
         max_seq_len=max_seq_len,
     )
@@ -702,7 +693,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         turn0_batch = _call_sample_actions(
             session,
             [it[3] for it in chunk],
-            [it[9] for it in chunk],
+            [it[8] for it in chunk],
             group_size=group_size,
             seeds=[s for it in chunk for s in it[4]],
         )
@@ -712,7 +703,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             g_idx,
             base_prompt,
             seeds,
-            is_python_tool,
             world_init,
             eff_max_turns,
             cum_budget,
@@ -729,7 +719,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     sample_idx=s_idx,
                     task=task,
                     group_id=g_idx,
-                    python_state=PythonToolState(str(task.private_key["expected_answer"])) if is_python_tool else None,
+                    python_state=PythonToolState(str(task.private_key["expected_answer"])) if world_init is None else None,
                     world_state=world_init,
                     hist_ids=[*base_prompt, *act0],
                     hist_mask=[*([False] * len(base_prompt)), *([True] * len(act0))],
@@ -770,7 +760,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 reward, fail_r = verify_futs[(local_i, s_idx)].result()
             trajectories_list.append(
                 RolloutTrajectory(
-                    task_id=pend.task.task_id,
                     group_id=pend.group_id,
                     domain=pend.task.domain,
                     stratum=pend.task.domain if strata_by_task is None else strata_by_task[pend.task.task_id],
@@ -780,7 +769,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     reward=reward,
                     stop_reason=pend.stop_reason,
                     failure_reason=fail_r,
-                    num_turns=pend.num_turns,
                 )
             )
     return RolloutBatch(policy_version=policy_version, trajectories=tuple(trajectories_list))
@@ -808,10 +796,6 @@ def collect(  # noqa: PLR0913
     """Collect `group_size` raw trajectories per task at T=1 full-support with batched multi-turn & parallel sandboxes."""
     if not tasks or group_size < 1:
         raise ValueError("collect requires non-empty tasks and positive group_size")
-    if global_group_ids is not None and len(global_group_ids) != len(tasks):
-        raise ValueError("global_group_ids length must match tasks")
-    if task_seed_offsets is not None and len(task_seed_offsets) != len(tasks):
-        raise ValueError("task_seed_offsets length must match tasks")
     worlds = {} if tool_worlds is None else tool_worlds
     pool = ThreadPoolExecutor(max_workers=_MAX_VERIFY_WORKERS)
     truncated = False

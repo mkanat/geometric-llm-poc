@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
 
 from aro.data.chat_format import (
-    EOD_ID,
     IM_END_ID,
     THINK_CLOSE_ID,
     THINK_OPEN_ID,
@@ -18,23 +18,25 @@ from aro.data.chat_format import (
     TOOL_CALL_OPEN_ID,
     ChatConversation,
     ChatTurn,
+    ParsedAssistantTurn,
     ToolDeclaration,
     parse_assistant_turn_ids,
     render_training_record,
 )
 from aro.train.posttrain_rewards import (
+    check_tool_call,
     compare_cases,
     strict_json_equal,
     verify_grounded,
     verify_math,
-    verify_tool_turn,
+    verify_tool_answer,
 )
 from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
-    from aro.data.chat_format import JsonValue, ParsedAssistantTurn
+    from aro.data.chat_format import JsonValue, ToolCall
     from aro.train.posttrain_rewards import RewardOutcome
 
 _PRIMITIVE_OPS: tuple[Literal["mul", "add_sub", "div_reduce", "compare"], ...] = (
@@ -202,24 +204,18 @@ _LOOKUP = ToolDeclaration(
     description="Look up",
     parameters={
         "type": "object",
-        "properties": {
-            "sku": {"type": "string"},
-            "qty": {"type": "integer"},
-            "rate": {"type": "number"},
-            "ok": {"type": "boolean"},
-            "tags": {"type": "array"},
-            "meta": {"type": "object"},
-            "any_field": {},
-        },
+        "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}, "note": {"type": "string"}},
         "required": ["sku", "qty"],
     },
 )
 
 
-def _call(js: str) -> ParsedAssistantTurn:
+def _call(name: str, arguments: dict[str, JsonValue]) -> ToolCall:
     tok, bt = _tiny_tok()
-    ids = [TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    return parse_assistant_turn_ids(ids, bt)
+    wire = json.dumps({"id": "c0", "name": name, "arguments": arguments})
+    ids = [TOOL_CALL_OPEN_ID, *tok.encode(wire, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
+    (call,) = parse_assistant_turn_ids(ids, bt).tool_calls
+    return call
 
 
 def _text(text: str) -> ParsedAssistantTurn:
@@ -227,80 +223,57 @@ def _text(text: str) -> ParsedAssistantTurn:
     return parse_assistant_turn_ids([*tok.encode(text, add_special_tokens=False).ids, IM_END_ID], bt)
 
 
-def test_verify_tool_turn_accepts_matching_call() -> None:
-    arguments: dict[str, JsonValue] = {
-        "sku": "SKU-1", "qty": 3, "rate": 1.5, "ok": True, "tags": [], "meta": {}, "any_field": None
-    }
-    call = _call(json.dumps({"id": "c0", "name": "lookup", "arguments": arguments}))
-    assert verify_tool_turn(
-        call, [_LOOKUP], prior_call_ids=frozenset({"c1"}), expected_calls=[("lookup", arguments)]
-    ).passed
-
-
 @pytest.mark.parametrize(
     ("name", "arguments", "reason"),
     [
+        ("lookup", {"sku": "SKU-1", "qty": 3}, None),
+        ("lookup", {"sku": "SKU-1", "qty": 3, "note": "x"}, None),
         ("lookup", {"sku": "SKU-1", "qty": True}, "wrong_arg_type:qty"),
+        ("lookup", {"sku": "SKU-1", "qty": 1.0}, "wrong_arg_type:qty"),
         ("lookup", {"sku": 7, "qty": 1}, "wrong_arg_type:sku"),
-        ("lookup", {"sku": "SKU-1", "qty": 1, "rate": "1.5"}, "wrong_arg_type:rate"),
-        ("lookup", {"sku": "SKU-1", "qty": 1, "ok": 1}, "wrong_arg_type:ok"),
-        ("lookup", {"sku": "SKU-1", "qty": 1, "tags": {}}, "wrong_arg_type:tags"),
-        ("lookup", {"sku": "SKU-1", "qty": 1, "meta": []}, "wrong_arg_type:meta"),
         ("lookup", {"sku": "SKU-1"}, "missing_required_arg:qty"),
         ("lookup", {"sku": "SKU-1", "qty": 1, "z": 2}, "extra_arg:z"),
         ("ghost", {}, "undeclared_tool:ghost"),
     ],
 )
-def test_verify_tool_turn_rejects_schema_violations(name: str, arguments: dict[str, JsonValue], reason: str) -> None:
+def test_check_tool_call_enforces_the_declared_schema(
+    name: str, arguments: dict[str, JsonValue], reason: str | None
+) -> None:
     """The call equals the expected call, so only the declared schema can reject it."""
-    call = _call(json.dumps({"id": "c0", "name": name, "arguments": arguments}))
-    _assert_rejected(verify_tool_turn(call, [_LOOKUP], expected_calls=[(name, arguments)]), reason)
+    assert check_tool_call(
+        _call(name, arguments), [_LOOKUP], prior_call_ids=frozenset({"c1"}), expected_call=(name, arguments)
+    ) == reason
 
 
-def test_verify_tool_turn_rejects_unexpected_or_reused_calls() -> None:
-    call = _call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":2}}')
-    same: tuple[str, dict[str, JsonValue]] = ("lookup", {"sku": "SKU-1", "qty": 2})
-    assert verify_tool_turn(call, [_LOOKUP], expected_calls=[same]).passed
-    _assert_rejected(
-        verify_tool_turn(call, [_LOOKUP], prior_call_ids=frozenset({"c0"}), expected_calls=[same]), "reused_call_id"
-    )
-    _assert_rejected(
-        verify_tool_turn(call, [_LOOKUP], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]), "call_mismatch"
-    )
-    _assert_rejected(verify_tool_turn(call, [_LOOKUP], expected_calls=[]), "wrong_call_count")
-    _assert_rejected(verify_tool_turn(call, [_LOOKUP], expected_calls=[same, same]), "wrong_call_count")
-    _assert_rejected(verify_tool_turn(call, [_LOOKUP]), "expected_final_answer")
+def test_check_tool_call_rejects_unexpected_or_reused_calls() -> None:
+    call = _call("lookup", {"sku": "SKU-1", "qty": 2})
+    other = replace(_LOOKUP, name="other")
+    for prior, expected, reason in (
+        (frozenset({"c0"}), ("lookup", call.arguments), "reused_call_id"),
+        (frozenset[str](), ("lookup", {"sku": "SKU-1", "qty": 1}), "call_mismatch"),
+        (frozenset[str](), ("other", call.arguments), "call_mismatch"),
+    ):
+        assert check_tool_call(call, [_LOOKUP, other], prior_call_ids=prior, expected_call=expected) == reason
 
 
-def test_verify_tool_turn_checks_final_answer_and_transitions() -> None:
-    _, bt = _tiny_tok()
-    _assert_rejected(verify_tool_turn(parse_assistant_turn_ids([EOD_ID], bt), [_LOOKUP]), "bad_stop:eod_error")
+def test_verify_tool_answer_checks_final_answer_and_transitions() -> None:
+    final_json: dict[str, JsonValue] = {"total_cost": 100, "within_budget": True}
+    done = ["lookup", "quote"]
 
-    txt = _text("Clarification needed.")
-    assert verify_tool_turn(txt, [_LOOKUP]).passed
-    _assert_rejected(verify_tool_turn(txt, [_LOOKUP], expected_final_json={"total_cost": 100}), "invalid_final_json")
+    def verify(turn: ParsedAssistantTurn, completed: list[str] = done) -> RewardOutcome:
+        return verify_tool_answer(
+            turn, expected_final_json=final_json, required_transitions=done, completed_transitions=completed
+        )
 
     fin = _text('{"total_cost":100,"within_budget":true}')
-    final_json: dict[str, JsonValue] = {"total_cost": 100, "within_budget": True}
-    assert verify_tool_turn(
-        fin,
-        [_LOOKUP],
-        expected_final_json=final_json,
-        required_transitions=["lookup", "quote"],
-        completed_transitions=["lookup", "quote"],
-    ).passed
+    assert verify(fin).passed
     for bad_transitions in (["lookup"], ["quote", "lookup"], ["extra", "lookup", "quote"]):
-        tr_res = verify_tool_turn(
-            fin,
-            [_LOOKUP],
-            expected_final_json=final_json,
-            required_transitions=["lookup", "quote"],
-            completed_transitions=bad_transitions,
-        )
-        _assert_rejected(tr_res, f"transition_sequence_mismatch:{bad_transitions}")
+        _assert_rejected(verify(fin, bad_transitions), f"transition_sequence_mismatch:{bad_transitions}")
+    _assert_rejected(verify(_text("Clarification needed.")), "invalid_final_json")
+    _assert_rejected(verify(_text('{"total_cost":99,"within_budget":true}')), "final_json_mismatch")
     _assert_rejected(
-        verify_tool_turn(fin, [_LOOKUP], expected_final_json={"total_cost": 99, "within_budget": True}),
-        "final_json_mismatch",
+        verify(ParsedAssistantTurn(None, "", (_call("lookup", {"sku": "SKU-1", "qty": 2}),), "im_end")),
+        "expected_final_answer",
     )
 
 

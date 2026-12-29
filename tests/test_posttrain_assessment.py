@@ -71,8 +71,6 @@ def test_complete_public_archive(tmp_path: Path) -> None:
     ]
 
     def _fake(*_args: object, **kwargs: object) -> tuple[assess.Record, dict[str, str], list[assess.Record]]:
-        assert kwargs["repeat_code"]
-        assert kwargs["save_predictions"]
         assert kwargs["max_new_tokens"] == 512
         for task in PUBLIC_GATE_EXPECTED_COUNTS:
             cast("Callable[[str], None]", kwargs["progress_fn"])(task)

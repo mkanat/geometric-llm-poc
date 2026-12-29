@@ -416,13 +416,17 @@ def _passing_long_ext_pair(  # noqa: PLR0913
 def _locked(
     stage: StageName, parent: StageEvalReport, child: StageEvalReport, reference: StageEvalReport | None = None
 ) -> PromotionReport:
-    return promotion_report(stage, parent, child, reference_report=reference, n_resamples=10_000, seed=7)
+    return promotion_report(
+        stage, parent, child, reference_report=reference, require_reference=stage == "sft", n_resamples=10_000, seed=7
+    )
 
 
 def _dev(
     stage: StageName, parent: StageEvalReport, child: StageEvalReport, reference: StageEvalReport | None = None
 ) -> PromotionReport:
-    return promotion_report(stage, parent, child, reference_report=reference, n_resamples=200)
+    return promotion_report(
+        stage, parent, child, reference_report=reference, require_reference=stage == "sft", n_resamples=200
+    )
 
 
 def _assert_blocked(report: PromotionReport, *expected_reasons: str) -> None:
@@ -486,7 +490,7 @@ def test_locked_sft_promotion_requires_every_quota() -> None:
 
     _assert_blocked(_locked("sft", parent, child), "requires reference_report")
     _assert_blocked(
-        promotion_report("sft", parent, child, reference_report=parent, n_resamples=200, seed=7),
+        promotion_report("sft", parent, child, reference_report=parent, require_reference=True, n_resamples=200, seed=7),
         "bootstrap resamples 200",
     )
     for bad_parent, bad_child, reason in (
@@ -671,7 +675,7 @@ def test_promotion_rejects_incomparable_reports() -> None:
     with pytest.raises(ValueError, match="Reference and child reports must come from the exact same frozen panel"):
         _ = _dev("sft", parent, child, replace(parent, panel_sha256="z" * 64))
     with pytest.raises(ValueError, match="n_resamples"):
-        _ = promotion_report("sft", parent, child, reference_report=parent, n_resamples=10)
+        _ = promotion_report("sft", parent, child, reference_report=parent, require_reference=True, n_resamples=10)
     with pytest.raises(ValueError, match="different case subsets"):
         _ = _dev("sft", parent, replace(child, cases=child.cases[1:]), parent)
     with pytest.raises(ValueError, match="panel kind or ID"):
@@ -909,7 +913,7 @@ def test_kv_batched_eval_matches_serial() -> None:
 def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
     """SFT gate uses `sft_core`, enforces per-domain floors, and requires >=0.95 valid stops across generative domains."""
     base_zero, full_pass = _passing_sft_pair(panel_kind="dev", n=32)
-    assert promotion_report("sft", base_zero, full_pass, reference_report=base_zero, n_resamples=200).promote is True
+    assert _dev("sft", base_zero, full_pass, base_zero).promote is True
 
     # Near-floor passing profile promotes cleanly.
     passing_grounding = [
@@ -934,7 +938,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
         long_context_doc_count=0,
         grounding_variants=_GROUNDING_VARS,
     )
-    r_ok = promotion_report("sft", base_zero, passing_child, reference_report=base_zero, n_resamples=200)
+    r_ok = _dev("sft", base_zero, passing_child, base_zero)
     assert r_ok.promote is True
     assert r_ok.primary_metric == "sft_core"
     assert r_ok.primary_delta.child_mean == pytest.approx((4 / 32 + 4 / 24 + 5 / 32) / 3)
@@ -967,7 +971,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
             long_context_doc_count=0,
             grounding_variants=_GROUNDING_VARS,
         )
-        r_mut = promotion_report("sft", base_zero, mutated, reference_report=base_zero, n_resamples=200)
+        r_mut = _dev("sft", base_zero, mutated, base_zero)
         assert r_mut.primary_delta.delta > 0.0
         _assert_blocked(r_mut, *reasons)
 
@@ -988,7 +992,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
         long_context_doc_count=0,
         grounding_variants=("missing",),
     )
-    r_no_ans = promotion_report("sft", only_missing_p, only_missing_c, reference_report=only_missing_p, n_resamples=200)
+    r_no_ans = _dev("sft", only_missing_p, only_missing_c, only_missing_p)
     _assert_blocked(r_no_ans, "missing required core cells: ['grounding_answerable']")
 
     # Losing two stops is enough to fail independently of the broad domain pass floors.
@@ -1136,7 +1140,7 @@ def test_sft_promotion_requires_passes_at_every_math_level() -> None:
 
     p_lvl = _with_math_levels(base_dev)
     c_all_lvls = _with_math_levels(child_dev)
-    assert promotion_report("sft", p_lvl, c_all_lvls, reference_report=p_lvl, n_resamples=200).promote is True
+    assert _dev("sft", p_lvl, c_all_lvls, p_lvl).promote is True
 
     c_zero_l1 = _with_math_levels(child_dev, zero_level="math_l1")
     _assert_blocked(_dev("sft", p_lvl, c_zero_l1, p_lvl), "'math_l1' pass_rate 0.0000")
@@ -1179,7 +1183,7 @@ def test_sft_promotion_requires_a_clean_beaten_reference() -> None:
     base_dev, child_dev = _passing_sft_pair(panel_kind="dev", n=32)
     assert _dev("sft", base_dev, child_dev, base_dev).promote is True
 
-    r_tie_ref = promotion_report("sft", base_dev, child_dev, reference_report=child_dev, n_resamples=200)
+    r_tie_ref = _dev("sft", base_dev, child_dev, child_dev)
     _assert_blocked(r_tie_ref, "did not improve vs reference")
     assert r_tie_ref.reference_primary_delta is not None
     assert r_tie_ref.reference_primary_delta.delta == pytest.approx(0.0)
@@ -1204,14 +1208,7 @@ def test_locked_sft_promotion_requires_significant_gain_over_reference() -> None
         },
         grounding_variants=_GROUNDING_VARS,
     )
-    r_locked_ref_ok = promotion_report(
-        "sft",
-        locked_parent,
-        locked_v5_child,
-        reference_report=locked_v4_ref,
-        n_resamples=10_000,
-        seed=7,
-    )
+    r_locked_ref_ok = _locked("sft", locked_parent, locked_v5_child, locked_v4_ref)
     assert r_locked_ref_ok.promote is True
     assert r_locked_ref_ok.confirmed_claim is True
     assert r_locked_ref_ok.reference_primary_delta is not None
@@ -1236,14 +1233,7 @@ def test_locked_sft_promotion_requires_significant_gain_over_reference() -> None
         },
         grounding_variants=_GROUNDING_VARS,
     )
-    r_locked_noisy_ref = promotion_report(
-        "sft",
-        locked_parent,
-        locked_noisy_child,
-        reference_report=locked_near_ref,
-        n_resamples=10_000,
-        seed=7,
-    )
+    r_locked_noisy_ref = _locked("sft", locked_parent, locked_noisy_child, locked_near_ref)
     _assert_blocked(r_locked_noisy_ref, "CI lower bound vs reference")
     assert r_locked_noisy_ref.reference_primary_delta is not None
     assert r_locked_noisy_ref.reference_primary_delta.ci95_low <= 0.0
@@ -1262,15 +1252,15 @@ def test_preference_promotion_requires_matched_generations_and_protects_them() -
 
     parent = _pref(0.0, 1.0)
     candidate = _pref(1.0, 1.0)
-    ok = promotion_report("pref", parent, candidate, n_resamples=200)
+    ok = _dev("pref", parent, candidate)
     assert ok.promote
     assert ok.primary_metric == "preference"
     assert ok.domain_deltas["preference_generation"].delta == 0
-    dropped = promotion_report("pref", parent, _pref(1.0, 0.0), n_resamples=200)
+    dropped = _dev("pref", parent, _pref(1.0, 0.0))
     _assert_blocked(dropped, "'preference_generation' regressed")
-    rank_only = promotion_report(
+    rank_only = _dev(
         "pref", _make_report("pref", {"preference": [0.0, 0.0]}, panel_kind="dev"),
-        _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"), n_resamples=200,
+        _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"),
     )
     _assert_blocked(rank_only, *["generation for every ranked prompt"] * 2)
 
@@ -1315,8 +1305,8 @@ def test_frozen_roster_rejects_shared_omissions() -> None:
     with pytest.raises(ValueError, match="contamination count"):
         validate_eval_roster(replace(panel, contamination_hits=1), parent)
     short = replace(parent, cases=(a,))
-    with pytest.raises(ValueError, match="roster disagrees with scored case count"):
-        _ = promotion_report("pref", short, short)
+    with pytest.raises(ValueError, match="domain summaries disagree"):
+        _ = _dev("pref", short, short)
 
 
 @pytest.mark.parametrize(("metric", "value"), [
@@ -1325,7 +1315,7 @@ def test_frozen_roster_rejects_shared_omissions() -> None:
 ])
 def test_invalid_regression_metrics_block_promotion(metric: str, value: float) -> None:
     parent, child = _passing_rl_pair(panel_kind="dev")
-    assert promotion_report("rl", parent, child, n_resamples=200).promote
+    assert _dev("rl", parent, child).promote
 
     def invalid(report: StageEvalReport) -> StageEvalReport:
         return replace(report, raw_bpb=value) if metric == "raw_bpb" else replace(report, public_macro=value)
@@ -1336,9 +1326,9 @@ def test_invalid_regression_metrics_block_promotion(metric: str, value: float) -
 
 def test_nan_cannot_confirm_locked_rl_gain() -> None:
     parent, child = _passing_rl_pair()
-    assert promotion_report("rl", parent, child).confirmed_claim
+    assert _locked("rl", parent, child).confirmed_claim
     for invalid, reason in (
         (replace(child, public_macro=float("nan")), "public_macro must be"),
         (replace(child, raw_bpb=float("nan")), "raw_bpb must be"),
     ):
-        _assert_blocked(promotion_report("rl", parent, invalid), reason)
+        _assert_blocked(_locked("rl", parent, invalid), reason)

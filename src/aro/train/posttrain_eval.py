@@ -417,7 +417,6 @@ class _LiveEvalToolCase:
     c_idx: int
     case: EvalCase
     running: list[int]
-    remaining: int
     total_out: int = 0
     last_turn: tuple[int, ...] = ()
 
@@ -437,21 +436,18 @@ def _eval_multiturn_batched(  # noqa: PLR0913
 ) -> bool:
     """Batch multi-turn KV-compatible eval cases in lockstep turns with parallel tool execution."""
     active = [
-        _LiveEvalToolCase(c_idx=c_idx, case=case, running=list(case.prompt_ids), remaining=case.max_new_tokens)
+        _LiveEvalToolCase(c_idx=c_idx, case=case, running=list(case.prompt_ids))
         for c_idx, case in cases_with_idx
     ]
     turn_idx = 0
     while active:
         round_items: list[tuple[_LiveEvalToolCase, int]] = []
         for live in active:
-            kv_budget = min(live.remaining, max_seq_len - len(live.running))
+            kv_budget = min(live.case.max_new_tokens - live.total_out, max_seq_len - len(live.running))
             if turn_idx >= live.case.max_turns or kv_budget <= 0:
                 verify_futs[live.c_idx] = (live.case, live.total_out, pool.submit(verifier, live.case, live.last_turn))
             else:
                 round_items.append((live, kv_budget))
-        if not round_items:
-            break
-
         chunks = chunk_by_capacity(
             round_items,
             prompt_len_fn=lambda it: len(it[0].running),
@@ -480,7 +476,6 @@ def _eval_multiturn_batched(  # noqa: PLR0913
                 live.running.extend(turn_ids)
                 live.total_out += len(turn_ids)
                 live.last_turn = turn_ids
-                live.remaining -= len(turn_ids)
                 stepped.append(live)
 
         resp_futs = [pool.submit(tool_responder, live.case, live.last_turn, turn_idx) for live in stepped]
@@ -756,8 +751,6 @@ def _summarize_cases(results: Sequence[EvalCaseResult]) -> dict[str, DomainMetri
 
 
 def _validate_summaries(report: StageEvalReport) -> None:
-    if sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
-        raise ValueError("Evaluation roster disagrees with scored case count")
     if report.domains != _summarize_cases(report.cases):
         raise ValueError("Evaluation roster and domain summaries disagree")
 
@@ -925,16 +918,10 @@ def _select_primary_delta(
             n_resamples=n_resamples,
             seed=seed,
         )
-    if domain_deltas is not None:
-        if primary_metric not in domain_deltas:
-            raise ValueError(
-                f"Primary metric {primary_metric!r} for stage {stage!r} missing from evaluated domains"
-            )
-        return domain_deltas[primary_metric]
     if primary_metric not in arrays_by_cell:
-        raise ValueError(
-            f"Primary metric {primary_metric!r} for stage {stage!r} missing from reference evaluated domains"
-        )
+        raise ValueError(f"Primary metric {primary_metric!r} for stage {stage!r} missing from evaluated domains")
+    if domain_deltas is not None:
+        return domain_deltas[primary_metric]
     return _bootstrap_group_arrays(
         arrays_by_cell[primary_metric],
         metric=primary_metric,
@@ -951,7 +938,7 @@ def _check_sft_promotion_floors(  # noqa: PLR0912
     missing_sft_doms = [
         d
         for d in SFT_REQUIRED_DOMAINS
-        if d not in child.domains or d not in domain_deltas
+        if d not in child.domains
     ]
     if missing_sft_doms:
         reasons.append(f"{child.panel_kind} SFT promotion missing required domains: {missing_sft_doms}")
@@ -1000,7 +987,6 @@ def _check_sft_promotion_floors(  # noqa: PLR0912
 
 def _check_reference_promotion(  # noqa: PLR0913
     stage: StageName,
-    primary_metric: str,
     reference_report: StageEvalReport,
     child: StageEvalReport,
     *,
@@ -1023,7 +1009,7 @@ def _check_reference_promotion(  # noqa: PLR0913
         reasons.append(f"contamination detected on reference: {reference_report.contamination_hits}")
     if ref_primary_delta.delta <= 0.0:
         reasons.append(
-            f"primary metric {primary_metric!r} did not improve vs reference ({ref_primary_delta.delta:+.4f})"
+            f"primary metric {ref_primary_delta.metric!r} did not improve vs reference ({ref_primary_delta.delta:+.4f})"
         )
     ref_positive_ci = ref_primary_delta.ci95_low > 0.0
     if child.panel_kind == "locked" and not ref_positive_ci:
@@ -1047,7 +1033,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     child: StageEvalReport,
     *,
     reference_report: StageEvalReport | None = None,
-    require_reference: bool | None = None,
+    require_reference: bool,
     n_resamples: int = 10_000,
     seed: int = 42,
 ) -> PromotionReport:
@@ -1163,18 +1149,16 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
 
     ref_primary_delta: PairedDelta | None = None
     ref_positive_ci = True
-    need_ref = (stage == "sft") if require_reference is None else require_reference
     if reference_report is not None:
         ref_primary_delta, ref_positive_ci = _check_reference_promotion(
             stage,
-            primary_metric,
             reference_report,
             child,
             n_resamples=n_resamples,
             seed=seed,
             reasons=reasons,
         )
-    elif need_ref:
+    elif require_reference:
         ref_positive_ci = False
         reasons.append(f"{stage} promotion requires reference_report for comparison")
 

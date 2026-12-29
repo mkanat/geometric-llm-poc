@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -31,8 +30,6 @@ from typing import TYPE_CHECKING, Protocol, cast
 from aro.train.posttrain_rewards import compare_cases
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     import modal
 
     from aro.data.chat_format import JsonValue
@@ -53,8 +50,6 @@ class SandboxInfraError(RuntimeError):
 class SandboxJob:
     """One candidate code execution request with private expectations kept broker-side."""
 
-    job_id: str
-    language: str
     code: str
     function_name: str
     case_args: tuple[tuple[JsonValue, ...], ...]
@@ -76,9 +71,7 @@ class SandboxRawResult:
 class SandboxVerdict:
     """Broker-verified outcome distinguishing candidate failures from infrastructure errors."""
 
-    job_id: str
     passed: bool
-    reward: float
     status: str
     failure_reason: str | None = None
     infra_error: bool = False
@@ -165,10 +158,8 @@ def build_modal_exec_command(child_src: str) -> tuple[str, ...]:
 class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execution
     """Fresh disposable Modal Sandbox backend (`block_network=True`, hard 1 CPU / 512 MiB, unprivileged)."""
 
-    def __init__(self, app_name: str = "aro-posttrain-sandbox") -> None:
-        """Store Modal app name and embedded child source for fresh per-candidate sandboxes."""
-        self._app_name: str = app_name
-        self._child_src: str = CHILD_RUNNER_SOURCE
+    def __init__(self) -> None:
+        """Defer the Modal app and image lookup to the first run."""
         self._init_lock: threading.Lock = threading.Lock()
         self._app: modal.App | None = None
         self._img: modal.Image | None = None
@@ -178,7 +169,7 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
 
         with self._init_lock:
             if self._app is None:
-                self._app = modal.App.lookup(self._app_name, create_if_missing=True)
+                self._app = modal.App.lookup("aro-posttrain-sandbox", create_if_missing=True)
             if self._img is None:
                 self._img = modal.Image.debian_slim(python_version="3.15").run_commands("id nobody")
             return self._app, self._img
@@ -235,12 +226,13 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
                 return res
         return self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
 
+    @staticmethod
     def _exec_in_sandbox(
-        self, sb: modal.Sandbox, payload_bytes: bytes, timeout_s: float
+        sb: modal.Sandbox, payload_bytes: bytes, timeout_s: float
     ) -> SandboxRawResult:
         # Child enforces `timeout_s` via SIGALRM; add 9s headroom (min 12s) for Modal `su` + Python startup handshake.
         exec_timeout = max(12, min(SANDBOX_OUTER_TTL_SECONDS, math.ceil(timeout_s) + 9))
-        proc = sb.exec(*build_modal_exec_command(self._child_src), timeout=exec_timeout, text=False)
+        proc = sb.exec(*build_modal_exec_command(CHILD_RUNNER_SOURCE), timeout=exec_timeout, text=False)
         proc.stdin.write(payload_bytes)
         proc.stdin.write_eof()
         proc.stdin.drain()
@@ -337,7 +329,6 @@ def verify_one(
     """Verify one candidate code job inside `backend`, keeping private expectations broker-side."""
     rec_map, status, err_detail, is_infra = _run_child_receipt(
         {
-            "language": job.language,
             "code": job.code,
             "function_name": job.function_name,
             "case_args": [list(a) for a in job.case_args],
@@ -347,44 +338,34 @@ def verify_one(
     )
     if rec_map is None:
         return SandboxVerdict(
-            job_id=job.job_id,
             passed=False,
-            reward=0.0,
             status=status,
             failure_reason=err_detail,
             infra_error=is_infra,
         )
     if status != "ok":
         return SandboxVerdict(
-            job_id=job.job_id,
             passed=False,
-            reward=0.0,
             status=status,
             failure_reason=str(rec_map.get("error", status)),
         )
     invoked = rec_map.get("invoked_cases")
     if isinstance(invoked, bool) or not isinstance(invoked, int) or invoked != len(job.case_args):
         return SandboxVerdict(
-            job_id=job.job_id,
             passed=False,
-            reward=0.0,
             status="bad_receipt",
             failure_reason="invoked_case_count_mismatch",
         )
     outputs_raw = rec_map.get("outputs")
     if not isinstance(outputs_raw, list):
         return SandboxVerdict(
-            job_id=job.job_id,
             passed=False,
-            reward=0.0,
             status="bad_receipt",
             failure_reason="missing_outputs_list",
         )
     verdict = compare_cases(job.expected_outputs, cast("list[JsonValue]", outputs_raw))
     return SandboxVerdict(
-        job_id=job.job_id,
         passed=verdict.passed,
-        reward=verdict.reward,
         status="ok" if verdict.passed else "wrong_answer",
         failure_reason=verdict.failure_reason,
     )
@@ -399,7 +380,7 @@ def execute_python_script(
 ) -> PythonScriptResult:
     """Execute one untrusted Python script inside `backend` and return captured stdout or error."""
     rec_map, status, err_detail, is_infra = _run_child_receipt(
-        {"mode": "exec_script", "language": "python", "code": code, "require_completion": require_completion},
+        {"mode": "exec_script", "code": code, "require_completion": require_completion},
         backend,
         timeout_s,
     )
@@ -429,23 +410,19 @@ def qualify_sandbox_backend(backend: SandboxBackend) -> None:
     """Qualify a sandbox backend with known-good and known-wrong probes before admitting GPU rollouts."""
     probes = (
         SandboxJob(
-            "qual_good",
-            "python",
             "def solve(xs):\n    return sum(xs)\n",
             "solve",
             (([1, 2, 3],), ([4, 5],)),
             (6, 9),
         ),
         SandboxJob(
-            "qual_wrong",
-            "python",
             "def solve(xs):\n    return 0\n",
             "solve",
             (([1, 2, 3],),),
             (6,),
         ),
     )
-    verdicts = verify_batch(probes, backend, max_concurrency=1)
+    verdicts = [verify_one(job, backend) for job in probes]
     if any(v.infra_error for v in verdicts):
         reasons = [v.failure_reason for v in verdicts if v.infra_error]
         raise SandboxInfraError(f"Sandbox qualification failed with infra errors: {reasons}")
@@ -453,22 +430,3 @@ def qualify_sandbox_backend(backend: SandboxBackend) -> None:
         raise SandboxInfraError(
             f"Sandbox qualification produced unexpected verdicts: good={verdicts[0]}, wrong={verdicts[1]}"
         )
-
-
-def verify_batch(
-    jobs: Sequence[SandboxJob],
-    backend: SandboxBackend,
-    *,
-    max_concurrency: int = 4,
-    timeout_s: float = WALL_TIMEOUT_SECONDS,
-) -> list[SandboxVerdict]:
-    """Verify a batch of candidate code jobs concurrently with bounded workers."""
-    if max_concurrency < 1:
-        raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency}")
-    if not jobs:
-        return []
-    if max_concurrency == 1 or len(jobs) == 1:
-        return [verify_one(job, backend, timeout_s) for job in jobs]
-    with ThreadPoolExecutor(max_workers=min(max_concurrency, len(jobs))) as pool:
-        futs = [pool.submit(verify_one, job, backend, timeout_s) for job in jobs]
-        return [f.result() for f in futs]

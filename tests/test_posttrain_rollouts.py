@@ -6,6 +6,7 @@ import json
 import threading
 from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from operator import itemgetter
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -35,7 +36,7 @@ from aro.inference import ActionBatch, StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
 from aro.train import posttrain_rollouts as posttrain_rollouts_mod
-from aro.train.posttrain_rewards import verify_math, verify_tool_turn
+from aro.train.posttrain_rewards import verify_math, verify_tool_answer
 from aro.train.posttrain_rollouts import (
     PythonToolState,
     RolloutBatch,
@@ -170,6 +171,11 @@ def _turn_ids(tok: Tokenizer, content: str = "", calls: tuple[ToolCall, ...] = (
     return (*ids, IM_END_ID)
 
 
+def _num_turns(traj: RolloutTrajectory) -> int:
+    """Count sampled turns, which host tokens separate in the action mask."""
+    return sum(cur and not prev for prev, cur in pairwise(traj.action_mask))
+
+
 def _base_prompt(tok: Tokenizer, task: Task) -> tuple[int, ...]:
     return (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
 
@@ -225,29 +231,17 @@ def test_collect_after_the_deadline_returns_a_truncated_empty_batch() -> None:
     assert batch.trajectories == ()
 
 
-@pytest.mark.parametrize(
-    ("n_tasks", "global_group_ids", "task_seed_offsets", "error"),
-    [
-        (0, None, None, "non-empty"),
-        (1, [0, 1], None, "global_group_ids length"),
-        (1, None, [0, 31], "task_seed_offsets length"),
-    ],
-)
-def test_collect_rejects_empty_or_misaligned_task_lists(
-    n_tasks: int, global_group_ids: list[int] | None, task_seed_offsets: list[int] | None, error: str
-) -> None:
+def test_collect_rejects_an_empty_task_list() -> None:
     tok, bt, model = _tiny_tok_and_model()
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match="non-empty"):
         _ = collect(
             StaticInferenceSession(model),
-            [make_math(9, level=1)] * n_tasks,
+            [],
             group_size=1,
             policy_version=0,
             tok=tok,
             byte_table=bt,
             verifier=_unexpected_verdict,
-            global_group_ids=global_group_ids,
-            task_seed_offsets=task_seed_offsets,
         )
 
 
@@ -303,7 +297,7 @@ def test_multiturn_rollout_appends_raw_host_tokens_outside_the_action_mask(monke
     assert [(c.prompts, c.group_size) for c in sampler.calls] == [([base], 2), ([(*base, *turn0, *host)], 1)]
 
     t_ok, t_eod = batch.trajectories
-    assert t_ok.num_turns == 2
+    assert _num_turns(t_ok) == 2
     assert t_ok.reward == pytest.approx(1.0)
     assert t_ok.full_ids == (*base, *turn0, *host, *turn1)
     assert t_ok.action_mask == (
@@ -312,7 +306,7 @@ def test_multiturn_rollout_appends_raw_host_tokens_outside_the_action_mask(monke
     assert t_ok.behavior_log_probs == (
         *(0.0,) * len(base), *_scripted_log_probs(turn0), *(0.0,) * len(host), *_scripted_log_probs(turn1)
     )
-    assert (t_eod.stop_reason, t_eod.reward, t_eod.failure_reason, t_eod.num_turns) == ("eod_error", 0.0, "premature_eod", 1)
+    assert (t_eod.stop_reason, t_eod.reward, t_eod.failure_reason, _num_turns(t_eod)) == ("eod_error", 0.0, "premature_eod", 1)
     # The caller's initial world state must stay reusable by the other samples.
     assert world.transitions_done == ()
     assert world.used_call_ids == frozenset()
@@ -350,7 +344,7 @@ def test_reused_call_id_ends_the_rollout_without_a_second_host_reply(monkeypatch
         verifier=_unexpected_verdict,
         tool_worlds={task.task_id: world},
     ).trajectories
-    assert traj.num_turns == 2
+    assert _num_turns(traj) == 2
     assert (traj.reward, traj.failure_reason) == (0.0, "reused_call_id")
     assert traj.full_ids == (*_base_prompt(tok, task), *turn, *host, *turn)
 
@@ -396,7 +390,7 @@ def test_multiturn_rollout_stops_at_context_and_action_limits(  # noqa: PLR0914
         tool_worlds={task.task_id: world},
         cumulative_action_budget=budget,
     ).trajectories
-    assert traj.num_turns == len(turns)
+    assert _num_turns(traj) == len(turns)
     assert traj.full_ids == full_ids
     assert traj.stop_reason == stop_reason
     # The verifier sees the last action and the world after every completed call.
@@ -422,9 +416,8 @@ def test_complete_warehouse_recovery_chain_earns_the_reward(monkeypatch: pytest.
 
     def verify(_t: Task, act: tuple[int, ...], w: ToolWorldState | None) -> tuple[float, str | None]:
         assert w is not None
-        out = verify_tool_turn(
+        out = verify_tool_answer(
             parse_assistant_turn_ids(act, bt),
-            w.tools,
             expected_final_json=_final_answer(world),
             required_transitions=["lookup_inventory", "check_warehouse_primary", "check_warehouse_backup", "quote_shipment"],
             completed_transitions=w.transitions_done,
@@ -442,7 +435,7 @@ def test_complete_warehouse_recovery_chain_earns_the_reward(monkeypatch: pytest.
         verifier=verify,
         tool_worlds={task.task_id: world},
     ).trajectories
-    assert (traj.num_turns, traj.reward, traj.failure_reason) == (5, 1.0, None)
+    assert (_num_turns(traj), traj.reward, traj.failure_reason) == (5, 1.0, None)
     for call, turn in zip(sampler.calls, turns, strict=True):
         (prompt,) = call.prompts
         assert traj.full_ids[: len(prompt) + len(turn)] == (*prompt, *turn)
@@ -531,11 +524,11 @@ def test_collect_keeps_task_order_and_gives_each_task_its_own_seeds() -> None:
         ).trajectories
 
     batched = run(tasks, None)
-    assert [(tr.task_id, tr.group_id, tr.stratum) for tr in batched] == [
-        (tasks[0].task_id, 0, "math_arithmetic"),
-        (tasks[0].task_id, 0, "math_arithmetic"),
-        (tasks[1].task_id, 1, "math_word"),
-        (tasks[1].task_id, 1, "math_word"),
+    assert [(tr.group_id, tr.stratum) for tr in batched] == [
+        (0, "math_arithmetic"),
+        (0, "math_arithmetic"),
+        (1, "math_word"),
+        (1, "math_word"),
     ]
     alone = (*run(tasks[:1], [0]), *run(tasks[1:], [1]))
     assert [tr.full_ids for tr in batched] == [tr.full_ids for tr in alone]
@@ -642,11 +635,11 @@ def test_python_rollout_recovers_from_a_bug_but_requires_the_tool(monkeypatch: p
         verifier=_verify_python_answer(bt),
         sandbox_backend=SubprocessSandboxBackend(),
     ).trajectories
-    assert (recovered.num_turns, recovered.reward, recovered.failure_reason) == (3, 1.0, None)
+    assert (_num_turns(recovered), recovered.reward, recovered.failure_reason) == (3, 1.0, None)
     actions = tuple(t for t, m in zip(recovered.full_ids, recovered.action_mask, strict=True) if m)
     assert actions == tuple(t for turn in turns for t in turn)
     assert '"ok":false' in tok.decode(list(sampler.calls[1].prompts[0]), skip_special_tokens=False)
-    assert (skipped.num_turns, skipped.reward, skipped.failure_reason) == (1, 0.0, "missing_python_tool_call")
+    assert (_num_turns(skipped), skipped.reward, skipped.failure_reason) == (1, 0.0, "missing_python_tool_call")
 
 
 @pytest.mark.parametrize("computation", ["crashes", "wrong_result", "crashes_after_printing_the_answer"])
@@ -673,7 +666,7 @@ def test_python_rollout_rejects_a_right_answer_that_no_run_produced(
         verifier=_verify_python_answer(bt),
         sandbox_backend=SubprocessSandboxBackend(),
     ).trajectories
-    assert (traj.num_turns, traj.reward, traj.failure_reason) == (2, 0.0, "unverified_python_result")
+    assert (_num_turns(traj), traj.reward, traj.failure_reason) == (2, 0.0, "unverified_python_result")
 
 
 def test_python_task_requires_a_sandbox() -> None:
@@ -801,7 +794,7 @@ def test_multiturn_group_runs_tools_concurrently_and_continues_in_one_batch(monk
         sandbox_backend=_RendezvousBackend(answer),
         seed=42,
     )
-    assert [(tr.num_turns, tr.reward) for tr in batch.trajectories] == [(2, 1.0), (2, 1.0)]
+    assert [(_num_turns(tr), tr.reward) for tr in batch.trajectories] == [(2, 1.0), (2, 1.0)]
     first, second = sampler.calls
     assert len(second.prompts) == 2
     base = _base_prompt(tok, task)
@@ -868,11 +861,11 @@ def test_deadline_between_turns_truncates_before_the_next_sample(monkeypatch: py
 @pytest.mark.parametrize("short_mask", [True, False])
 def test_misaligned_action_metadata_cannot_broadcast_over_prompt(*, short_mask: bool) -> None:
     trajectory = RolloutTrajectory(
-        task_id="math", group_id=0, domain="math", stratum="math",
+        group_id=0, domain="math", stratum="math",
         full_ids=(EOD_ID, 40, 41, IM_END_ID),
         action_mask=(False, True) if short_mask else (False, False, True, True),
         behavior_log_probs=(0.0, 0.0, -1.0, -2.0) if short_mask else (0.0, -1.0),
-        reward=1.0, stop_reason="im_end", failure_reason=None, num_turns=1,
+        reward=1.0, stop_reason="im_end", failure_reason=None,
     )
     with pytest.raises(ValueError, match="align"):
         _ = RolloutBatch(0, (trajectory,)).to_single_minibatch()

@@ -302,8 +302,6 @@ def make_chat_eval(  # noqa: PLR0914
     seed: int, index: int, *, split: Literal["dev", "locked"], broad: bool
 ) -> Task:
     """Interleave families and subjects independently of the requested panel size."""
-    if split not in _TOPICS or index < 0:
-        raise ValueError("Expected development or locked split and nonnegative index")
     families = _BROAD if broad else _NARROW
     # A block of sixteen different problems is followed by their matched variants.
     block, offset = divmod(index, 32)

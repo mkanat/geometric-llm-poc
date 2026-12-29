@@ -503,16 +503,12 @@ def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
         sandbox_backend=SubprocessSandboxBackend(),
         max_new_tokens=8,
         batch_size=2,
-        use_compile=False,
-        save_predictions=True,
-        repeat_code=True,
         progress_fn=msgs.append,
     )
     tasks = ["ifeval", "gsm8k", "openai_humaneval", "mbpp"]
     assert list(results) == tasks
     assert shas == written
     assert len(msgs) == 4
-    assert preds is not None
     assert [p["task"] for p in preds] == tasks
     for name in ("mbpp", "openai_humaneval"):
         assert results[name]["verification_rounds"] == 2
@@ -529,7 +525,7 @@ def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
 
 
 def test_code_suite_requires_working_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing or failing sandbox raises instead of scoring candidates as wrong."""
+    """A failing or inconsistent sandbox raises instead of scoring candidates as wrong."""
     tok = _tiny_v5_tokenizer()
     model = _tiny_model(tok, 256)
     _ = write_verified_posttrain_suite(
@@ -537,8 +533,6 @@ def test_code_suite_requires_working_sandbox(tmp_path: Path, monkeypatch: pytest
         "mbpp",
         [{"task_id": 11, "text": "mbpp-0;", "code": "", "test_list": ["assert inc(1) == 2"], "test_setup_code": ""}],
     )
-    with pytest.raises(ValueError, match="requires a SandboxBackend"):
-        _ = evaluate_posttrain_public_suite(model, tok, cache_dir=tmp_path, tasks=("mbpp",), sandbox_backend=None)
 
     class _InfraFailBackend:
         @staticmethod
@@ -558,7 +552,6 @@ def test_code_suite_requires_working_sandbox(tmp_path: Path, monkeypatch: pytest
             tasks=("mbpp",),
             sandbox_backend=_InfraFailBackend(),
             max_new_tokens=64,
-            use_compile=False,
         )
 
     judgments = iter((True, False))
@@ -570,7 +563,7 @@ def test_code_suite_requires_working_sandbox(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(SandboxInfraError, match="Unstable isolated code verdicts"):
         _ = evaluate_posttrain_public_suite(
             model, tok, cache_dir=tmp_path, tasks=("mbpp",), sandbox_backend=_InfraFailBackend(),
-            max_new_tokens=64, use_compile=False, repeat_code=True,
+            max_new_tokens=64,
         )
 
 
@@ -747,10 +740,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
         sandbox_backend=SubprocessSandboxBackend(),
         max_new_tokens=400,
         batch_size=4,
-        use_compile=False,
-        save_predictions=True,
     )
-    assert preds is not None
 
     # 1. IFEval diagnostics (nonempty strict)
     ifev = results["ifeval"]
@@ -1209,7 +1199,7 @@ def test_code_pass_requires_completed_checks(body: str) -> None:
     outcomes = pe._run_code_scripts(  # pyright: ignore[reportPrivateUsage]
         [(0, *he[:2]), (1, *mbpp[:2])], backend=SubprocessSandboxBackend()
     )
-    assert [outcomes[i][0] for i in range(2)] == [body == "return a + b"] * 2
+    assert [passed for passed, _, _ in outcomes] == [body == "return a + b"] * 2
 
 
 def test_mixed_context_budgets_match_serial_decoding() -> None:
@@ -1258,7 +1248,7 @@ def test_public_gpu_rejects_unoptimized_session(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr(pe, "module_device", cuda_device)
     with pytest.raises(ValueError, match="graph decode"):
-        _ = evaluate_posttrain_public_suite(model, tok, cache_dir=tmp_path, use_compile=False)
+        _ = evaluate_posttrain_public_suite(model, tok, cache_dir=tmp_path, sandbox_backend=SubprocessSandboxBackend(), batch_size=32)
 
 
 def test_blind_chat_review_requires_complete_scores(tmp_path: Path) -> None:

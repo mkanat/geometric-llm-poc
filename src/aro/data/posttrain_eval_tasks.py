@@ -63,7 +63,7 @@ def generation_tasks(  # noqa: PLR0913
     expanded: bool = True,
 ) -> Iterator[HeldOutTask]:
     """Generate a prefix-stable panel. Changes to a problem's evidence stay in one group."""
-    if split not in {"dev", "locked"} or count < 1:
+    if count < 1:
         raise ValueError("Expected a nonempty held-out panel")
     ns = 5_000_000 if split == "dev" else 9_000_000
     math = make_math_eval(ns, seed, count, split=split)

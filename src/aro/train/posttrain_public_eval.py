@@ -389,14 +389,13 @@ def _expected_entry_point_from_stmts(stmts: Sequence[ast.stmt]) -> str | None:
     return None
 
 
-def _is_missing_entry(  # noqa: PLR0911
+def _is_missing_entry(
     *,
-    task: str,
     parsed_code: _ParsedCode,
     entry_point: str | None,
 ) -> bool:
-    if task == "openai_humaneval":
-        if not entry_point or parsed_code.cand_mode == "indented_body":
+    if entry_point is not None:
+        if parsed_code.cand_mode == "indented_body":
             return False
         if parsed_code.cand_mode == "reindented_body":
             entry_def = next(
@@ -425,42 +424,32 @@ def _is_missing_entry(  # noqa: PLR0911
         return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in cand_stmts)
     solution_stmts = [n for n in parsed_code.tree.body if n.lineno < parsed_code.tests_start_line]
     test_stmts = [n for n in parsed_code.tree.body if n.lineno >= parsed_code.tests_start_line]
-    mbpp_entry = entry_point or _expected_entry_point_from_stmts(test_stmts)
-    if not mbpp_entry:
-        return False
-    return mbpp_entry not in _defined_names(solution_stmts)
+    mbpp_entry = _expected_entry_point_from_stmts(test_stmts)
+    return mbpp_entry is not None and mbpp_entry not in _defined_names(solution_stmts)
 
 
 def _run_code_scripts(
     scripts: Sequence[tuple[int, str | None, str | None]],
     *,
     backend: SandboxBackend,
-) -> dict[int, tuple[bool, str | None, str | None]]:
-    outcomes: dict[int, tuple[bool, str | None, str | None]] = {}
-    runnable: list[tuple[int, str]] = []
-    for idx, script, pre_err in scripts:
-        if script is None:
-            outcomes[idx] = (False, pre_err, None)
-        else:
-            runnable.append((idx, script))
-
-    def _exec_one(item: tuple[int, str]) -> tuple[int, bool, str | None, str | None]:
-        idx, src = item
+) -> list[tuple[bool, str | None, str | None]]:
+    def _exec_one(item: tuple[int, str | None, str | None]) -> tuple[bool, str | None, str | None]:
+        idx, src, pre_err = item
+        if src is None:
+            return False, pre_err, None
         res = execute_python_script(src, backend=backend, require_completion=True)
         if res.infra_error:
             raise SandboxInfraError(f"Code eval sandbox infra error on item {idx}: {res.error}")
         if res.ok:
-            return idx, True, None, None
+            return True, None, None
         raw_err = res.error or "RuntimeError"
         err = raw_err.lower()
         if "timeout" in err or "timed_out" in err:
-            return idx, False, "timeout", raw_err
-        return idx, False, "runtime_or_assertion_error", raw_err
+            return False, "timeout", raw_err
+        return False, "runtime_or_assertion_error", raw_err
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for idx, ok, err, raw_err in pool.map(_exec_one, runnable):
-            outcomes[idx] = (ok, err, raw_err)
-    return outcomes
+        return list(pool.map(_exec_one, scripts))
 
 
 # ---------------------------------------------------------------------------
@@ -474,7 +463,7 @@ def _batched_greedy_generate(
     *,
     max_new_tokens: int,
     max_seq_len: int,
-    batch_size: int = 32,
+    batch_size: int,
 ) -> tuple[list[tuple[int, ...]], list[str]]:
     """Generate greedy responses in length-sorted batches (zero padding waste, strict FP32)."""
     n = len(prompts)
@@ -599,7 +588,7 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
     max_new_tokens: int,
     max_seq_len: int,
     batch_size: int,
-    preds_all: list[JsonObject] | None,
+    preds_all: list[JsonObject],
     t0: float,
 ) -> JsonObject:
     n_items = len(subset)
@@ -639,18 +628,17 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
         for iid, passed_i in zip(iids, si, strict=True):
             inst_total_by_id[iid] = inst_total_by_id.get(iid, 0) + 1
             inst_passed_by_id[iid] = inst_passed_by_id.get(iid, 0) + int(passed_i)
-        if preds_all is not None:
-            preds_all.append(
-                {
-                    "task": "ifeval",
-                    "index": idx,
-                    "key": row.get("key"),
-                    "strict_prompt": sp,
-                    "loose_prompt": lp,
-                    "strict_insts": si,
-                    **shared_pred,
-                }
-            )
+        preds_all.append(
+            {
+                "task": "ifeval",
+                "index": idx,
+                "key": row.get("key"),
+                "strict_prompt": sp,
+                "loose_prompt": lp,
+                "strict_insts": si,
+                **shared_pred,
+            }
+        )
     per_instruction_acc: dict[str, dict[str, int | float]] = {
         iid: {
             "passed": inst_passed_by_id[iid],
@@ -685,7 +673,7 @@ def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
     max_new_tokens: int,
     max_seq_len: int,
     batch_size: int,
-    preds_all: list[JsonObject] | None,
+    preds_all: list[JsonObject],
     t0: float,
 ) -> JsonObject:
     n_items = len(subset)
@@ -741,20 +729,19 @@ def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
         boxed = pred_src == "boxed"
         clean_boxed_ok = ok and boxed and stop_r == "im_end"
         clean_stop_boxed_ok += int(clean_boxed_ok)
-        if preds_all is not None:
-            preds_all.append(
-                {
-                    "task": "gsm8k",
-                    "index": idx,
-                    "passed": ok,
-                    "clean_stop_boxed": clean_boxed_ok,
-                    "gold": str(gold),
-                    "pred": None if pred is None else str(pred),
-                    "strict_boxed_pred": str(pred) if boxed else None,
-                    "extraction_source": pred_src,
-                    **shared_pred,
-                }
-            )
+        preds_all.append(
+            {
+                "task": "gsm8k",
+                "index": idx,
+                "passed": ok,
+                "clean_stop_boxed": clean_boxed_ok,
+                "gold": str(gold),
+                "pred": None if pred is None else str(pred),
+                "strict_boxed_pred": str(pred) if boxed else None,
+                "extraction_source": pred_src,
+                **shared_pred,
+            }
+        )
     return {
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "n": n_items,
@@ -812,7 +799,6 @@ def _classify_code_failure(  # noqa: PLR0911, PLR0913
     exc_name = _extract_exception_name(raw_err or "")
     entry_point = str(row["entry_point"]) if task == "openai_humaneval" else None
     if parsed_code is not None and _is_missing_entry(
-        task=task,
         parsed_code=parsed_code,
         entry_point=entry_point,
     ):
@@ -852,7 +838,7 @@ def _generate_code(  # noqa: PLR0913
 def _score_code(  # noqa: PLR0913, PLR0914
     task: str, bt: Sequence[bytes], subset: Sequence[JsonObject],
     gen_ids: list[tuple[int, ...]], stops: list[str], *,
-    sandbox_backend: SandboxBackend, repeat_code: bool, preds_all: list[JsonObject] | None, t0: float,
+    sandbox_backend: SandboxBackend, preds_all: list[JsonObject], t0: float,
 ) -> JsonObject:
     n_items = len(subset)
     scripts: list[tuple[int, str | None, str | None]] = []
@@ -881,11 +867,10 @@ def _score_code(  # noqa: PLR0913, PLR0914
         assembled.append((resp_text, has_closed, pcode))
 
     outcomes = _run_code_scripts(scripts, backend=sandbox_backend)
-    if repeat_code:
-        # Re-run identical assembled scripts in fresh sandboxes. Exception text can contain addresses.
-        second = _run_code_scripts(scripts, backend=sandbox_backend)
-        if any(first[:2] != second[idx][:2] for idx, first in outcomes.items()):
-            raise SandboxInfraError(f"Unstable isolated code verdicts for {task}")
+    # Re-run identical assembled scripts in fresh sandboxes. Exception text can contain addresses.
+    verdicts = [outcome[:2] for outcome in outcomes]
+    if [outcome[:2] for outcome in _run_code_scripts(scripts, backend=sandbox_backend)] != verdicts:
+        raise SandboxInfraError(f"Unstable isolated code verdicts for {task}")
     passed = 0
     tail_hits = 0
     unclosed_fence_prefix_compiles = 0
@@ -915,7 +900,7 @@ def _score_code(  # noqa: PLR0913, PLR0914
         passed += int(ok)
         detailed_cat: str | None = None
         exc_name: str | None = None
-        if not ok and err_cat is not None:
+        if err_cat is not None:
             err_counts[err_cat] += 1
             detailed_cat, exc_name, prefix_compiles = _classify_code_failure(
                 task=task,
@@ -931,29 +916,28 @@ def _score_code(  # noqa: PLR0913, PLR0914
             if exc_name is not None:
                 exception_counts[exc_name] = exception_counts.get(exc_name, 0) + 1
             unclosed_fence_prefix_compiles += int(prefix_compiles)
-        if preds_all is not None:
-            preds_all.append(
-                {
-                    "task": task,
-                    "index": idx,
-                    "task_id": row.get("task_id"),
-                    "passed": ok,
-                    "failure_reason": err_cat,
-                    "detailed_failure_reason": detailed_cat,
-                    "exception": exc_name,
-                    "stop_reason": stop_r,
-                    "output_tokens": len(gids),
-                    "action_ids": list(gids),
-                    "tail_hit": tail_hit,
-                    "response": resp_text,
-                }
-            )
+        preds_all.append(
+            {
+                "task": task,
+                "index": idx,
+                "task_id": row.get("task_id"),
+                "passed": ok,
+                "failure_reason": err_cat,
+                "detailed_failure_reason": detailed_cat,
+                "exception": exc_name,
+                "stop_reason": stop_r,
+                "output_tokens": len(gids),
+                "action_ids": list(gids),
+                "tail_hit": tail_hit,
+                "response": resp_text,
+            }
+        )
     return {
         "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "n": n_items,
-        "verification_rounds": 2 if repeat_code else 1,
+        "verification_rounds": 2,
         "verified_scripts_sha256": stable_json_sha256(scripts),
-        "verdicts_sha256": stable_json_sha256([outcomes[i][:2] for i in range(n_items)]),
+        "verdicts_sha256": stable_json_sha256(verdicts),
         "passed": passed,
         "pass_at_1": passed / float(n_items),
         "error_counts": err_counts,
@@ -987,7 +971,7 @@ def generate_dialogues(
             session, prefixes, max_new_tokens=512, max_seq_len=max_seq_len, batch_size=PUBLIC_ROWS
         )
         for idx, (ids, stop) in enumerate(zip(generated, stops, strict=True)):
-            text = parse_assistant_turn_ids(ids, table).content if ids else ""
+            text = parse_assistant_turn_ids(ids, table).content
             replies[idx].append(text)
             reasons[idx].append(stop)
             histories[idx].append(ChatTurn(role="assistant", content=text))
@@ -997,39 +981,31 @@ def generate_dialogues(
     ]
 
 
-def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914
+def evaluate_posttrain_public_suite(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     tok: Tokenizer,
     *,
     cache_dir: Path,
     tasks: Sequence[str] = POSTTRAIN_PUBLIC_TASKS,
-    sandbox_backend: SandboxBackend | None = None,
+    sandbox_backend: SandboxBackend,
     max_examples: int = 0,
     max_new_tokens: int = 512,
     batch_size: int = PUBLIC_ROWS,
-    use_compile: bool | None = None,
-    graph_decode: bool | None = None,
-    save_predictions: bool = True,
-    repeat_code: bool = True,
     progress_fn: Callable[[str], None] | None = None,
     extra_inference: Callable[[StaticInferenceSession], None] | None = None,
-) -> tuple[dict[str, JsonObject], dict[str, str], list[JsonObject] | None]:
+) -> tuple[dict[str, JsonObject], dict[str, str], list[JsonObject]]:
     """Evaluate an ARO checkpoint on offline-cached public post-training benchmarks (IFEval/GSM8K/HumanEval/MBPP)."""
     dev = module_device(model)
     bt = token_id_byte_table(tok)
     max_seq_len = model.cfg.max_seq_len
     do_compile = dev.type == "cuda"
-    if do_compile and (  # noqa: PLR0916
-        use_compile is False or graph_decode is False or batch_size != PUBLIC_ROWS
-        or model.cfg.readout_gap_version != 2 or not repeat_code or not save_predictions or max_new_tokens != 512
-    ):
-        raise ValueError("Public CUDA evaluation requires compiled 64-row graph decode, readout v2 and verified archives")
+    if do_compile and (batch_size != PUBLIC_ROWS or model.cfg.readout_gap_version != 2 or max_new_tokens != 512):
+        raise ValueError("Public CUDA evaluation requires 64-row graph decode, readout v2 and 512 new tokens")
     compiled = compile_decode_layers(model) if do_compile else None
     session = StaticInferenceSession(model, compiled_decode_layers=compiled, graph_decode=do_compile)
 
     results: dict[str, JsonObject] = {}
     task_shas: dict[str, str] = {}
-    preds_all: list[JsonObject] | None = [] if save_predictions else None
 
     # Start the code suites first so isolated verification overlaps subsequent GPU work.
     pending: dict[str, Future[JsonObject]] = {}
@@ -1042,7 +1018,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914
             for future in pending.values():
                 if future.done():
                     _ = future.result()
-            output = predictions[task] if save_predictions else None
+            output = predictions[task]
             t0 = time.monotonic()
             items, sha = load_verified_posttrain_suite(cache_dir, task)
             task_shas[task] = sha
@@ -1072,20 +1048,16 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914
                     preds_all=output,
                     t0=t0,
                 )
-            elif task in {"openai_humaneval", "mbpp"}:
-                if sandbox_backend is None:
-                    raise ValueError(f"Evaluating {task!r} requires a SandboxBackend")
+            else:
                 ids, stops = _generate_code(
                     task, session, tok, subset, max_new_tokens=max_new_tokens,
                     max_seq_len=max_seq_len, batch_size=batch_size,
                 )
                 pending[task] = verifier.submit(
                     _score_code, task, bt, subset, ids, stops, sandbox_backend=sandbox_backend,
-                    repeat_code=repeat_code, preds_all=output, t0=t0,
+                    preds_all=output, t0=t0,
                 )
                 continue
-            else:
-                raise ValueError(f"Unsupported post-training public task: {task!r}")
 
             if progress_fn is not None:
                 progress_fn(f"[posttrain_public_eval] finished {task}: {results[task]}")
@@ -1096,10 +1068,7 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914
             results[task] = future.result()
             if progress_fn is not None:
                 progress_fn(f"[posttrain_public_eval] finished {task}: {results[task]}")
-    if preds_all is not None:
-        for task in tasks:
-            preds_all.extend(predictions[task])
-    return {task: results[task] for task in tasks}, task_shas, preds_all
+    return {task: results[task] for task in tasks}, task_shas, [row for task in tasks for row in predictions[task]]
 
 
 # ---------------------------------------------------------------------------

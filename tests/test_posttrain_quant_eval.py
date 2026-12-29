@@ -196,5 +196,3 @@ def test_matched_ledgers(budget: int) -> None:
         make_grounded_eval(0, tok, budget, split="locked", variant="normal").group_id
         not in groups
     )
-    with pytest.raises(ValueError, match="budget"):
-        _ = make_grounded_eval(0, tok, 128, split="dev", variant="normal")

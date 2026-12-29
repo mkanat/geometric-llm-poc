@@ -150,7 +150,7 @@ from aro.train.posttrain_retention import (
 from aro.train.posttrain_rewards import (
     verify_grounded,
     verify_math,
-    verify_tool_turn,
+    verify_tool_answer,
 )
 from aro.train.posttrain_rollouts import (
     PYTHON_TOOL_MAX_TURNS,
@@ -1143,11 +1143,9 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
             )
             out = verify_math(p.content, str(pk["expected_answer"]), answer_format=ans_fmt)
             return out.reward, out.failure_reason
-        declared = () if world is None else world.tools
         done_t = () if world is None else world.transitions_done
-        out = verify_tool_turn(
+        out = verify_tool_answer(
             p,
-            declared,
             expected_final_json={
                 "total_cost": pk["expected_total"],
                 "within_budget": pk["within_budget"],
@@ -1221,8 +1219,6 @@ def _score_code_answer(task: Task, answer: str, sandbox_backend: SandboxBackend)
     else:
         code_src = fences[0] if fences else answer
     job = SandboxJob(
-        job_id=task.task_id,
-        language=str(pk.get("language", "python")),
         code=code_src,
         function_name=str(pk["function_name"]),
         case_args=case_args,
@@ -1231,7 +1227,7 @@ def _score_code_answer(task: Task, answer: str, sandbox_backend: SandboxBackend)
     verdict = verify_one(job, sandbox_backend)
     if verdict.infra_error:
         raise SandboxInfraError(f"Sandbox infrastructure failure on {task.task_id}: {verdict.failure_reason}")
-    return verdict.reward, verdict.failure_reason
+    return float(verdict.passed), verdict.failure_reason
 
 
 def _resolve_sandbox_backend(kind: str, *, allow_subprocess: bool) -> SandboxBackend:

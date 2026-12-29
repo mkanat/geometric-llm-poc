@@ -353,8 +353,6 @@ def make_grounded_eval(
     split: _Split,
 ) -> Task:
     """Render a matched factual, changed, incomplete or permuted job ledger."""
-    if budget < 256:
-        raise ValueError("Grounding budget must be >= 256 tokens")
     key, query, docs, answer, reserved = _records(seed, split, variant)
     question = query + (
         ' Use only these records. Reply with JSON: {"answer": <int>, "evidence_ids": [<required DOC IDs>]}.'

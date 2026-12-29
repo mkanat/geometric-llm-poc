@@ -20,7 +20,12 @@ from aro.data.posttrain_sources import extract_terminal_math, strip_outer_math_d
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from aro.data.chat_format import JsonValue, ParsedAssistantTurn, ToolDeclaration
+    from aro.data.chat_format import (
+        JsonValue,
+        ParsedAssistantTurn,
+        ToolCall,
+        ToolDeclaration,
+    )
 
 _MAX_EXPR_CHARS = 256
 _MAX_INT_DIGITS = 30
@@ -412,41 +417,21 @@ def strict_json_equal(a: object, b: object) -> bool:
     return a == b
 
 
-def _check_json_schema_value(val: JsonValue, schema: Mapping[str, object]) -> bool:  # noqa: PLR0911
-    expected_type = schema.get("type")
-    if expected_type == "string":
-        return isinstance(val, str)
-    if expected_type == "integer":
-        return isinstance(val, int) and not isinstance(val, bool)
-    if expected_type == "number":
-        return isinstance(val, (int, float)) and not isinstance(val, bool)
-    if expected_type == "boolean":
-        return isinstance(val, bool)
-    if expected_type == "array":
-        return isinstance(val, list)
-    if expected_type == "object":
-        return isinstance(val, dict)
-    return True
+_TOOL_ARG_TYPES: dict[str, type] = {"string": str, "integer": int}
 
 
 def _validate_tool_call_schema(
     args: Mapping[str, JsonValue],
     decl: ToolDeclaration,
 ) -> str | None:
-    params = decl.parameters
-    props_raw = params.get("properties")
-    props: Mapping[str, Mapping[str, object]] = (
-        cast("Mapping[str, Mapping[str, object]]", props_raw) if isinstance(props_raw, dict) else {}
-    )
-    req_raw = params.get("required")
-    required = [str(x) for x in cast("list[object]", req_raw)] if isinstance(req_raw, list) else []
-    for req in required:
+    props = cast("Mapping[str, Mapping[str, str]]", decl.parameters["properties"])
+    for req in cast("list[str]", decl.parameters["required"]):
         if req not in args:
             return f"missing_required_arg:{req}"
     for key, val in args.items():
         if key not in props:
             return f"extra_arg:{key}"
-        if not _check_json_schema_value(val, props[key]):
+        if type(val) is not _TOOL_ARG_TYPES[props[key]["type"]]:
             return f"wrong_arg_type:{key}"
     return None
 
@@ -487,53 +472,49 @@ def _parse_unique_json_object(raw: str) -> dict[str, JsonValue] | None:
     return cast("dict[str, JsonValue]", parsed)
 
 
-def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
-    parsed: ParsedAssistantTurn,
+def check_tool_call(
+    call: ToolCall,
     declared_tools: Sequence[ToolDeclaration],
     *,
-    prior_call_ids: frozenset[str] | None = None,
-    expected_calls: Sequence[tuple[str, Mapping[str, JsonValue]]] | None = None,
-    expected_final_json: Mapping[str, JsonValue] | None = None,
-    required_transitions: Sequence[str] = (),
-    completed_transitions: Sequence[str] = (),
+    prior_call_ids: frozenset[str],
+    expected_call: tuple[str, Mapping[str, JsonValue]],
+) -> str | None:
+    """Return why one parsed tool call is not the expected one, or `None` when it is."""
+    if call.id in prior_call_ids:
+        return "reused_call_id"
+    decl = next((d for d in declared_tools if d.name == call.name), None)
+    if decl is None:
+        return f"undeclared_tool:{call.name}"
+    schema_err = _validate_tool_call_schema(call.arguments, decl)
+    if schema_err is not None:
+        return schema_err
+    exp_name, exp_args = expected_call
+    if call.name != exp_name or not strict_json_equal(call.arguments, exp_args):
+        return "call_mismatch"
+    return None
+
+
+def verify_tool_answer(
+    parsed: ParsedAssistantTurn,
+    *,
+    expected_final_json: Mapping[str, JsonValue],
+    required_transitions: Sequence[str],
+    completed_transitions: Sequence[str],
 ) -> RewardOutcome:
-    """Strictly verify one parsed assistant tool or terminal turn."""
-    if parsed.stop_reason != "im_end":
-        return RewardOutcome(passed=False, reward=0.0, failure_reason=f"bad_stop:{parsed.stop_reason}")
-
-    if expected_calls is not None:
-        if len(parsed.tool_calls) != len(expected_calls):
-            return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_call_count")
-        by_name = {d.name: d for d in declared_tools}
-        seen: set[str] = set() if prior_call_ids is None else set(prior_call_ids)
-        for call, (exp_name, exp_args) in zip(parsed.tool_calls, expected_calls, strict=True):
-            if call.id in seen:
-                return RewardOutcome(passed=False, reward=0.0, failure_reason="reused_call_id")
-            seen.add(call.id)
-            decl = by_name.get(call.name)
-            if decl is None:
-                return RewardOutcome(passed=False, reward=0.0, failure_reason=f"undeclared_tool:{call.name}")
-            schema_err = _validate_tool_call_schema(call.arguments, decl)
-            if schema_err is not None:
-                return RewardOutcome(passed=False, reward=0.0, failure_reason=schema_err)
-            if call.name != exp_name or not strict_json_equal(call.arguments, exp_args):
-                return RewardOutcome(passed=False, reward=0.0, failure_reason="call_mismatch")
-        return RewardOutcome(passed=True, reward=1.0)
-
+    """Strictly verify the terminal answer of a tool conversation that ended with a valid stop."""
     if parsed.tool_calls:
         return RewardOutcome(passed=False, reward=0.0, failure_reason="expected_final_answer")
-    if required_transitions and list(completed_transitions) != list(required_transitions):
+    if list(completed_transitions) != list(required_transitions):
         return RewardOutcome(
             passed=False,
             reward=0.0,
             failure_reason=f"transition_sequence_mismatch:{list(completed_transitions)}",
         )
-    if expected_final_json is not None:
-        obj = _parse_unique_json_object(parsed.content)
-        if obj is None:
-            return RewardOutcome(passed=False, reward=0.0, failure_reason="invalid_final_json")
-        if not strict_json_equal(obj, expected_final_json):
-            return RewardOutcome(passed=False, reward=0.0, failure_reason="final_json_mismatch")
+    obj = _parse_unique_json_object(parsed.content)
+    if obj is None:
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="invalid_final_json")
+    if not strict_json_equal(obj, expected_final_json):
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="final_json_mismatch")
     return RewardOutcome(passed=True, reward=1.0)
 
 

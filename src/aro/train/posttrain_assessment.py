@@ -136,12 +136,12 @@ def public_confirmation(  # noqa: PLR0913
 
     scores, hashes, predictions = evaluate_posttrain_public_suite(
         model, tok, cache_dir=cache, sandbox_backend=backend, max_examples=0,
-        max_new_tokens=512, batch_size=CD2_DECODE_ROWS, use_compile=True, graph_decode=True, save_predictions=True,
-        repeat_code=True, progress_fn=_progress,
+        max_new_tokens=512, batch_size=CD2_DECODE_ROWS,
+        progress_fn=_progress,
     )
     if (
         hashes != PUBLIC_GATE_TASK_SHAS or index != len(PUBLIC_GATE_EXPECTED_COUNTS)
-        or predictions is None or len(predictions) != sum(PUBLIC_GATE_EXPECTED_COUNTS.values())
+        or len(predictions) != sum(PUBLIC_GATE_EXPECTED_COUNTS.values())
     ):
         raise ValueError("Missing public predictions or mismatched public inputs")
     required = {(name, index) for name, count in PUBLIC_GATE_EXPECTED_COUNTS.items() for index in range(count)}

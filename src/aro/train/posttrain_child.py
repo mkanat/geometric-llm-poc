@@ -389,9 +389,6 @@ def _encode_receipt(result: dict[str, object], captured_bytes: int, nonce: str) 
 def _dispatch_request(  # pragma: no cover - subprocess child dispatch
     req: dict[str, object], mode: str
 ) -> dict[str, object]:
-    lang = str(req.get("language", "python"))
-    if lang != "python":
-        return {"status": "unsupported_language", "error": f"language={lang!r}", "invoked_cases": 0}
     if mode == "exec_script":
         return _execute_python_script_raw(str(req["code"]), require_completion=bool(req.get("require_completion")))
     return _execute_python_raw(

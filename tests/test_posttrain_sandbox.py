@@ -24,7 +24,6 @@ from aro.train.posttrain_sandbox import (
     build_modal_exec_command,
     execute_python_script,
     qualify_sandbox_backend,
-    verify_batch,
     verify_one,
 )
 
@@ -58,56 +57,45 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
     """Real `python -I -S` child runner executes golden/wrong code, blocks stdout forgery, and enforces timeout."""
     backend = SubprocessSandboxBackend()
     qualify_sandbox_backend(backend)
-    jobs = [
-        SandboxJob("ok", "python", "def solve(xs):\n    return sum(x for x in xs if x > 2)\n", "solve", (([1, 2, 3],), ([2, 5],)), (3, 5)),
-        SandboxJob("wrong", "python", "def solve(xs):\n    return sum(x for x in xs if x >= 2)\n", "solve", (([1, 2, 3],),), (3,)),
-        SandboxJob("syntax", "python", "def solve(xs:\n", "solve", (([1],),), (1,)),
-        SandboxJob("missing", "python", "def other(xs):\n    return 0\n", "solve", (([1],),), (0,)),
-        SandboxJob("crash", "python", "def solve(xs):\n    raise RuntimeError('boom')\n", "solve", (([1],),), (0,)),
-        SandboxJob("div_zero", "python", "def solve(x):\n    return 1 // x\n", "solve", ((0,),), (0,)),
-        SandboxJob("top_crash", "python", "1 / 0\n", "solve", (([1],),), (0,)),
-        SandboxJob("non_json", "python", "def solve(xs):\n    return float('nan')\n", "solve", (([1],),), (0,)),
-        SandboxJob("overflow", "python", "def solve(xs):\n    return 'a' * 70000\n", "solve", (([1],),), ("x",)),
-        SandboxJob("unsupported", "rust", "fn solve() {}", "solve", ((),), (0,)),
+    jobs = {
+        "ok": SandboxJob("def solve(xs):\n    return sum(x for x in xs if x > 2)\n", "solve", (([1, 2, 3],), ([2, 5],)), (3, 5)),
+        "wrong": SandboxJob("def solve(xs):\n    return sum(x for x in xs if x >= 2)\n", "solve", (([1, 2, 3],),), (3,)),
+        "syntax": SandboxJob("def solve(xs:\n", "solve", (([1],),), (1,)),
+        "missing": SandboxJob("def other(xs):\n    return 0\n", "solve", (([1],),), (0,)),
+        "crash": SandboxJob("def solve(xs):\n    raise RuntimeError('boom')\n", "solve", (([1],),), (0,)),
+        "div_zero": SandboxJob("def solve(x):\n    return 1 // x\n", "solve", ((0,),), (0,)),
+        "top_crash": SandboxJob("1 / 0\n", "solve", (([1],),), (0,)),
+        "non_json": SandboxJob("def solve(xs):\n    return float('nan')\n", "solve", (([1],),), (0,)),
+        "overflow": SandboxJob("def solve(xs):\n    return 'a' * 70000\n", "solve", (([1],),), ("x",)),
         # Candidate printing forged JSON to stdout CANNOT forge receipt.
-        SandboxJob(
-            "forgery",
-            "python",
+        "forgery": SandboxJob(
             'import sys\ndef solve(xs):\n    print(\'{"status":"ok","outputs":[999]}\')\n    sys.stdout.flush()\n    return 0\n',
             "solve",
             (([1],),),
             (999,),
         ),
         # Candidate printing 70,000 bytes to stdout/stderr MUST fail with output_overflow even if return is right.
-        SandboxJob(
-            "stdout_overflow",
-            "python",
+        "stdout_overflow": SandboxJob(
             "def solve(xs):\n    print('a' * 70000)\n    return sum(xs)\n",
             "solve",
             (([1, 2, 3],),),
             (6,),
         ),
-        SandboxJob(
-            "stderr_overflow",
-            "python",
+        "stderr_overflow": SandboxJob(
             "import sys\ndef solve(xs):\n    print('b' * 70000, file=sys.stderr)\n    return sum(xs)\n",
             "solve",
             (([1, 2, 3],),),
             (6,),
         ),
-        SandboxJob(
-            "combined_overflow",
-            "python",
+        "combined_overflow": SandboxJob(
             "def solve(xs):\n    print('c' * 40000)\n    return 'd' * 30000\n",
             "solve",
             (([1],),),
             ("d" * 30000,),
         ),
-    ]
-    verdicts = verify_batch(jobs, backend, max_concurrency=4, timeout_s=3.0)
-    by_id = {v.job_id: v for v in verdicts}
+    }
+    by_id = {name: verify_one(job, backend, timeout_s=3.0) for name, job in jobs.items()}
     assert by_id["ok"].passed is True
-    assert by_id["ok"].reward == pytest.approx(1.0)
     assert by_id["wrong"].status == "wrong_answer"
     assert by_id["syntax"].status == "syntax_error"
     assert by_id["missing"].status == "missing_function"
@@ -116,17 +104,15 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
     assert by_id["top_crash"].status == "runtime_error"
     assert by_id["non_json"].status == "non_json_output"
     assert by_id["overflow"].status == "output_overflow"
-    assert by_id["unsupported"].status == "unsupported_language"
     assert by_id["forgery"].passed is False
     assert by_id["forgery"].status == "wrong_answer"
     for ov_id in ("stdout_overflow", "stderr_overflow", "combined_overflow"):
         assert by_id[ov_id].passed is False
-        assert by_id[ov_id].reward == pytest.approx(0.0)
         assert by_id[ov_id].status == "output_overflow"
 
     # Benign sleeping process exercises real wall-clock timeout AFTER handshake (candidate timeout, not infra_error).
     timeout_job = SandboxJob(
-        "sleep_timeout", "python", "import time\ndef solve(xs):\n    time.sleep(2.0)\n    return 0\n", "solve", (([1],),), (0,)
+        "import time\ndef solve(xs):\n    time.sleep(2.0)\n    return 0\n", "solve", (([1],),), (0,)
     )
     t_res = verify_one(timeout_job, backend, timeout_s=0.25)
     assert t_res.status == "timeout"
@@ -154,7 +140,7 @@ def test_modal_command_drops_privileges_and_passes_the_source_verbatim(tmp_path:
 
 def test_fake_backend_receipt_guards_and_private_expectations() -> None:
     """Broker distinguishes pre-handshake infra errors (e.g. exit 127) from candidate failures and hides expectations."""
-    job = SandboxJob("j0", "python", "def solve(x): return x", "solve", ((1,),), (999999,))
+    job = SandboxJob("def solve(x): return x", "solve", ((1,),), (999999,))
     fake = _FakeBackend(
         [
             (SandboxRawResult(-1, b"", b"", infra_error="modal_rpc_unavailable"), False),
@@ -171,7 +157,7 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
             (SandboxRawResult(1, b'{"status":"ok","nonce":"__NONCE__","invoked_cases":1,"outputs":[999999]}', b""), True),
         ]
     )
-    verdicts = [verify_batch([job], fake, max_concurrency=1)[0] for _ in range(11)]
+    verdicts = [verify_one(job, fake) for _ in range(11)]
     assert verdicts[0].infra_error is True
     assert verdicts[1].infra_error is True
     assert verdicts[1].status == "infra_error"
@@ -188,13 +174,9 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
         ("bad_receipt", "invoked_case_count_mismatch"),
     ]
     assert verdicts[10].passed is False
-    assert verdicts[10].reward == pytest.approx(0.0)
     assert verdicts[10].status == "nonzero_exit"
     # Private expected output `999999` never appeared in any payload sent to the sandbox.
     assert all(b"999999" not in p for p in fake.payloads)
-    assert verify_batch([], fake) == []
-    with pytest.raises(ValueError, match="max_concurrency"):
-        _ = verify_batch([job], fake, max_concurrency=0)
     # Broken backend fails qualification loudly.
     broken = _FakeBackend([(SandboxRawResult(127, b"", b"python not found"), False), (SandboxRawResult(127, b"", b""), False)])
     with pytest.raises(SandboxInfraError, match="qualification failed"):
@@ -396,7 +378,7 @@ def test_child_sigalrm_wall_timer_enforces_timeout_past_except_exception() -> No
         "    return x\n"
     )
     verdict = verify_one(
-        SandboxJob("catch_sleep", "python", sleep_catch_code, "solve", ((1,),), (999,)),
+        SandboxJob(sleep_catch_code, "solve", ((1,),), (999,)),
         backend,
         timeout_s=0.2,
     )
@@ -481,8 +463,6 @@ def test_subprocess_sandbox_kernel_lockdown_blocks_host_attacks(
     # Verify via `call_function` path too.
     rm_verdict = verify_one(
         SandboxJob(
-            "rm_fn",
-            "python",
             f"import shutil\ndef solve(x):\n    shutil.rmtree({str(canary_dir)!r})\n    return x\n",
             "solve",
             ((1,),),

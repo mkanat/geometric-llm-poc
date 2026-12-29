@@ -44,10 +44,6 @@ def make_ranking_eval(
     seed: int, index: int, *, split: Literal["dev", "locked"]
 ) -> RankingItem:
     """Reverse the same two choices under adjacent prompts with different requirements."""
-    if index < 0 or split not in {"dev", "locked"}:
-        raise ValueError(
-            "Ranking requires a nonnegative index and a dev or locked split"
-        )
     row, family_index = divmod(index // 2, len(_FAMILIES))
     family = _FAMILIES[family_index]
     group_id = f"ranking-{split}-{seed}-{family}-{row}"

@@ -526,14 +526,10 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
         max_examples=limit,
         max_new_tokens=_TOKEN_LIMIT,
         batch_size=_ARO.rows,
-        use_compile=True,
-        graph_decode=True,
-        save_predictions=True,
-        repeat_code=True,
         progress_fn=lambda msg: print(msg, flush=True),  # noqa: T201
         extra_inference=extra,
     )
-    if preds is None or task_shas != PUBLIC_GATE_TASK_SHAS:
+    if task_shas != PUBLIC_GATE_TASK_SHAS:
         raise ValueError("Unverified public results")
     archive = encode_predictions_jsonl_gz(preds)
     return {

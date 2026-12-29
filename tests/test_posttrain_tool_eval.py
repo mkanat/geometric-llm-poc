@@ -20,7 +20,7 @@ from aro.data.chat_format import (
 )
 from aro.data.posttrain_tasks import advance, task_prompt_fingerprint
 from aro.data.posttrain_tool_eval import make_python_eval, make_warehouse_eval
-from aro.train.posttrain_rewards import verify_math, verify_tool_turn
+from aro.train.posttrain_rewards import verify_math, verify_tool_answer
 from aro.train.posttrain_rollouts import (
     PythonToolState,
     step_python_tool_turn,
@@ -122,9 +122,8 @@ def test_warehouse_evidence_and_final_answer(tok: Tokenizer, index: int) -> None
 
     def passed(cost: int, wh: JsonValue, *, fits: bool, completed: tuple[str, ...] = world.transitions_done) -> bool:
         answer = json.dumps({"total_cost": cost, "warehouse": wh, "within_budget": fits})
-        return verify_tool_turn(
+        return verify_tool_answer(
             ParsedAssistantTurn(None, answer, (), "im_end"),
-            world.tools,
             required_transitions=cast("list[str]", key["required_transitions"]),
             completed_transitions=completed,
             expected_final_json={

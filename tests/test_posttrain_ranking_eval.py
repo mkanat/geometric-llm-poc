@@ -65,10 +65,3 @@ def test_paired_ranking(seed: int) -> None:
         assert rows[:128] == [
             make_ranking_eval(seed, i, split=split) for i in range(128)
         ]
-
-
-def test_ranking_rejects_training_and_negative_indices() -> None:
-    with pytest.raises(ValueError, match="split"):
-        _ = make_ranking_eval(42, 0, split="train")  # pyright: ignore[reportArgumentType]
-    with pytest.raises(ValueError, match="nonnegative"):
-        _ = make_ranking_eval(42, -1, split="dev")

@@ -1623,7 +1623,10 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
         counts["successes"] += successes
         counts["mixed_outcomes"] += int(0 < successes < len(grp))
         counts["truncations"] += sum(r.stop_reason == "max_tokens" for r in grp)
-        counts["invalid_stops"] += sum(r.stop_reason != "im_end" for r in grp)
+        # A sampled end token can follow malformed control tokens. Count each failed turn once.
+        counts["invalid_stops"] += sum(
+            r.stop_reason != "im_end" or (r.failure_reason or "").startswith("bad_stop:") for r in grp
+        )
         counts["tokens"] += sum(sum(r.action_mask) for r in grp)
         failures_by_stratum.setdefault(st, Counter()).update(
             r.failure_reason for r in grp if r.failure_reason is not None

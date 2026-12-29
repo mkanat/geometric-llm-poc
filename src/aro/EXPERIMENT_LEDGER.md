@@ -554,3 +554,28 @@ The [v3 H100 run](https://modal.com/apps/avatraxiom/main/ap-4CuUsvgZ6EnZMotzuf8q
 The [midpoint](https://modal.com/apps/avatraxiom/main/ap-F53nzQQqKDBSWqSgKtkOJM) gained two correct generations (43/128, three gains and one loss) and lost six Python tool passes. The [final checkpoint](https://modal.com/apps/avatraxiom/main/ap-xPfOPZb1bDWezVHet7KmRR) reached 50/128 (13 gains and four losses) vs V5's 41, with ranking at 100 vs 93. The 7.03-point generation gain had paired 95% intervals of +0.78 to +13.28 by prompt and −2.42 to +20.93 by family. Eight net gains came from key-value formatting. Two-line copying remained at zero. Single-line requests elicited four internal line breaks out of 44 vs 37 for v2 at step 64.
 
 **Retain V5.** At step 64, broad Python fell from 112 to 106 (six longest-streak failures) and Python tool use from 101 to 91 (seven invalid control sequences and three repeated call IDs). The training tool examples covered warehouse interactions only. Reusing the V5 baseline preserved byte-identical answers and reports. Numerical, retention and independent grading checks passed. The [decision replay](../../configs/posttrain/PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) selected neither candidate. Stop here without additional public or locked scoring or RL. Modal metered $1.50 for v3 and $3.63 overall, including $0.50 for both training jobs. No active containers remained.
+
+## V5 frozen RL pilot (2026-12-29)
+
+**Keep V5 SFT step 3,970 and Dr. GRPO. Revise the training mix before updating weights.** The [frozen pilot](https://modal.com/apps/avatraxiom/main/ap-9y5UvjajU4kYL1lVtDKRMd) found mixed outcomes on 53/128 prompts (41.41%, minimum 25%). On each of those prompts at least one of four sampled answers passed and at least one failed. Math and Python tools supplied 49 of the 53. All four answers passed on 66 prompts and all four failed on nine. No group varied solely on the math trace bonus.
+
+| Training task | Correct draws | Mixed prompts | All correct | All failed |
+| --- | ---: | ---: | ---: | ---: |
+| Python tool | 79/128 | 23/32 | 8 | 1 |
+| Word problems | 95/128 | 18/32 | 13 | 1 |
+| Arithmetic | 44/64 | 8/16 | 7 | 1 |
+| Easy answerable grounding | 93/96 | 3/24 | 21 | 0 |
+| Compositional chat | 6/32 | 1/8 | 1 | 6 |
+| Basic Python | 32/32 | 0/8 | 8 | 0 |
+| Four-call warehouse | 32/32 | 0/8 | 8 | 0 |
+| **Total** | **381/512** | **53/128** | **66** | **9** |
+
+The [V5 development comparison](../../configs/posttrain/SFT_CAPABILITY_RESULTS.md#what-transferred) gives a different picture on unfamiliar requests. V5 passed 12/32 four-call warehouse tasks and 0/96 longer ones. It passed 0/96 answerable grounding cases and 0/32 missing-evidence cases. The pilot asks about easy price calculations with evidence present. The development panel changes the records, operations, instructions and routes. It also uses one greedy answer per request. The contrast identifies gaps in training coverage. It cannot show a change in capability or isolate which difference matters.
+
+Keep the useful math and Python-tool practice. Within the same prompt budget, try broader Python instead of repeating easy functions, varied warehouse quotes with longer fallback paths, and paired answerable and missing-evidence records. Measure mixed outcomes on these new training families before scaling. In chat, 24 of 32 answers dropped required facts, often fitting the requested number of lines by omitting later fields. The only mixed prompt tested a required status word. Provide examples of combining facts into fewer lines before expecting much feedback from this task.
+
+**Reproduction.** Revision `3a8aeae`, [campaign](../../configs/posttrain/campaign_rl.json), [instructions](POST_TRAINING.md#reproduce-the-frozen-v5-pilot). The worker verified V5 and the published preference release for its 15,107 exclusions. It used one H100, strict FP32, readout v2, CUDA graph decoding, seed 42, temperature 1 and full support. Eight batches produced 68,023 action tokens. Maximum replay ratio error on the first draw of each first-batch prompt was 7.21 × 10⁻⁵ (training guard 0.01). Worker time was 167.803 s. The RL ledger charged $0.2371 including sandbox time. The $0.2457 campaign total includes the existing $0.0086 build receipt. No containers remained. No training, locked evaluation or promotion ran.
+
+The two private artifacts are under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v6_f79d0592/rl_pilot/`. SHA-256 for `rl_pilot_report.json` is `1de3cda296950c6c865365d293dc79e921552bbc27702facabcd240de123bcc6` and for `rl_pilot_samples.json` is `034852654155481a1ffaed362d672d4561714b58e48395f0fdedd9fe4d0fba73`. Local replay matched all 128 distinct prompts and 512 masks, rescored all 352 non-Python draws and reproduced 128 warehouse calls. The Python results use the original isolated sandbox verdicts.
+
+**Verifier checks.** Swapping the owner and zone in reference answers earned full credit on 28/30 applicable prompts before the fix and 0/30 after it. All 32 references still passed. The change affected none of the 32 sampled chat rewards. A separate reporting correction counted malformed controls even when the sampler emitted an end token. Replaying saved records corrected the invalid-stop rates from 7/128 to 30/128 on Python tools and from 0/64 to 3/64 on arithmetic. Count either a raw stop other than `im_end` or a `bad_stop:` failure once per draw. All rewards and the pilot decision stayed the same.

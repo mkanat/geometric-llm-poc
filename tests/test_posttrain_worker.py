@@ -1938,6 +1938,27 @@ def _check_pilot_samples(path: Path, digest: object, prompt: tuple[int, ...], la
     assert samples[-1]["action_mask"] == [False] * len(prompt) + [True] * len(last_answer)
 
 
+def test_rl_pilot_counts_invalid_controls_before_a_normal_stop(
+    pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aro.data.chat_format import render_generation_prefix  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_BASIC_TEXT])
+    chat = _rl_batch(tok, 0, prompts=2, max_new_tokens=1024, max_seq_len=2048).tasks[1]
+    assert chat.reference_conversation
+    prompt = (0, *render_generation_prefix(tok, chat.prompt_turns))
+    good = _encode_turn(tok, chat.reference_conversation.turns[-1].content)
+    sampler = _ScriptedSampler({prompt: [good, (TOOL_CALL_CLOSE_ID, IM_END_ID)]})
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    _, report = _run_payload(pilot_payload, tmp_path, monkeypatch)
+    chat_results = cast("dict[str, dict[str, object]]", report["strata"])["chat_broad"]
+    assert sampler.unused_turns == 0
+    assert chat_results["top_failure_reasons"] == {"bad_stop:invalid_control": 1}
+    assert chat_results["successes"] == 1
+    assert chat_results["invalid_stop_rate"] == pytest.approx(0.5)
+    assert chat_results["truncation_rate"] == pytest.approx(0.0)
+
+
 def test_rl_pilot_bonus_variation_alone_does_not_pass(
     pilot_payload: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

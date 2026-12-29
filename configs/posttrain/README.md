@@ -7,6 +7,11 @@ The [configured recipe](campaign_pref.json) reproduces the completed corrective
 trial. No preference checkpoint advanced to the full public comparison or RL.
 The locked panel is untouched. Neither SFT checkpoint qualified for public release.
 
+**The [frozen RL pilot](../../src/aro/EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29) passed its aggregate check.**
+V5 produced both successes and failures on 53 of 128 training prompts. Math and
+Python tools accounted for 49 of those 53. Revise the mix before spending on
+updates. No RL weights were produced.
+
 ## Which evidence answers the question?
 
 | Question | Start here |
@@ -15,6 +20,7 @@ The locked panel is untouched. Neither SFT checkpoint qualified for public relea
 | Why keep V5? | The completed [14-suite public comparison](SFT_PUBLIC_RESULTS.md) favored V5 on strict IFEval and MBPP. See the [public protocol and runner](SFT_PUBLIC_EVAL.md) for reproduction. |
 | Did preference training help? | [SimPO v2](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results) improved ranking but cut correct answers from 41/128 to 19. [SimPO v3](PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) reached 50/128. Eight of nine net gains came from key-value formatting. Broad Python lost six passes and Python tool use lost ten. |
 | What improved on development tasks? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the promotion criteria. |
+| How do I reproduce the RL pilot? | [campaign_rl.json](campaign_rl.json) pins V5 SFT and the existing exclusion data. The [pilot walkthrough](../../src/aro/POST_TRAINING.md#reproduce-the-frozen-v5-pilot) explains the dry run, budget and private samples. |
 | How do I trace the implementation? | Follow the [review walkthrough](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) with the actual run configuration and receipts. |
 
 See the [revised panel](SFT_CAPABILITY_EVAL.md) and [paired results](SFT_CAPABILITY_RESULTS.md).

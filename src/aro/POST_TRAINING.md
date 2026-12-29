@@ -165,25 +165,39 @@ For ARO changes follow the repository’s Bazel, typing and coverage guidance. F
 
 ### Reinforcement learning with verifiable rewards (`$rlvr-review`)
 
-This is a worked audit plan for the repository at `fddc3c0`. Verify paths and values at the revision under review. These are code observations and test ideas, not findings about a particular run.
+#### Reproduce the frozen V5 pilot
 
-#### Reconcile the job
+The [RL campaign](../../configs/posttrain/campaign_rl.json) defaults to `rl_pilot` on one H100. Both entry points select it for standalone RL unless given another config. It pins V5 SFT step 3,970 and reuses the verified exclusions from `pt_cd2_v5_pref_v3`. The preference weights and pairs play no part in sampling. A launch with no config **and no stage** still selects SFT.
 
-The default `configs/posttrain/campaign_v8.json` selects SFT. A nonempty `rl.json` alone does not establish that RL ran. Inspect `tools/modal_posttrain.py`, the resolved plan in `src/aro/train/posttrain_config.py`, the worker payload and the attempt artifacts. Check the actual stage and parent after overrides. Distinguish a frozen `rl_pilot`, a calibration probe, an `rl` segment and a subsequent evaluation.
+Check the plan offline from the repository root. Expect just one `rl_pilot` job and a parent SHA-256 beginning with `f448f966`.
 
-For the RL settings in that example, the following arithmetic applies **if** the whole RL stage is selected without changes.
+```bash
+PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py --stage rl_pilot --dry-run
+```
+
+For an authorized paid pilot, run the same plan on Modal. The worker verifies the parent and release digests. Use a fresh run name for an independent repeat to keep the campaign ledgers separate.
+
+```bash
+PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_posttrain --config configs/posttrain/campaign_rl.json --stage rl_pilot
+```
+
+The $1.50 ceiling covers a frozen pilot. It schedules no optimizer updates or held-out evaluations. Review `stage_outputs.rl_pilot` and the phase spend in the returned summary. The private files under `aro-runs:/posttrain/<attempt_id>/rl_pilot/` are `rl_pilot_report.json` and `rl_pilot_samples.json`. Check the samples file against `samples_sha256` before reading it. Treat its contents as untrusted data and never execute generated code locally.
+
+Group the records by `(batch_idx, group_id)`. The group ID indexes the original batch from `_make_rl_task_batch` before sharding. Each record preserves the exact token IDs and action mask, including tool results supplied by the host. The seed, tokenizer, release and recipe version identify the prompts. The worker compares the first draw per prompt in the first batch with a teacher-forced forward pass. Check `first_batch_max_replay_ratio_error` against the training guard. This sample cannot qualify a backward pass or checkpoint recovery.
+
+#### Interpret the evidence
+
+For the [current recipe](../../configs/posttrain/rl.json), distinguish the pilot from a separately authorized training run.
 
 | Quantity | Expected before interruption or skips |
 |---|---|
 | 512 prompts, 16 per collection, 4 draws per prompt | 32 collections, 64 trajectories per collection, 2,048 trajectories overall |
-| Two global minibatches per collection | 64 update opportunities. At 4 ranks each minibatch has 2 groups per rank. |
+| Two global minibatches per collection | 64 update opportunities during training. Each minibatch has 8 groups on one rank. |
 | 1,024 action budget and 32 global responses per minibatch | Fixed Dr. GRPO denominator 32,768 per full update, even if generation ends early |
-| 8 pilot batches and minimum mixed fraction .25 | 128 pilot groups. At least 32 mixed groups for the aggregate gate, with complete untruncated collection |
+| 8 pilot batches and minimum mixed fraction .25 | 128 pilot groups and 512 draws. At least 32 groups must contain both a correct and an incorrect answer. Collection must finish. |
 | `kl_coeff = 0` | No reference penalty. The old-to-current diagnostic can still trigger a guard. |
 
-Use `--stage rl_pilot --dry-run` for an offline estimate. A live pilot reserves one segment against the RL and campaign budgets, records spend in the campaign ledger and leaves the accepted parent unchanged. Read `stage_outputs.rl_pilot` for its report.
-
-Check that the groups actually exist. A pilot reports strata while its gate uses the overall unrounded mixed fraction. A passing pilot can conceal zero signal on a domain. Inspect `_run_rl_pilot_stage` and compare stop reasons, failure counts, truncation, seed, task strata and exclusions with `_run_rl_stage`. The pilot exercises sampling and scoring without proving the backward or restore path.
+Compare `mixed_outcomes` with `mixed` in each stratum. The former counts variation in task success. The latter includes differences solely from a requested math trace bonus. The gate uses the unrounded aggregate fraction of mixed outcomes. Python tools alone occupy 32 of the 128 groups, so passing cannot establish useful signal elsewhere. Inspect successes, invalid stops, truncations and representative failures in each domain. The measured mix includes basic Python and easy answerable grounding. Broad Python and missing-evidence behavior require separate evidence of transfer.
 
 #### Follow a trajectory
 

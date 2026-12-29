@@ -404,8 +404,8 @@ def adapt_curated_chat(name: str, row: Mapping[str, object]) -> ChatConversation
         if any(row.get(axis) != 4 for axis in ("helpfulness", "correctness", "coherence")):
             return None
         return _text_pair(prompt.strip(), response.strip())
-    prefix, source_id = _TULU_SUBSETS.get(name), row.get("id")
-    if not prefix or not isinstance(source_id, str) or not source_id.startswith(prefix) or not re.fullmatch(r"[0-9]+", source_id[len(prefix):]):
+    prefix, source_id = _TULU_SUBSETS[name], row.get("id")
+    if not isinstance(source_id, str) or not source_id.startswith(prefix) or not re.fullmatch(r"[0-9]+", source_id[len(prefix):]):
         return None
     return adapt_smoltalk2_row({"messages": row.get("messages")}, forbid_think=True)
 
@@ -416,9 +416,6 @@ class PreferencePair:
 
     pair_id: str
     source: str
-    prompt_turns: tuple[ChatTurn, ...]
-    chosen_turn: ChatTurn
-    rejected_turn: ChatTurn
     chosen_conversation: ChatConversation
     rejected_conversation: ChatConversation
     score_gap: float | None = None
@@ -427,17 +424,27 @@ class PreferencePair:
     rejected_body_ids: tuple[int, ...] | None = None
     rejected_final_span: tuple[int, int] | None = None
 
+    @property
+    def prompt_turns(self) -> tuple[ChatTurn, ...]:
+        """Turns before the final reply, identical on both branches."""
+        return self.chosen_conversation.turns[:-1]
+
+    @property
+    def chosen_turn(self) -> ChatTurn:
+        """Final reply of the chosen branch."""
+        return self.chosen_conversation.turns[-1]
+
+    @property
+    def rejected_turn(self) -> ChatTurn:
+        """Final reply of the rejected branch."""
+        return self.rejected_conversation.turns[-1]
+
 
 @dataclass(slots=True)
 class QuarantineCounter:
-    """Structured accept/quarantine tally across dataset adapters."""
+    """Structured quarantine tally across dataset adapters."""
 
-    accepted: int = 0
     reasons: dict[str, int] = field(default_factory=dict)
-
-    def accept(self) -> None:
-        """Record one accepted example."""
-        self.accepted += 1
 
     def reject(self, reason: str) -> None:
         """Record one quarantined example under `reason`."""
@@ -550,11 +557,6 @@ def extract_terminal_math(text: str) -> tuple[str | None, str | None]:  # noqa: 
             return None, "trailing_text_after_final_answer"
         return fm.group(1).strip(), None
     return None, "missing_final_answer"
-
-
-def _accept(counter: QuarantineCounter | None) -> None:
-    if counter is not None:
-        counter.accept()
 
 
 def _reject(counter: QuarantineCounter | None, reason: str) -> None:
@@ -750,9 +752,7 @@ def _normalize_inline_boxed_math_solution(solution: str) -> str | None:
     """Rewrite a single inline `\\boxed{ans}` followed by a benign unit clause into strict terminal `\\boxed{ans}`."""
     if _FINAL_ANSWER_RE.search(solution) is not None:
         return None
-    boxed, box_end, unclosed = _extract_balanced_boxed(solution)
-    if unclosed or len(boxed) != 1:
-        return None
+    boxed, box_end, _ = _extract_balanced_boxed(solution)
     ans = boxed[0].strip()
     if not ans:
         return None
@@ -774,8 +774,7 @@ def _normalize_inline_boxed_math_solution(solution: str) -> str | None:
 
 def _count_math_reasoning_steps(solution: str) -> int:
     """Count substantive derivation lines/sentences/equations before `\\boxed{...}`."""
-    box_idx = solution.find("\\boxed{")
-    prefix = solution[:box_idx] if box_idx != -1 else solution
+    prefix = solution.partition("\\boxed{")[0]
     steps = 0
     for raw_line in prefix.splitlines():
         line = _LIST_PREFIX_RE.sub("", raw_line.strip()).strip()
@@ -784,15 +783,13 @@ def _count_math_reasoning_steps(solution: str) -> int:
         for raw_sent in _SENT_SPLIT_RE.split(line):
             sent = raw_sent.strip(" \t\r\n.,;:!?$()[]{}")
             if (
-                not sent
-                or len(sent) < 3
+                len(sent) < 3
                 or _DELIM_ONLY_RE.match(sent) is not None
                 or _FINAL_LEADIN_RE.match(sent) is not None
             ):
                 continue
             if "=" in sent:
-                eq_parts = [part for part in _EQ_CLAUSE_SPLIT_RE.split(sent) if "=" in part]
-                steps += max(1, len(eq_parts))
+                steps += sum("=" in part for part in _EQ_CLAUSE_SPLIT_RE.split(sent))
             else:
                 steps += 1
     return steps
@@ -803,7 +800,6 @@ def adapt_math(  # noqa: PLR0911
     *,
     counter: QuarantineCounter | None = None,
     elementary_only: bool = False,
-    require_known_source: bool = False,
     source_kind: MathProblemSourceKind | None = None,
 ) -> ChatConversation | None:
     """Adapt an OpenMathInstruct-2 row, verifying extracted answer against original ground truth."""
@@ -820,24 +816,24 @@ def adapt_math(  # noqa: PLR0911
     ):
         _reject(counter, "missing_fields")
         return None
-    if elementary_only or require_known_source:
+    if elementary_only:
         kind = math_problem_source_kind(row) if source_kind is None else source_kind
         if kind in {"raw_gsm8k", "raw_math"}:
             _reject(counter, "raw_benchmark_source")
             return None
-        if require_known_source and kind not in {"augmented_gsm8k", "augmented_math"}:
+        if kind not in {"augmented_gsm8k", "augmented_math"}:
             _reject(counter, "unknown_math_source")
             return None
-    if elementary_only and "\\boxed{" not in solution:
-        _reject(counter, "missing_boxed_answer")
-        return None
+        if "\\boxed{" not in solution:
+            _reject(counter, "missing_boxed_answer")
+            return None
     raw_extracted, err = extract_terminal_math(solution)
     if err == "trailing_text_after_boxed":
         norm_sol = _normalize_inline_boxed_math_solution(solution)
         if norm_sol is not None:
             solution = norm_sol
             raw_extracted, err = extract_terminal_math(solution)
-    extracted = _canonical_math_answer(raw_extracted) if err is None and raw_extracted is not None else None
+    extracted = _canonical_math_answer(raw_extracted) if raw_extracted is not None else None
     exp_canon = _canonical_math_answer(expected)
     if extracted is None or exp_canon is None or extracted != exp_canon:
         _reject(counter, "answer_mismatch")
@@ -856,7 +852,6 @@ def adapt_math(  # noqa: PLR0911
         if steps < _ELEMENTARY_MIN_STEPS or steps > _ELEMENTARY_MAX_STEPS:
             _reject(counter, "step_count_out_of_range")
             return None
-    _accept(counter)
     return ChatConversation(
         turns=(
             ChatTurn(role="user", content=problem.strip()),
@@ -911,8 +906,6 @@ _REPEAT_MAX_PERIOD = 4_096
 
 def is_long_form_chat_request(user_text: str) -> bool:
     """Return True when `user_text` explicitly requests a long-form answer (essay, guide, >=250 words, >=4 paragraphs)."""
-    if not user_text.strip():
-        return False
     if _LONG_FORM_KEYWORD_RE.search(user_text) is not None:
         return True
     for m in _LONG_FORM_WORDS_RE.finditer(user_text):
@@ -995,20 +988,13 @@ def has_unrequested_repetition(text: str, user_text: str) -> bool:
 
 def prepare_explicit_think_conversation(conv: ChatConversation) -> ChatConversation | None:
     """Validate explicit think+answer turns, reject strict-format prompts, and append an explicit think cue."""
-    has_asst = False
-    first_user_idx: int | None = None
-    for idx, turn in enumerate(conv.turns):
+    for turn in conv.turns:
         if turn.role in {"system", "user"}:
             if _STRICT_FORMAT_REQUEST_RE.search(turn.content) is not None:
                 return None
-            if turn.role == "user" and first_user_idx is None:
-                first_user_idx = idx
-        elif turn.role == "assistant":
-            has_asst = True
-            if turn.think is None or not turn.think.strip() or not turn.content.strip():
-                return None
-    if not has_asst or first_user_idx is None:
-        return None
+        elif turn.role == "assistant" and (turn.think is None or not turn.content.strip()):
+            return None
+    first_user_idx = 1 if conv.turns[0].role == "system" else 0
     u0 = conv.turns[first_user_idx]
     if _THINK_CUE_PRESENT_RE.search(u0.content) is not None:
         return conv
@@ -1220,27 +1206,20 @@ def _uses_docstring_introspection(tree: ast.AST, code: str) -> bool:
 
 
 def _safe_drop_node_lines(
-    node: ast.AST,
+    node: ast.stmt,
     lines: Sequence[str],
     drop_lines: set[int],
     *,
-    allow_trailing_comment: bool = True,
+    allow_trailing_comment: bool,
 ) -> bool:
-    start_ln = getattr(node, "lineno", None)
-    end_ln = getattr(node, "end_lineno", None) or start_ln
-    col_off = getattr(node, "col_offset", None)
-    end_col = getattr(node, "end_col_offset", None)
-    if not isinstance(start_ln, int) or not isinstance(end_ln, int) or not isinstance(col_off, int):
-        return False
-    start_prefix = lines[start_ln - 1].encode("utf-8")[:col_off].decode("utf-8", errors="strict")
+    end_ln = node.end_lineno or node.lineno
+    start_prefix = lines[node.lineno - 1].encode("utf-8")[: node.col_offset].decode("utf-8", errors="strict")
     if start_prefix.strip():
         return False
-    if isinstance(end_col, int):
-        end_suffix = lines[end_ln - 1].encode("utf-8")[end_col:].decode("utf-8", errors="strict")
-        if end_suffix.strip() and not (allow_trailing_comment and end_suffix.lstrip().startswith("#")):
-            return False
-    for ln_idx in range(start_ln - 1, end_ln):
-        drop_lines.add(ln_idx)
+    end_suffix = lines[end_ln - 1].encode("utf-8")[node.end_col_offset :].decode("utf-8", errors="strict")
+    if end_suffix.strip() and not (allow_trailing_comment and end_suffix.lstrip().startswith("#")):
+        return False
+    drop_lines.update(range(node.lineno - 1, end_ln))
     return True
 
 
@@ -1527,8 +1506,6 @@ def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR091
             blank_run = 0
             kept_lines.append(trimmed)
     cleaned = "\n".join(kept_lines).strip("\n")
-    if not cleaned:
-        return None
     try:
         _ = ast.parse(cleaned)
     except SyntaxError:
@@ -1556,7 +1533,7 @@ def _python_body_is_clean_concise(body: str) -> bool:
 def is_concise_code_conversation(conv: ChatConversation) -> bool:  # noqa: PLR0911
     """Return True when the final assistant reply is a concise executable code block without docstring/demo bloat."""
     last = conv.turns[-1]
-    if last.role != "assistant" or last.think is not None or last.tool_calls:
+    if last.think is not None or last.tool_calls:
         return False
     text = last.content.strip()
     if len(text) > _CONCISE_CODE_MAX_CHARS:
@@ -1586,10 +1563,10 @@ def is_concise_code_conversation(conv: ChatConversation) -> bool:  # noqa: PLR09
 def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation | None:  # noqa: PLR0911
     """Convert a passing Python code conversation into a concise code-only block when no docs/demos/tests were requested."""
     last = conv.turns[-1]
-    if last.role != "assistant" or last.think is not None or last.tool_calls:
+    if last.think is not None or last.tool_calls:
         return None
     user_text = "\n".join(t.content for t in conv.turns[:-1] if t.role == "user")
-    if not user_text.strip() or _PRESERVE_PYTHON_REQUEST_RE.search(user_text) is not None:
+    if _PRESERVE_PYTHON_REQUEST_RE.search(user_text) is not None:
         return None
     matches = list(_CODE_FENCE_RE.finditer(last.content))
     if len(matches) != 1:
@@ -1617,13 +1594,9 @@ def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation
 def extract_row_unit_tests(row: Mapping[str, object]) -> tuple[str, ...]:
     """Extract executable Python unit-test strings from `unit_tests` (JSON or Python list)."""
     raw = row.get("unit_tests")
-    if raw is None:
-        return ()
     parsed: object = raw
     if isinstance(raw, str):
         s = raw.strip()
-        if not s:
-            return ()
         try:
             parsed = cast("object", json.loads(s))
         except ValueError:
@@ -1833,19 +1806,12 @@ UNRESOLVED_PYTHON_EXIT_REASONS: frozenset[str] = frozenset(
     {"work_budget", "cpu_limit", "memory_limit", "wall_timeout", "signal_killed"}
 )
 
-_VALID_PYTHON_EXIT_REASONS: frozenset[str] = frozenset(
-    {
-        "pass",
-        "test_fail",
-        "sandbox_blocked",
-        "work_budget",
-        "cpu_limit",
-        "memory_limit",
-        "wall_timeout",
-        "signal_killed",
-        "empty_input",
-    }
-)
+_VALID_PYTHON_EXIT_REASONS: frozenset[str] = UNRESOLVED_PYTHON_EXIT_REASONS | {
+    "pass",
+    "test_fail",
+    "sandbox_blocked",
+    "empty_input",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -2040,16 +2006,12 @@ def _estimate_seq_units(  # noqa: PLR0911, PLR0912
     return None
 
 
-def max_python_literal_expansion(
-    sources: Sequence[str],
-    *,
-    cap: int = MAX_PYTHON_LITERAL_EXPANSION_UNITS + 1,
-) -> int:
-    """Return the maximum static sequence/string/iterable expansion size across Python snippets."""
-    peak = 0
+def has_oversized_literal_expansion(code: str, tests: Sequence[str]) -> bool:
+    """Deterministically screen oversized literal/sequence/range expansions before verifier dispatch."""
+    cap = MAX_PYTHON_LITERAL_EXPANSION_UNITS + 1
     env: dict[str, int] = {}
     seq_env: dict[str, int] = {}
-    for src in sources:
+    for src in (code, *tests):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
@@ -2065,34 +2027,24 @@ def max_python_literal_expansion(
                     su = _estimate_seq_units(stmt.value, env, seq_env, cap=cap)
                     if su is not None:
                         seq_env[stmt.targets[0].id] = su
-                        peak = max(peak, su)
             for node in ast.walk(stmt):
                 if isinstance(node, ast.BinOp) and _is_oversized_power(node, env):
-                    return cap
+                    return True
                 su = _estimate_seq_units(node, env, seq_env, cap=cap)
-                if su is not None:
-                    peak = max(peak, su)
-                    if peak >= cap:
-                        return cap
-    return peak
-
-
-def has_oversized_literal_expansion(
-    code: str,
-    tests: Sequence[str],
-    *,
-    max_units: int = MAX_PYTHON_LITERAL_EXPANSION_UNITS,
-) -> bool:
-    """Deterministically screen oversized literal/sequence/range expansions before verifier dispatch."""
-    return max_python_literal_expansion((code, *tests), cap=max_units + 1) > max_units
+                if su is not None and su >= cap:
+                    return True
+    return False
 
 
 def python_test_plan_with_reason(
     conv: ChatConversation,
     tests: Sequence[str],
 ) -> tuple[tuple[str, tuple[str, ...]] | None, str | None]:
-    """Validate Python test eligibility and return `(plan, rejection_reason)`."""
-    if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
+    """Require two distinct function cases, at least one check beyond a null result, and bounded literal expansions.
+
+    Return `(plan, rejection_reason)`.
+    """
+    if conv.turns[-2].role != "user":
         return None, "missing_or_weak_python_tests"
     blocks = list(_CODE_FENCE_RE.finditer(conv.turns[-1].content))
     if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
@@ -2114,11 +2066,6 @@ def python_test_plan_with_reason(
             return (code, extra), None
     except (SyntaxError, ValueError, RecursionError):
         return None, "missing_or_weak_python_tests"
-
-
-def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
-    """Require two distinct function cases, at least one check beyond a null result, and bounded literal expansions."""
-    return python_test_plan_with_reason(conv, tests)[0]
 
 
 _SANDBOX_INFRA_EXIT = 99
@@ -2702,7 +2649,6 @@ def adapt_code(  # noqa: PLR0911
         if not _passes_opencodeinstruct_tests(row):
             _reject(counter, "failed_or_missing_code_tests")
             return None
-    _accept(counter)
     conv = ChatConversation(
         turns=(
             ChatTurn(role="user", content=prompt.strip()),
@@ -2759,7 +2705,6 @@ def adapt_codefeedback(  # noqa: PLR0911
     if matched_lang is None:
         _reject(counter, "missing_or_mismatched_code_fence")
         return None
-    _accept(counter)
     conv = ChatConversation(
         turns=(
             ChatTurn(role="user", content=query.strip()),
@@ -2866,7 +2811,6 @@ def adapt_hotpotqa(  # noqa: PLR0911, PLR0912, PLR0914
             f"Question: {q_clean}"
         )
         reply = json.dumps({"answer": a_clean, "evidence_ids": sup_ids}, ensure_ascii=False, separators=(",", ":"))
-    _accept(counter)
     return ChatConversation(
         turns=(
             ChatTurn(role="user", content=prompt),
@@ -2931,13 +2875,9 @@ def build_validated_preference_pair(  # noqa: PLR0913
     if max(c_len / r_len, r_len / c_len) > max_length_ratio:
         _reject(counter, "length_ratio_exceeded")
         return None
-    _accept(counter)
     return PreferencePair(
         pair_id=_stable_pair_id(source, c_conv, r_conv),
         source=source,
-        prompt_turns=prompt_turns,
-        chosen_turn=chosen_turn,
-        rejected_turn=rejected_turn,
         chosen_conversation=c_conv,
         rejected_conversation=r_conv,
         score_gap=score_gap,
@@ -3029,7 +2969,7 @@ __all__ = [
     "math_problem_source_kind",
     "passes_python_source_review",
     "prepare_explicit_think_conversation",
-    "python_test_plan",
+    "python_test_plan_with_reason",
     "strip_outer_math_delims",
     "verify_python_code_tests_batch",
 ]

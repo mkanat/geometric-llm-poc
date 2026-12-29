@@ -2789,7 +2789,6 @@ def _prepare_one_openmath_row(  # noqa: PLR0911, PLR0913
         raw_row,
         counter=local_counter,
         elementary_only=True,
-        require_known_source=True,
         source_kind=src_kind,
     )
     adapt_reasons = tuple(local_counter.reasons.items())
@@ -3055,7 +3054,6 @@ def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 raw_row,
                 counter=counter,
                 elementary_only=True,
-                require_known_source=True,
                 source_kind=src_kind,
             )
             if conv is None:

@@ -401,7 +401,7 @@ def _read_mask_rows(mask_path: Path, row_len: int, row_idxs: Sequence[int]) -> N
 def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindow]:  # noqa: PLR0914
     """Pack `_PackItem` records into EOD-isolated `length + 1` windows via O(N log M) Best-Fit Decreasing."""
     row_len = length + 1
-    open_bins: list[tuple[list[int], list[bool], list[str], list[str], list[str], list[int], int]] = []
+    open_bins: list[tuple[list[int], list[bool], list[str], list[str], list[str], list[int]]] = []
     rem_index: list[tuple[int, int]] = []  # sorted (remaining_capacity, bin_idx)
     for item in sorted(items, key=lambda it: -len(it.body_ids)):
         needed = len(item.body_ids) + 1  # body + closing EOD
@@ -411,12 +411,12 @@ def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindo
             cur_mask = [False, *(bool(m) for m in item.action_mask), False]
             rem = row_len - len(cur_ids)
             bi = len(open_bins)
-            open_bins.append((cur_ids, cur_mask, [item.row_id], [item.domain], [item.source], [item.scored_tokens], rem))
+            open_bins.append((cur_ids, cur_mask, [item.row_id], [item.domain], [item.source], [item.scored_tokens]))
             if rem > 0:
                 insort(rem_index, (rem, bi))
         else:
             rem, bi = rem_index.pop(pos)
-            b_ids, b_mask, b_rids, b_doms, b_srcs, b_sc, _ = open_bins[bi]
+            b_ids, b_mask, b_rids, b_doms, b_srcs, b_sc = open_bins[bi]
             b_ids.extend(item.body_ids)
             b_ids.append(EOD_ID)
             b_mask.extend(bool(m) for m in item.action_mask)
@@ -426,17 +426,15 @@ def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindo
             b_srcs.append(item.source)
             b_sc.append(item.scored_tokens)
             new_rem = rem - needed
-            open_bins[bi] = (b_ids, b_mask, b_rids, b_doms, b_srcs, b_sc, new_rem)
             if new_rem > 0:
                 insort(rem_index, (new_rem, bi))
 
     windows: list[PackedWindow] = []
-    for b_ids, b_mask, b_rids, b_doms, b_srcs, b_sc, pad_n in open_bins:
+    for b_ids, b_mask, b_rids, b_doms, b_srcs, b_sc in open_bins:
         used = len(b_ids) - 1
-        if pad_n > 0:
-            b_ids.extend([PAD_ID] * pad_n)
-            b_mask.extend([False] * pad_n)
-        scored = sum(b_sc)
+        pad_n = row_len - len(b_ids)
+        b_ids.extend([PAD_ID] * pad_n)
+        b_mask.extend([False] * pad_n)
         windows.append(
             PackedWindow(
                 ids=tuple(b_ids),
@@ -444,7 +442,7 @@ def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindo
                 record_ids=tuple(b_rids),
                 domains=tuple(b_doms),
                 used_positions=used,
-                scored_tokens=scored,
+                scored_tokens=sum(b_sc),
                 sources=tuple(b_srcs),
                 record_scored_tokens=tuple(b_sc),
             )
@@ -491,10 +489,9 @@ def pack_preference_pair(
     for idx in range(r_span[0], r_span[1]):
         r_mask[r_start + idx] = True
     pad_n = row_len - len(ids)
-    if pad_n > 0:
-        ids.extend([PAD_ID] * pad_n)
-        c_mask.extend([False] * pad_n)
-        r_mask.extend([False] * pad_n)
+    ids.extend([PAD_ID] * pad_n)
+    c_mask.extend([False] * pad_n)
+    r_mask.extend([False] * pad_n)
     return PackedPrefSlot(
         pair_id=pair.pair_id,
         source=pair.source,
@@ -601,18 +598,15 @@ def _balance_windows_into_updates(
     rng: random.Random,
 ) -> list[PackedWindow]:
     """Distribute dense and sparse windows evenly across updates, then seed-shuffle update order."""
-    n_win = len(windows)
-    if n_win <= 1:
-        return list(windows)
-    n_updates = n_win // windows_per_update if windows_per_update > 0 else 0
+    n_updates = len(windows) // windows_per_update
     if n_updates <= 1:
         out = list(windows)
         rng.shuffle(out)
         return out
-    ordered = sorted(enumerate(windows), key=lambda item: (-item[1].scored_tokens, item[0]))
+    ordered = sorted(windows, key=lambda win: -win.scored_tokens)
     slots: list[list[PackedWindow]] = [[] for _ in range(n_updates)]
     slot_scores = [0] * n_updates
-    for _, win in ordered[: n_updates * windows_per_update]:
+    for win in ordered[: n_updates * windows_per_update]:
         best_u = min(
             (u for u in range(n_updates) if len(slots[u]) < windows_per_update),
             key=lambda u: (slot_scores[u], len(slots[u]), u),
@@ -624,11 +618,9 @@ def _balance_windows_into_updates(
     update_order = list(range(n_updates))
     rng.shuffle(update_order)
     result: list[PackedWindow] = [w for u in update_order for w in slots[u]]
-    rem_tail = [w for _, w in ordered[n_updates * windows_per_update :]]
-    if rem_tail:
-        rng.shuffle(rem_tail)
-        result.extend(rem_tail)
-    return result
+    rem_tail = ordered[n_updates * windows_per_update :]
+    rng.shuffle(rem_tail)
+    return [*result, *rem_tail]
 
 
 def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
@@ -646,9 +638,8 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
     digest = hashlib.blake2b(f"pack_blocks:{seed}:{b_len}".encode(), digest_size=8).digest()
     rng = random.Random(int.from_bytes(digest, "little"))  # noqa: S311
 
-    win_per_upd = batch_positions // b_len if (batch_positions > 0 and batch_positions % b_len == 0) else 1
-    blk_updates = max(1, balance_block_updates)
-    blk_target_pos = blk_updates * win_per_upd * b_len
+    win_per_upd = batch_positions // b_len if batch_positions % b_len == 0 else 1
+    blk_target_pos = balance_block_updates * win_per_upd * b_len
     total_needed = sum(len(it.body_ids) + 1 for it in items)
     num_blocks = max(1, round(total_needed / float(blk_target_pos)))
 
@@ -686,7 +677,7 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
             packed = _pack_items_bfd(blk_items, b_len)
             pool = [*carry_wins, *packed]
             is_last = order_i == len(block_order) - 1
-            if not is_last and win_per_upd > 1:
+            if not is_last:
                 n_emit = (len(pool) // win_per_upd) * win_per_upd
                 to_emit = pool[:n_emit]
                 carry_wins = pool[n_emit:]
@@ -1047,7 +1038,7 @@ def _derive_wire_assistant_spans_1d(
     """Derive all `(start, end)` assistant spans from a 1-D wire ID tensor using vectorized ops."""
     n = int(row_ids.shape[0])
     h_len = len(asst_hdr)
-    if h_len == 0 or n <= h_len:
+    if n <= h_len:
         return []
     match = torch.ones((n - h_len + 1,), dtype=torch.bool)
     for j, tok_id in enumerate(asst_hdr):
@@ -1066,7 +1057,7 @@ def _derive_wire_assistant_mask_2d(
     row_len = int(ids_t.shape[1])
     out = torch.zeros((n_rows, row_len), dtype=torch.bool)
     h_len = len(asst_hdr)
-    if h_len == 0 or row_len <= h_len:
+    if row_len <= h_len:
         return out
     match = torch.ones((n_rows, row_len - h_len + 1), dtype=torch.bool)
     for j, tok_id in enumerate(asst_hdr):
@@ -1420,6 +1411,17 @@ def _read_pref_rows_checked(
     )
 
 
+def _pref_shard(build_dir: Path, slot_len: int) -> tuple[Path, int, int]:
+    """Locate a non-empty preference shard and return its directory, row length and pair count."""
+    p_dir = build_dir / f"pref_L{slot_len}"
+    row_len = slot_len + 1
+    ids_path = p_dir / "ids.bin"
+    n_pairs = (ids_path.stat().st_size // 2) // row_len if ids_path.is_file() else 0
+    if n_pairs == 0:
+        raise ValueError(f"Empty preference shard at {p_dir}")
+    return p_dir, row_len, n_pairs
+
+
 def read_pref_rows(
     build_dir: Path,
     row_idxs: Sequence[int],
@@ -1427,12 +1429,7 @@ def read_pref_rows(
     slot_len: int = 2048,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Read `(x, y, chosen_mask, rejected_mask)` for exact `row_idxs` via memory-mapped range reads."""
-    p_dir = build_dir / f"pref_L{slot_len}"
-    row_len = slot_len + 1
-    ids_path = p_dir / "ids.bin"
-    n_pairs = (ids_path.stat().st_size // 2) // row_len if ids_path.is_file() else 0
-    if n_pairs == 0:
-        raise ValueError(f"Empty preference shard at {p_dir}")
+    p_dir, row_len, n_pairs = _pref_shard(build_dir, slot_len)
     return _read_pref_rows_checked(p_dir, row_len, n_pairs, row_idxs)
 
 
@@ -1449,12 +1446,7 @@ def read_pref_batch(  # noqa: PLR0913
     """Read `(x, y, chosen_mask, rejected_mask, pair_indices)` via memory-mapped range reads."""
     if not 0 <= rank < world_size:
         raise ValueError(f"rank={rank} outside [0, {world_size})")
-    p_dir = build_dir / f"pref_L{slot_len}"
-    row_len = slot_len + 1
-    ids_path = p_dir / "ids.bin"
-    n_pairs = (ids_path.stat().st_size // 2) // row_len if ids_path.is_file() else 0
-    if n_pairs == 0:
-        raise ValueError(f"Empty preference shard at {p_dir}")
+    p_dir, row_len, n_pairs = _pref_shard(build_dir, slot_len)
     global_start = step * world_size * local_pairs + rank * local_pairs
     if not allow_wrap and global_start + local_pairs > n_pairs:
         raise ValueError(
@@ -1485,26 +1477,11 @@ def _pick_group_bucket(
     return b_len
 
 
-def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
-    manifest: PostTrainManifest,
-    *,
-    total_steps: int,
-    batch_positions: int,
-    world_size: int,
-    max_seq_len: int | None = None,
-    long_fraction: float | None = None,
-    allow_wrap: bool | None = None,
-) -> list[tuple[int, int]]:
-    """Return deterministic per-step `(bucket_len, local_windows_per_step)` covering valid occupied buckets.
-
-    When `allow_wrap` is False (default for non-fixture builds), caps every bucket to its available
-    complete distributed batches and raises `ValueError` if total or long-context quotas exceed capacity.
-    """
-    buckets = manifest.buckets
-    eff_allow_wrap = manifest.is_fixture if allow_wrap is None else allow_wrap
-    occupied = sorted(buckets.keys())
-    if not occupied:
-        raise ValueError("PostTrainManifest contains no occupied SFT buckets")
+def _valid_buckets(
+    manifest: PostTrainManifest, batch_positions: int, world_size: int, max_seq_len: int | None
+) -> list[int]:
+    """List occupied buckets, shortest first, that divide a distributed batch evenly."""
+    occupied = sorted(manifest.buckets)
     valid = [
         b
         for b in occupied
@@ -1515,14 +1492,36 @@ def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             f"No occupied SFT bucket in {occupied} (<= {max_seq_len}) divides "
             + f"batch_positions={batch_positions} across world_size={world_size}"
         )
+    return valid
+
+
+def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    manifest: PostTrainManifest,
+    *,
+    total_steps: int,
+    batch_positions: int,
+    world_size: int,
+    max_seq_len: int | None = None,
+    long_fraction: float | None = None,
+    allow_wrap: bool,
+) -> list[tuple[int, int]]:
+    """Return deterministic per-step `(bucket_len, local_windows_per_step)` covering valid occupied buckets.
+
+    When `allow_wrap` is False, caps every bucket to its available
+    complete distributed batches and raises `ValueError` if total or long-context quotas exceed capacity.
+    """
+    buckets = manifest.buckets
+    if not buckets:
+        raise ValueError("PostTrainManifest contains no occupied SFT buckets")
+    valid = _valid_buckets(manifest, batch_positions, world_size, max_seq_len)
     cap_steps: dict[int, int] | None = None
-    if not eff_allow_wrap:
+    if not allow_wrap:
         cap_steps = {
             b: buckets[b].num_windows // (batch_positions // b) for b in valid
         }
         schedulable = [b for b in valid if cap_steps[b] > 0]
     else:
-        schedulable = list(valid)
+        schedulable = valid
 
     short_b = [b for b in schedulable if b < 4096]
     long_b = [b for b in schedulable if b >= 4096]
@@ -1565,7 +1564,7 @@ def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
         long_w = _group_weights(long_b)
         long_c = [0.0 for _ in long_b]
-        short_w = _group_weights(short_b) if short_b else []
+        short_w = _group_weights(short_b)
         short_c = [0.0 for _ in short_b]
         g_long_credit = 0.0
         g_short_credit = 0.0
@@ -1649,17 +1648,7 @@ def resolve_steps_for_scored_target(  # noqa: PLR0912, PLR0913, PLR0914
     """Resolve exact optimizer steps needed to reach `target_scored_tokens` over complete scheduled batches."""
     if target_scored_tokens <= 0 or batch_positions <= 0 or world_size <= 0:
         raise ValueError("target_scored_tokens, batch_positions, and world_size must be positive")
-    occupied = sorted(manifest.buckets.keys())
-    valid = [
-        b
-        for b in occupied
-        if (max_seq_len is None or b <= max_seq_len) and batch_positions % (world_size * b) == 0
-    ]
-    if not valid:
-        raise ValueError(
-            f"No occupied SFT bucket in {occupied} (<= {max_seq_len}) divides "
-            + f"batch_positions={batch_positions} across world_size={world_size}"
-        )
+    valid = _valid_buckets(manifest, batch_positions, world_size, max_seq_len)
     eff_allow_wrap = manifest.is_fixture if allow_wrap is None else allow_wrap
     metas = load_bucket_metas(build_dir, valid) if meta_by_bucket is None else meta_by_bucket
     win_scored: dict[int, list[int]] = {
@@ -1731,12 +1720,11 @@ def scheduled_prefix_stats(  # noqa: PLR0913, PLR0914
     world_size: int,
     max_seq_len: int | None = None,
     long_fraction: float | None = None,
-    allow_wrap: bool | None = None,
+    allow_wrap: bool,
     meta_by_bucket: Mapping[int, Sequence[dict[str, object]]] | None = None,
     schedule: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, object]:
     """Compute exact realized scored tokens, domain/source shares, and per-update counts for a scheduled prefix."""
-    eff_allow_wrap = manifest.is_fixture if allow_wrap is None else allow_wrap
     sched = (
         plan_bucket_schedule(
             manifest,
@@ -1745,7 +1733,7 @@ def scheduled_prefix_stats(  # noqa: PLR0913, PLR0914
             world_size=world_size,
             max_seq_len=max_seq_len,
             long_fraction=long_fraction,
-            allow_wrap=eff_allow_wrap,
+            allow_wrap=allow_wrap,
         )
         if schedule is None
         else schedule
@@ -1767,7 +1755,7 @@ def scheduled_prefix_stats(  # noqa: PLR0913, PLR0914
         cur = cursors[b_len]
         upd_sc = 0
         for i in range(step_w):
-            m = metas[(cur + i) % n_w] if eff_allow_wrap else metas[cur + i]
+            m = metas[(cur + i) % n_w] if allow_wrap else metas[cur + i]
             w_sc = int(str(m["scored_tokens"]))
             upd_sc += w_sc
             doms = [str(d) for d in cast("list[object]", m["domains"])]

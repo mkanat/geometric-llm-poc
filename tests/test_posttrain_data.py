@@ -64,7 +64,6 @@ from aro.data.posttrain_sources import (
     passes_python_source_review,
     prepare_explicit_think_conversation,
     python_program_sha256,
-    python_test_plan,
     python_test_plan_with_reason,
     python_tests_sha256,
     verify_python_code_tests_batch,
@@ -312,7 +311,6 @@ def test_adapt_math_requires_one_unambiguous_matching_answer() -> None:
     assert adapt_math({"problem": "1+1", "generated_solution": "Final Answer: 5\n\\boxed{12}", "expected_answer": "12"}, counter=mc) is None
     assert adapt_math({"problem": "1+1", "generated_solution": "No answer", "expected_answer": "2"}, counter=mc) is None
     assert adapt_math({"problem": "", "generated_solution": "x", "expected_answer": "1"}, counter=mc) is None
-    assert mc.accepted == 3
     assert mc.reasons == {"answer_mismatch": 7, "missing_fields": 1}
 
 
@@ -347,7 +345,6 @@ def test_adapt_code_requires_a_known_language_and_passing_opencodeinstruct_tests
     assert adapt_code({"problem": "Sum", "solution": "plain text"}, counter=cc) is None
     assert adapt_code({"problem": "x", "solution": "```unknown\nfoo\n```"}, counter=cc) is None
     assert adapt_code({"problem": "", "solution": "x"}, counter=cc) is None
-    assert cc.accepted == 5
     assert cc.reasons == {
         "failed_or_missing_code_tests": 14,
         "non_python_opencodeinstruct": 1,
@@ -420,7 +417,6 @@ def test_adapt_pair_checks_scores_prompts_think_mode_and_length() -> None:
     assert adapt_pair({"bad": 1}, tok=tok_p, counter=pc) is None
     assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}, tok=tok_p, counter=pc) is None
     assert adapt_pair(_pair_row("word " * 100, "ok", "no"), source="orca_dpo", tok=tok_p, max_slot_len=64, counter=pc) is None
-    assert pc.accepted == 2
     assert pc.reasons == {
         "missing_scores": 1,
         "nonfinite_scores": 1,
@@ -679,7 +675,7 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
         "",
         "",
     )
-    sched_long = plan_bucket_schedule(mix_man, total_steps=16, batch_positions=8192, world_size=1, long_fraction=0.125)
+    sched_long = plan_bucket_schedule(mix_man, total_steps=16, batch_positions=8192, world_size=1, long_fraction=0.125, allow_wrap=False)
     assert sum(1 for b_len, _ in sched_long if b_len >= 4096) == 2
 
     # Independent prompt firewall catches changed assistant answer AND cross-stage preference dedup drops duplicates (#23).
@@ -766,7 +762,7 @@ def test_build_and_reader_guards_and_shard_digests(tmp_path: Path) -> None:  # n
     with pytest.raises(ValueError, match="Undersized preference shard"):
         _ = read_pref_batch(out, step=5, rank=0, world_size=1, slot_len=128, allow_wrap=False)
     with pytest.raises(ValueError, match="requires occupied >=4096"):
-        _ = plan_bucket_schedule(man, total_steps=4, batch_positions=256, world_size=1, long_fraction=0.125)
+        _ = plan_bucket_schedule(man, total_steps=4, batch_positions=256, world_size=1, long_fraction=0.125, allow_wrap=False)
     # Round 4 P2-1: multi-turn preference pair (shared user/assistant/user history + 2 distinct final answers) passes verify_build!
     mt_pair = adapt_pair(
         {
@@ -832,9 +828,10 @@ def test_build_and_reader_guards_and_shard_digests(tmp_path: Path) -> None:  # n
             total_steps=1,
             batch_positions=128,
             world_size=1,
+            allow_wrap=False,
         )
     with pytest.raises(ValueError, match="No occupied SFT bucket"):
-        _ = plan_bucket_schedule(man_np, total_steps=1, batch_positions=100, world_size=1)
+        _ = plan_bucket_schedule(man_np, total_steps=1, batch_positions=100, world_size=1, allow_wrap=False)
 
 
 def test_verify_build_rejects_rehashed_semantic_corruption(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
@@ -1835,7 +1832,6 @@ def test_adapt_hotpotqa_cites_supporting_documents() -> None:
         )
         is None
     )
-    assert hq_c.accepted == 1
     assert hq_c.reasons == {
         "missing_supporting_fact_in_context": 2,
         "missing_fields": 1,
@@ -1914,7 +1910,6 @@ def test_adapt_codefeedback_rejects_overlap_and_mismatched_fences() -> None:
         )
         is None
     )
-    assert cf_c.accepted == 2
     assert cf_c.reasons == {
         "overlapping_magicoder_resource": 2,
         "missing_or_mismatched_code_fence": 2,
@@ -4076,7 +4071,7 @@ def _prompt_example(inputs: str, outputs: str) -> str:
 
 
 def _test_program(body: str, prompt: str, tests: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
-    plan = python_test_plan(_function_reply(body, prompt), tests)
+    plan = python_test_plan_with_reason(_function_reply(body, prompt), tests)[0]
     assert plan is not None
     code, examples = plan
     return code, (*tests, *examples)
@@ -4152,23 +4147,23 @@ def test_code_tests_use_fixed_dates_instead_of_reading_the_clock() -> None:
     fixed = _function_reply("from datetime import date\ndef age(d): return (date(2024, 2, 1) - d).days")
     live = _function_reply("from datetime import date\ndef age(d): return (date.today() - d).days")
     cases = ("assert age(date(2024, 1, 31)) == 1", "assert age(date(2024, 1, 30)) == 2")
-    assert python_test_plan(fixed, cases) is not None
-    assert python_test_plan(live, cases) is None
-    assert python_test_plan(fixed, (*cases, "assert age(date.today()) == 0")) is None
+    assert python_test_plan_with_reason(fixed, cases)[0] is not None
+    assert python_test_plan_with_reason(live, cases)[0] is None
+    assert python_test_plan_with_reason(fixed, (*cases, "assert age(date.today()) == 0"))[0] is None
 
 
 def test_imported_python_cannot_draw_fresh_randomness_during_admission() -> None:
     cases = ("assert choose([1, 2]) in (1, 2)", "assert choose([3, 4]) in (3, 4)")
     seeded = _function_reply("import random\ndef choose(xs): return random.choice(xs)")
-    assert python_test_plan(seeded, cases) is not None
+    assert python_test_plan_with_reason(seeded, cases)[0] is not None
     for program in (
         "import secrets\ndef choose(xs): return secrets.choice(xs)",
         "from secrets import choice\ndef choose(xs): return choice(xs)",
         "import random\ndef choose(xs): return random.SystemRandom().choice(xs)",
         "import random\ndef choose(xs): return random.Random().choice(xs)",
     ):
-        assert python_test_plan(_function_reply(program), cases) is None
-    assert python_test_plan(seeded, ("import secrets", *cases, "assert secrets.randbelow(2) == 0")) is None
+        assert python_test_plan_with_reason(_function_reply(program), cases)[0] is None
+    assert python_test_plan_with_reason(seeded, ("import secrets", *cases, "assert secrets.randbelow(2) == 0"))[0] is None
 
 
 def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
@@ -4186,9 +4181,9 @@ def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
         ("f = lambda x: True", "assert f(1)", "assert f(2)"),
         ("from math import floor as f", "assert f(1)", "assert f(2)"),
     ):
-        assert python_test_plan(conv, cases) is None
+        assert python_test_plan_with_reason(conv, cases)[0] is None
     for cases in (("assert f(1) == 1", "assert f(2) == 2"), ("assert f(1)", "assert not f(0)")):
-        assert python_test_plan(conv, cases) is not None
+        assert python_test_plan_with_reason(conv, cases)[0] is not None
 
 
 _GOOD_RATINGS = {
@@ -5524,7 +5519,6 @@ def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
                 },
                 counter=ctr,
                 elementary_only=True,
-                require_known_source=True,
             )
             is None
         )
@@ -5545,7 +5539,6 @@ def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
                     "problem_source": "augmented_gsm8k",
                 },
                 elementary_only=True,
-                require_known_source=True,
             )
             is not None
         )
@@ -5564,7 +5557,6 @@ def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
             "problem_source": "augmented_gsm8k",
         },
         elementary_only=True,
-        require_known_source=True,
     )
     assert norm_conv is not None
     assert norm_conv.turns[-1].content.endswith("purchase 68 tulips in total.\n\\boxed{68}")
@@ -5589,7 +5581,6 @@ def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
                 },
                 counter=ctr,
                 elementary_only=True,
-                require_known_source=True,
             )
             is None
         )
@@ -5617,7 +5608,6 @@ def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
                     "problem_source": "augmented_gsm8k",
                 },
                 elementary_only=True,
-                require_known_source=True,
             )
             is not None
         )
@@ -5640,7 +5630,6 @@ def test_adapt_math_requires_two_to_eight_steps_and_a_known_source() -> None:
                 },
                 counter=ctr,
                 elementary_only=True,
-                require_known_source=True,
             )
             is None
         )
@@ -5656,12 +5645,11 @@ def test_adapt_math_requires_two_to_eight_steps_and_a_known_source() -> None:
                 "problem_source": "augmented_gsm8k",
             },
             elementary_only=True,
-            require_known_source=True,
         )
         is not None
     )
 
-    # 3. `require_known_source=True` rejects unknown/other ancestry as well as raw benchmark sources.
+    # 3. `elementary_only=True` rejects unknown/other ancestry as well as raw benchmark sources.
     ctr_unk = QuarantineCounter()
     assert (
         adapt_math(
@@ -5673,7 +5661,6 @@ def test_adapt_math_requires_two_to_eight_steps_and_a_known_source() -> None:
             },
             counter=ctr_unk,
             elementary_only=True,
-            require_known_source=True,
         )
         is None
     )
@@ -6103,8 +6090,8 @@ def test_custom_loader_does_not_authorize_local_python_execution() -> None:
 def test_null_returns_alone_do_not_verify_effects() -> None:
     conv = _function_reply("def lookup(key):\n    return {'a': 1}.get(key)\n")
     missed = "assert lookup('bad') is None"
-    assert python_test_plan(conv, (missed, "assert lookup('missing') is None")) is None
-    assert python_test_plan(conv, (missed, "assert lookup('a') == 1")) is not None
+    assert python_test_plan_with_reason(conv, (missed, "assert lookup('missing') is None"))[0] is None
+    assert python_test_plan_with_reason(conv, (missed, "assert lookup('a') == 1"))[0] is not None
 
 
 def test_python_test_plan_preserves_filesystem_and_stdlib_candidates() -> None:
@@ -6123,7 +6110,7 @@ def test_python_test_plan_preserves_filesystem_and_stdlib_candidates() -> None:
             ("assert cap(1) == 1", "assert cap(5) == 5"),
         ),
     ):
-        plan = python_test_plan(_function_reply(code), tests)
+        plan = python_test_plan_with_reason(_function_reply(code), tests)[0]
         assert plan is not None
         assert verify_python_code_tests_batch([(plan[0], list(tests))], timeout_s=10.0) == [True]
 
@@ -6221,7 +6208,6 @@ def test_oversized_literal_expansion_screen_and_granular_exit_reasons() -> None:
     )
     assert plan_big is None
     assert reject_big == "python_oversized_literal_expansion"
-    assert python_test_plan(conv_big, ('assert f(["a"]) == 1', 'assert f(["a" * 100] * 100000) == 100000')) is None
 
     # Detailed batch verifier separates pass, test_fail, sandbox_blocked, work_budget, memory_limit, and wall_timeout.
     batch = [

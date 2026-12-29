@@ -109,7 +109,7 @@ def _adapt(entry: Entry, raw: dict[str, object]) -> wire.ChatConversation:
             else adapted[0]
         )
     elif source == "openmathinstruct2":
-        value = sources.adapt_math(raw, elementary_only=True, require_known_source=True)
+        value = sources.adapt_math(raw, elementary_only=True)
     elif source == "hotpotqa":
         value = sources.adapt_hotpotqa(raw)
     elif source == "synth_apigen":

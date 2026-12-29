@@ -349,6 +349,7 @@ class ModalVolumeProbe:  # pragma: no cover - live Modal CPU volume probe
             dropped_firewall=0,
             dropped_overlength=0,
             pref_pairs=int(str(res["pref_pairs"])),
+            pref_source_counts=cast("dict[str, int]", res["pref_source_counts"]),
             pref_slot_len=int(str(res["pref_slot_len"])),
             pref_ids_sha256="",
             pref_chosen_mask_sha256="",
@@ -449,6 +450,12 @@ def build_stage_worker_payload(  # noqa: PLR0913
     if stage in {"sft", "calibrate"}:
         base["sft_execution"] = sft_execution_policy(plan.sft_fp8)
         base["sft_probe_sha256"] = plan.sft_probe_sha256
+    if stage in {"pref", "calibrate"}:
+        base["compact_simpo"] = plan.compact_simpo
+        if plan.compact_simpo:
+            base["sft_fp8"] = plan.sft_fp8
+            base["sft_execution"] = sft_execution_policy(plan.sft_fp8)
+            base["sft_probe_sha256"] = plan.sft_probe_sha256
     if stage == "sft":
         base.update(
             {
@@ -472,7 +479,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "calibrate_for": plan.calibrate_for,
                 "batch_positions": plan.sft_batch_positions,
                 "sft_fp8": plan.sft_fp8,
-                "peak_lr": plan.sft_lr,
+                "peak_lr": plan.pref_lr if plan.calibrate_for == "pref" else plan.sft_lr,
                 "emb_lr_scale": plan.emb_lr_scale,
                 "radial_lr_scale": plan.radial_lr_scale,
                 "res_alpha_lr_scale": plan.res_alpha_lr_scale,
@@ -2821,6 +2828,7 @@ def _inspect_release_dir(
         "exclusion_sha256": manifest.exclusion_sha256,
         "exclusion_cases_per_domain": manifest.exclusion_cases_per_domain,
         "pref_pairs": manifest.pref_pairs,
+        "pref_source_counts": manifest.pref_source_counts,
         "pref_slot_len": manifest.pref_slot_len,
         "buckets": {
             str(b_len): {

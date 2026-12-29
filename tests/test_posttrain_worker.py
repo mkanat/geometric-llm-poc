@@ -20,7 +20,12 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from aro.data.chat_format import IM_END_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID
+from aro.data.chat_format import (
+    IM_END_ID,
+    PAD_ID,
+    TOOL_CALL_CLOSE_ID,
+    TOOL_CALL_OPEN_ID,
+)
 from aro.data.posttrain_preferences import preference_panel
 from aro.data.scaling_corpus import sha256_file, token_id_byte_table
 from aro.inference import ActionBatch, StaticInferenceSession
@@ -40,7 +45,7 @@ if TYPE_CHECKING:
     from aro.data.posttrain_sources import PreferencePair
     from aro.data.posttrain_tasks import Task, ToolWorldState
     from aro.train.posttrain_config import PostTrainDataConfig
-    from aro.train.posttrain_eval import EvalCase, EvalPanel
+    from aro.train.posttrain_eval import EvalPanel
     from aro.train.posttrain_losses import LossTerms
 
 _BASIC_TEXT = "Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"
@@ -497,12 +502,34 @@ def test_worker_requires_a_release_with_the_tested_code_config(
         )
 
 
-@pytest.mark.parametrize("saturated", [True, False])
-def test_preference_parent_screening_rejects_only_a_saturated_parent(
-    chain: _Chain, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, saturated: bool
-) -> None:
+def test_compact_simpo_only_removes_padding() -> None:
     from aro.train import posttrain_worker  # noqa: PLC0415
-    from aro.train.posttrain_eval import EvalCaseResult  # noqa: PLC0415
+
+    compact = posttrain_worker._compact_simpo_batches  # pyright: ignore[reportPrivateUsage]
+    wire = torch.full((32, 2049), PAD_ID, dtype=torch.long)
+    wire[:, :365] = torch.arange(365)
+    wire[30:, 365:1750] = 8
+    cm = torch.zeros((32, 2048), dtype=torch.bool)
+    rm = torch.zeros_like(cm)
+    cm[:, 50:70] = rm[:, 320:360] = rm[30:, 1575:1710] = True
+    batch = wire[:, :-1], wire[:, 1:], cm, rm, tuple(range(32))
+    parts = compact(batch)
+    assert [tuple(part[0].shape) for part in parts] == [(30, 384), (2, 2048)]
+    assert [i for part in parts for i in part[-1]] == list(range(32))
+    for original, slices in ((batch[0], [p[0] for p in parts]), (batch[1], [p[1] for p in parts])):
+        tokens = torch.cat([t[p[2] | p[3]] for t, p in zip(slices, parts, strict=True)])
+        assert torch.equal(tokens, original[cm | rm])
+    with pytest.raises(ValueError, match="32 targeted pairs"):
+        _ = compact((*batch[:4], (0,)))
+    for tensor in (wire, cm, rm):
+        tensor[(29, 400)] = 1
+        with pytest.raises(ValueError, match="truncate"):
+            _ = compact(batch)
+        tensor[(29, 400)] = PAD_ID if tensor is wire else 0
+
+
+def test_preference_training_checks_frozen_prompt_and_branches(chain: _Chain) -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
 
     frozen = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
         chain.root / _BUILD_REL, manifest=chain.manifest, expected_seed=42, min_cases_per_domain=8,
@@ -514,31 +541,6 @@ def test_preference_parent_screening_rejects_only_a_saturated_parent(
         c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, rows, exclusions=frozen)
     )
     assert len(expected) == 8
-    failing = None if saturated else expected[3]
-
-    def _score(_model: AROLanguageModel, case: EvalCase, _dev: torch.device) -> EvalCaseResult:
-        passed = case.case_id != failing
-        return EvalCaseResult(
-            case.case_id, case.group_id, case.domain, passed=passed, score=float(passed), valid_stop=True, output_tokens=1
-        )
-
-    monkeypatch.setattr(posttrain_worker, "score_preference_case", _score)
-
-    def screen() -> None:
-        posttrain_worker._screen_preference_parent(  # pyright: ignore[reportPrivateUsage]
-            chain.parent, chain.tok, seed=42, count=8, exclusions=frozen, parent_sha=chain.parent_sha,
-            attempt_dir=tmp_path, ctx=DistributedContext(), dev=torch.device("cpu"),
-        )
-
-    if saturated:
-        with pytest.raises(ValueError, match="saturated"):
-            screen()
-    else:
-        screen()
-    receipt = cast("dict[str, object]", json.loads((tmp_path / "preference_parent.json").read_text()))
-    assert (receipt["passed"], receipt["eligible"]) == (8 if saturated else 7, 8)
-    assert receipt["parent_sha256"] == chain.parent_sha
-    assert [r["case_id"] for r in cast("list[dict[str, str]]", receipt["cases"])] == expected
 
 
 def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915

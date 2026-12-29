@@ -79,4 +79,14 @@ Use [the preference review walkthrough](../../src/aro/POST_TRAINING.md#preferenc
 
 The portable review at `post-training-skills` revision `4552c29` can check revised pairs against earlier outputs. Use `--proposal` with each verified plan. This keeps the original training history, checkpoint results and dev split intact. Compare the same task labels and inspect failures by family under both grading methods. On a worker integration test the review read both checkpoints and their raw answers directly from `dev_preference/`. Reusing the baseline cache produced byte-identical exports.
 
-Ranking remains the predeclared primary measure. A missing paired generation, invalid success or regression over two percentage points in the protected generation domain blocks promotion. Report uncertainty and regressions by family even if overall ranking improves. Treat these panels as development diagnostics. Reserve locked confirmation for a separately authorized evaluation.
+## V5 decision rule fixed before training on 29 December
+
+The earlier ranking gate could accept a change from 93 to 94 ranking wins while correct generations fell from 41 to 39. The blind review found that V5 failed to generate correct answers on 54 of its 93 ranking wins. It stopped at the first line of all 11 two-line copies. The v2 training mix already covers both repetition and omission, so retain the reviewed pairs and objective.
+
+The primary metric is now **correct, validly stopped generation**. Compare V5 and steps 32 and 64 on the same 128 development prompts with the same strict scorer and decoding settings. Keep an exploratory candidate only if all the following hold.
+
+- Require at least two percentage points of net improvement, or three additional correct answers out of 128. The gain must stay positive after removing the single family with the largest net gain.
+- Preserve the existing protections against a loss above two points on any domain including ranking, above one point on public retention macro, or above 2% relative on raw BPB. Apply the two-point limit to valid stops on preference generations as well.
+- Count gains and losses on the same prompts. Report 95% intervals from resampling matched prompts and from resampling entire task families. A development result is exploratory even with positive lower bounds.
+
+Among qualifying checkpoints compare the one with more correct generations to V5 on the public benchmarks. Break a tie in favor of the earlier step. If neither qualifies, keep V5. An improvement concentrated in one template or ranking alone cannot justify replacement. Keep locked confirmation separate and require positive lower bounds by prompt and family before a confirmed claim.

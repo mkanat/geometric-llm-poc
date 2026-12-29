@@ -75,6 +75,7 @@ from tools.modal_build_posttrain import (
     build_frozen_eval_exclusions,
     build_posttrain_release,
     passes_v5_firewall_and_holdout,
+    validate_production_release,
 )
 from tools.modal_posttrain import (
     LocalVolumeProbe,
@@ -3703,6 +3704,22 @@ def test_reference_checkpoint_is_sent_only_to_sft_evals() -> None:
         assert pref_ev["reference_checkpoint"] is None
         assert pref_ev["reference_sha256"] is None
         assert pref_ev["require_reference_report"] is False
+
+
+def test_preference_only_release(tmp_path: Path) -> None:
+    cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH.with_name("data_pref.json"))
+    probe = _StubReleaseProbe(tmp_path, pref_pairs=2048, pref_source_counts=TARGETED_SOURCE_COUNTS)
+    inspection = probe.inspect_release("posttrain/data/pt_cd2_v4")
+    assert inspection is not None
+    full = inspection.manifest
+    pairs = replace(full, buckets={}, domain_scored_tokens={}, unique_groups=0)
+    assert validate_production_release(pairs, data_cfg=cfg) is None
+    with pytest.raises(ValueError, match="Unexpected SFT"):
+        _ = validate_production_release(full, data_cfg=cfg)
+    with pytest.raises(ValueError, match="complete targeted"):
+        _ = validate_production_release(replace(pairs, pref_source_counts={}), data_cfg=cfg)
+    with pytest.raises(ValueError, match="occupied required SFT"):
+        _ = validate_production_release(pairs, data_cfg=load_data_config(DEFAULT_DATA_CONFIG_PATH))
 
 
 def test_preference_width_admission(tmp_path: Path) -> None:

@@ -343,7 +343,14 @@ def test_simpo_readout_matches_dense_values_loss_and_gradients() -> None:
     cm = torch.tensor([[0, 1, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.bool)
     rm = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 0, 0], [0, 0, 0, 0, 1, 1, 1, 1, 0]], dtype=torch.bool)
     dense = m.forward_action_log_probs(x, y, None, chunk_size=4)
-    sparse = preference_log_probs(m, x, y, cm, rm, mode="simpo", chunk_size=4)
+    # Remove trailing padding and split the batch without changing the pair objective.
+    parts = [
+        preference_log_probs(
+            m, x[i:i + 1, :w], y[i:i + 1, :w], cm[i:i + 1, :w], rm[i:i + 1, :w], mode="simpo", chunk_size=4,
+        )
+        for i, w in enumerate((7, 8))
+    ]
+    sparse = torch.cat([torch.nn.functional.pad(p, (0, x.size(1) - p.size(1))) for p in parts])
     torch.testing.assert_close(sparse, dense.masked_fill(~(cm | rm), 0))
 
     def objective(lp: torch.Tensor) -> torch.Tensor:
@@ -1222,6 +1229,47 @@ def _tiny_probe_model(seed: int = 19) -> AROLanguageModel:
     model = _tiny_model(seed)
     model.cfg = replace(model.cfg, readout_gap_version=2)
     return model
+
+
+def test_preference_probes_and_restart_preserve_updates(tmp_path: Path) -> None:
+    from aro.train.posttrain_observability import validate_sft_boundary  # noqa: PLC0415
+
+    cfg = StageRunConfig(
+        stage="pref", total_steps=4, peak_lr=3e-6, tokenizer_sha256="tok", save_every=2,
+        pair_cfg=PairLossConfig(mode="simpo"), execution_policy="test",
+    )
+
+    def batch(step: int) -> list[object]:
+        ids = torch.tensor([[0, 4 + step, 9, 2, 0, 4 + step, 10, 11, 2, 0]]).repeat(32, 1)
+        chosen = torch.zeros_like(ids[:, :-1], dtype=torch.bool)
+        rejected = torch.zeros_like(chosen)
+        chosen[:, 1:3] = True
+        rejected[:, 5:8] = True
+        return [
+            (ids[s, :-1], ids[s, 1:], chosen[s], rejected[s], tuple(range(32))[s])
+            for s in (slice(0, 30), slice(30, 32))
+        ]
+
+    expected = _tiny_probe_model()
+    plain = run_stage(expected, cfg, DistributedContext(), batch, attempt_dir=tmp_path / "plain")
+    first = run_stage(
+        _tiny_probe_model(), replace(cfg, segment_end_step=2), DistributedContext(), batch,
+        attempt_dir=tmp_path / "start", probe_panel=_PANEL,
+    )
+    assert first.last_boundary_path
+    restored = _tiny_probe_model()
+    tail = run_stage(
+        restored, cfg, DistributedContext(), batch, attempt_dir=tmp_path / "finish",
+        resume_from=Path(first.last_boundary_path), probe_panel=_PANEL,
+    )
+    assert plain.losses == first.losses + tail.losses
+    for a, b in zip(restored.parameters(), expected.parameters(), strict=True):
+        assert torch.equal(a, b)
+    assert tail.last_boundary_path
+    log = validate_sft_boundary(Path(tail.last_boundary_path), preference=True, final=True)
+    counts = cast("dict[str, float]", log["cumulative"])
+    assert (counts["pairs"], counts["chosen_tokens"], counts["rejected_tokens"]) == (128, 256, 384)
+    assert (counts["positions"], counts["tokens"]) == (1152, 640)
 
 
 def test_domain_counts_respect_shift_and_each_record_end() -> None:

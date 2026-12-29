@@ -52,7 +52,7 @@ type StageName = Literal["long_extension", "sft", "pref", "rl"]
 PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
     "long_extension": "grounding",
     "sft": "sft_core",
-    "pref": "preference",
+    "pref": "preference_generation",
     "rl": "macro_verified",
 }
 SFT_CORE_CELLS: tuple[str, ...] = (
@@ -71,6 +71,7 @@ VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = (
 )
 MAX_PUBLIC_MACRO_REGRESSION = 0.01
 MAX_PROTECTED_DOMAIN_REGRESSION = 0.02
+MIN_PREFERENCE_GAIN = 0.02
 MAX_RAW_BPB_REL_RISE = 0.02
 SFT_MIN_VALID_STOP_RATE = 0.95
 SFT_MIN_PASS_RATE_BY_DOMAIN: dict[EvalDomain, float] = {
@@ -242,6 +243,15 @@ class PairedDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class PreferenceChange:
+    """Paired correctness changes and uncertainty when resampling task families."""
+
+    by_family: dict[str, dict[str, int]]
+    clustered_delta: PairedDelta
+    net_without_best_family: int
+
+
+@dataclass(frozen=True, slots=True)
 class PromotionReport:
     """Structured promotion decision comparing `child` against `parent`."""
 
@@ -255,6 +265,7 @@ class PromotionReport:
     confirmed_claim: bool
     reasons: tuple[str, ...]
     reference_primary_delta: PairedDelta | None = None
+    preference_change: PreferenceChange | None = None
 
 
 def is_tools_chain_ok(case: EvalCaseResult) -> bool:
@@ -1028,12 +1039,68 @@ def _check_preference_generations(report: StageEvalReport, reasons: list[str]) -
         reasons.append("preference promotion requires a generation for every ranked prompt")
 
 
+def _preference_change(  # noqa: PLR0913
+    parent: StageEvalReport,
+    child: StageEvalReport,
+    families: Mapping[str, str] | None,
+    reasons: list[str],
+    *,
+    n_resamples: int,
+    seed: int,
+) -> PreferenceChange | None:
+    """Count gains and losses on matched prompts. Keep task families intact in the second bootstrap."""
+    _check_preference_generations(parent, reasons)
+    _check_preference_generations(child, reasons)
+    if reasons:
+        return None
+    prior = {c.case_id: c for c in parent.cases}
+    after = {c.case_id: c for c in child.cases}
+    before_by_family: dict[str, list[float]] = {}
+    after_by_family: dict[str, list[float]] = {}
+    counts: dict[str, dict[str, int]] = {}
+    for c in child.cases:
+        if c.domain != "preference_generation":
+            continue
+        family = families.get(c.case_id) if families else None
+        if not family or not families or family != families.get(c.group_id):
+            reasons.append("preference promotion requires matched task families for all ranked and generated answers")
+            return None
+        p = prior[c.case_id]
+        before_by_family.setdefault(family, []).append(float(p.passed))
+        after_by_family.setdefault(family, []).append(float(c.passed))
+        row = counts.setdefault(family, {})
+        for name, value in (
+            ("eligible", True), ("parent", p.passed), ("child", c.passed),
+            ("gains", c.passed and not p.passed), ("losses", p.passed and not c.passed),
+            ("ranking_gains", after[c.group_id].passed and not prior[c.group_id].passed),
+            ("ranking_losses", prior[c.group_id].passed and not after[c.group_id].passed),
+        ):
+            row[name] = row.get(name, 0) + int(value)
+    clustered = _bootstrap_group_arrays(
+        _to_group_arrays(before_by_family, after_by_family),
+        metric="preference_generation", n_resamples=n_resamples, seed=seed,
+    )
+    nets = [row["gains"] - row["losses"] for row in counts.values()]
+    remaining = sum(nets) - max(nets)
+    if 0 < clustered.delta < MIN_PREFERENCE_GAIN - 1e-12:
+        reasons.append("preference generation gain is below two percentage points")
+    if clustered.delta > 0 and remaining <= 0:
+        reasons.append("preference generation gain disappears without the strongest task family")
+    if child.panel_kind == "locked" and clustered.ci95_low <= 0:
+        reasons.append("locked preference generation family bootstrap lower bound is not positive")
+    cell = "preference_generation"
+    if parent.domains[cell].valid_stop_rate - child.domains[cell].valid_stop_rate > MAX_PROTECTED_DOMAIN_REGRESSION + 1e-12:
+        reasons.append("preference generation valid stops regressed by more than two percentage points")
+    return PreferenceChange(counts, clustered, remaining)
+
+
 def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     stage: StageName,
     parent: StageEvalReport,
     child: StageEvalReport,
     *,
     reference_report: StageEvalReport | None = None,
+    preference_families: Mapping[str, str] | None = None,
     require_reference: bool,
     n_resamples: int = 10_000,
     seed: int = 42,
@@ -1060,9 +1127,11 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     reasons: list[str] = []
     if parent.truncated_by_deadline or child.truncated_by_deadline:
         reasons.append("evaluation truncated by wall-clock deadline")
+    preference_change = None
     if stage == "pref":
-        _check_preference_generations(parent, reasons)
-        _check_preference_generations(child, reasons)
+        preference_change = _preference_change(
+            parent, child, preference_families, reasons, n_resamples=n_resamples, seed=seed,
+        )
     if child.panel_kind == "locked":
         if parent.raw_scored_targets < 131_072:
             reasons.append(f"locked parent raw_scored_targets {parent.raw_scored_targets} < required 131072")
@@ -1177,4 +1246,5 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         confirmed_claim=confirmed_claim,
         reasons=tuple(reasons),
         reference_primary_delta=ref_primary_delta,
+        preference_change=preference_change,
     )

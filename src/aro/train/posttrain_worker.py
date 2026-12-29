@@ -34,6 +34,7 @@ from aro.data.benchmark_registry import (
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
+    PAD_ID,
     ChatTurn,
     encode_literal,
     parse_assistant_turn_ids,
@@ -109,6 +110,7 @@ from aro.train.posttrain_config import (
     EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
+    TARGETED_SIMPO_BATCHES,
     calibration_probes_for_mode,
     eval_baseline_cache_index_relpath,
     gpu_hourly_rate_usd,
@@ -126,7 +128,6 @@ from aro.train.posttrain_eval import (
     evaluate_stage,
     is_tools_chain_ok,
     promotion_report,
-    score_preference_case,
     summarize_cases,
     validate_eval_roster,
 )
@@ -171,6 +172,7 @@ from aro.train.posttrain_runner import (
     build_reference_score_cache,
     max_replay_ratio_error,
     preference_log_probs,
+    preference_loss_terms,
     run_stage,
     step_update,
     train_online,
@@ -534,8 +536,9 @@ def _posttrain_compile_scope(  # noqa: PLR0913
     use_compile = dev.type == "cuda"
     mode = str(payload.get("sft_fp8", "off"))
     fp8 = mode == "safe"
-    policy = sft_execution_policy(mode) if stage == "sft" else ""
-    if stage == "sft":
+    checked = stage == "sft" or (stage == "pref" and payload.get("compact_simpo") is True)
+    policy = sft_execution_policy(mode) if checked else ""
+    if checked:
         if payload.get("sft_execution", policy) != policy:
             raise ValueError("SFT execution policy does not match this worker")
         model.cfg = replace(model.cfg, readout_gap_version=2)
@@ -543,7 +546,7 @@ def _posttrain_compile_scope(  # noqa: PLR0913
     uniq_lens = sorted(set(bucket_lens))
     max_len = max(uniq_lens, default=model.cfg.max_seq_len)
     mb_tokens = microbatch_budget(max_len)
-    workload = f"{stage}_{policy}" if stage == "sft" else stage
+    workload = f"{stage}_{policy}" if checked else stage
     if stage == "sft" and payload.get("campaign_attempt"):
         workload += "_" + str(payload["approval_sha256"])
     tag = posttrain_compile_workload_tag(
@@ -565,7 +568,7 @@ def _posttrain_compile_scope(  # noqa: PLR0913
             for b_len in uniq_lens:
                 prewarm_static_geometry_cache(b_len, dev, model.token_emb.dtype)
             model.compile_backbone_layers()
-            if stage == "sft":
+            if checked:
                 check_sft_execution(model, policy)
         yield
 
@@ -787,12 +790,35 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
     return out
 
 
+type PreferenceBatch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...]]
+
+
+def _compact_simpo_batches(batch: PreferenceBatch) -> list[PreferenceBatch]:
+    """Keep causal prefixes, labels, positions, and pair order. Only trailing PAD can be omitted."""
+    px, py, chosen, rejected, indices = batch
+    if px.shape != (32, 2048) or len(indices) != 32 or any(t.shape != px.shape for t in (py, chosen, rejected)):
+        raise ValueError("Expected 32 targeted pairs in 2048-position slots")
+    offset = 0
+    batches: list[PreferenceBatch] = []
+    for count, width in TARGETED_SIMPO_BATCHES:
+        rows = slice(offset, offset + count)
+        if (chosen[rows, width:] | rejected[rows, width:] | (py[rows, width:] != PAD_ID)).any().item():
+            raise ValueError("Targeted SimPO batch would truncate a non-padding token or scored label")
+        batches.append((
+            px[rows, :width].contiguous(), py[rows, :width].contiguous(),
+            chosen[rows, :width].contiguous(), rejected[rows, :width].contiguous(), indices[rows],
+        ))
+        offset += count
+    return batches
+
+
 def _run_pref_stage(  # noqa: PLR0913
     model: AROLanguageModel,
     payload: dict[str, object],
     ctx: DistributedContext,
     *,
     build_dir: Path,
+    tok_path: Path | None,
     manifest: PostTrainManifest,
     manifest_sha256: str,
     parent_sha256: str,
@@ -816,6 +842,9 @@ def _run_pref_stage(  # noqa: PLR0913
     local_pairs = batch_pairs // ctx.world_size
     micro_pairs = microbatch_rows(manifest.pref_slot_len, local_pairs, dev)
     pref_mode = cast("PrefLossMode", str(payload.get("pref_mode", "simpo")))
+    compact = payload.get("compact_simpo") is True
+    if compact and (pref_mode != "simpo" or ctx.world_size != 1 or local_pairs != 32):
+        raise ValueError("Compact batches require single-rank SimPO with 32 pairs")
     chunk_size = _default_chunk_size(dev)
     allow_wrap = bool(payload.get("allow_fixture"))
 
@@ -831,6 +860,8 @@ def _run_pref_stage(  # noqa: PLR0913
             local_pairs=local_pairs,
             allow_wrap=allow_wrap,
         )
+        if compact:
+            return list(_compact_simpo_batches((px, py, cm, rm, wrapped_idxs)))
         mbs: list[object] = []
         for off in range(0, local_pairs, micro_pairs):
             end = min(local_pairs, off + micro_pairs)
@@ -839,6 +870,7 @@ def _run_pref_stage(  # noqa: PLR0913
 
     run_cfg = StageRunConfig(
         stage="pref",
+        execution_policy=sft_execution_policy(str(payload.get("sft_fp8", "off"))) if compact else "",
         total_steps=total_steps,
         segment_end_step=seg_end,
         peak_lr=float(str(payload["peak_lr"])),
@@ -861,7 +893,7 @@ def _run_pref_stage(  # noqa: PLR0913
     with _posttrain_compile_scope(
         model,
         stage="pref",
-        bucket_lens=(manifest.pref_slot_len,),
+        bucket_lens=tuple(w for _, w in TARGETED_SIMPO_BATCHES) if compact else (manifest.pref_slot_len,),
         dev=dev,
         payload=payload,
         output_root=output_root,
@@ -890,8 +922,13 @@ def _run_pref_stage(  # noqa: PLR0913
             resume_from=resume_from,
             ref_cache=ref_cache,
             runs_root=output_root,
+            probe_panel=_verified_probe_panel(tok_path, tokenizer_sha256, payload.get("sft_probe_sha256")) if compact else None,
         )
-    return asdict(res)
+    report = asdict(res)
+    if compact:
+        report["microbatches"] = TARGETED_SIMPO_BATCHES
+        report["execution"] = run_cfg.execution_policy
+    return report
 
 
 def _load_build_exclusions(
@@ -1742,6 +1779,42 @@ def _run_rl_calibration_probe(  # noqa: PLR0913
             torch.cuda.empty_cache()
 
 
+def _time_preference_steps(  # noqa: PLR0913
+    model: AROLanguageModel, batches: Sequence[PreferenceBatch], ctx: DistributedContext, *,
+    mode: str, timed_iters: int, lr: float, chunk_size: int,
+) -> float:
+    """Exclude cold compilation. Include the optimizer and reduction for disposable SimPO updates."""
+    dev = module_device(model)
+    opt = build_posttrain_optimizer(model, lr=lr)
+    reducer = CoalescedGradAllReducer([p for p in model.parameters() if p.requires_grad], dev)
+
+    def _terms(mb: object) -> LossTerms:
+        return preference_loss_terms(model, mb, pair_cfg=PairLossConfig(mode="simpo"), chunk_size=chunk_size)
+
+    def _update() -> None:
+        if mode == "simpo":
+            step = step_update(model, opt, reducer, ctx, batches, _terms)
+            if not step.stepped:
+                raise ValueError("SimPO calibration update failed")
+        else:
+            # DPO needs a reference cache for its objective. Measure the dense scoring path alone.
+            model.zero_grad(set_to_none=True)
+            for x, y, cm, rm, _ in batches:
+                lp = preference_log_probs(model, x.to(dev), y.to(dev), cm.to(dev), rm.to(dev), mode=mode, chunk_size=chunk_size)
+                mask = (cm | rm).to(device=dev, dtype=lp.dtype)
+                backward_loss(-(lp * mask).sum() / mask.sum())
+
+    _update()
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    start = time.perf_counter()
+    for _ in range(timed_iters):
+        _update()
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    return max(1e-6, allreduce_max_float(time.perf_counter() - start, dev, ctx))
+
+
 def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     payload: dict[str, object],
@@ -1888,46 +1961,23 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             pref_probe_model = copy.deepcopy(model)
             _ = pref_probe_model.train()
             avail_pairs = max(1, manifest.pref_pairs // ctx.world_size)
-            cal_local_pairs = microbatch_rows(manifest.pref_slot_len, avail_pairs, dev)
-            px, py, cm, rm, _ = read_pref_batch(
-                build_dir,
-                0,
-                ctx.rank,
-                world_size=ctx.world_size,
-                slot_len=manifest.pref_slot_len,
-                local_pairs=cal_local_pairs,
-                allow_wrap=allow_wrap,
+            compact = payload.get("compact_simpo") is True
+            cal_local_pairs = 32 if compact else microbatch_rows(manifest.pref_slot_len, avail_pairs, dev)
+            batch = read_pref_batch(
+                build_dir, 0, ctx.rank, world_size=ctx.world_size, slot_len=manifest.pref_slot_len,
+                local_pairs=cal_local_pairs, allow_wrap=allow_wrap,
             )
-            px_d, py_d = px.to(dev), py.to(dev)
-            cm_d, rm_d = cm.to(dev), rm.to(dev)
+            batches = _compact_simpo_batches(batch) if compact else [batch]
+            positions = sum(b[0].numel() for b in batches)
             with _posttrain_compile_scope(
-                pref_probe_model,
-                stage="pref",
-                bucket_lens=(manifest.pref_slot_len,),
-                dev=dev,
-                payload=payload,
-                output_root=output_root,
-                is_primary=ctx.is_primary,
+                pref_probe_model, stage="pref", bucket_lens=[b[0].size(1) for b in batches],
+                dev=dev, payload=payload, output_root=output_root, is_primary=ctx.is_primary,
             ):
-                pref_probe_model.zero_grad(set_to_none=True)
-                lp_pw = preference_log_probs(
-                    pref_probe_model, px_d, py_d, cm_d, rm_d, mode=pref_mode, chunk_size=cal_chunk_size
+                dt_p = _time_preference_steps(
+                    pref_probe_model, batches, ctx, mode=pref_mode, timed_iters=timed_iters,
+                    lr=base_lr, chunk_size=cal_chunk_size,
                 )
-                pw_mask = (cm_d | rm_d).to(lp_pw.dtype)
-                backward_loss(-(lp_pw * pw_mask).sum() / pw_mask.sum())
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
-                t_p0 = time.perf_counter()
-                for _ in range(timed_iters):
-                    pref_probe_model.zero_grad(set_to_none=True)
-                    lp_pt = preference_log_probs(
-                        pref_probe_model, px_d, py_d, cm_d, rm_d, mode=pref_mode, chunk_size=cal_chunk_size
-                    )
-                    backward_loss(-(lp_pt * pw_mask).sum() / pw_mask.sum())
-                if dev.type == "cuda":
-                    torch.cuda.synchronize(dev)
-            dt_p = max(1e-6, time.perf_counter() - t_p0)
-            pref_pos_s = (float(px_d.numel()) * timed_iters) / dt_p
+            pref_pos_s = (float(positions) * timed_iters) / dt_p
             del pref_probe_model
             if dev.type == "cuda":  # pragma: no cover
                 torch.cuda.empty_cache()
@@ -2311,32 +2361,6 @@ def targeted_preference_cases(
             private_digest=stable_json_sha256(asdict(row)),
         ))
     return tuple(cases)
-
-
-def _screen_preference_parent(  # noqa: PLR0913
-    model: AROLanguageModel, tok: Tokenizer, *, seed: int, count: int, exclusions: frozenset[str],
-    parent_sha: str, attempt_dir: Path, ctx: DistributedContext, dev: torch.device,
-) -> None:
-    cases = targeted_preference_cases(tok, "dev", seed, preference_panel(seed, "dev", count), exclusions=exclusions)
-    was_training = model.training
-    try:
-        _ = model.eval()
-        with highest_precision_scope(), torch.no_grad():
-            local = [score_preference_case(model, c, dev) for c in cases[ctx.rank::ctx.world_size]]
-    finally:
-        _ = model.train(was_training)
-    rows = [row for shard in all_gather_objects(local, ctx) for row in shard]
-    passed = sum(row.passed for row in rows)
-    if ctx.is_primary:
-        _ = atomic_write_json(attempt_dir / "preference_parent.json", {
-            "parent_sha256": parent_sha,
-            "cases_sha256": stable_json_sha256([asdict(c) for c in cases]),
-            "cases": [asdict(row) for row in sorted(rows, key=lambda r: r.case_id)],
-            "passed": passed,
-            "eligible": count,
-        })
-    if passed == count:
-        raise ValueError("Preference dev panel is saturated on the parent; no positive gain is possible")
 
 
 def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914
@@ -3322,6 +3346,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 parent_report,
                 child_report,
                 reference_report=ref_report,
+                preference_families=families,
                 require_reference=req_ref,
                 n_resamples=int(str(payload.get("bootstrap_resamples", 10_000))),
                 seed=seed,
@@ -3513,15 +3538,16 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 exclusions = _load_build_exclusions(
                     build_dir, manifest=manifest, expected_seed=seed, min_cases_per_domain=count
                 )
-                _screen_preference_parent(
-                    model, load_verified_tokenizer(tok_path), seed=seed, count=count, exclusions=exclusions,
-                    parent_sha=parent_sha, attempt_dir=attempt_dir, ctx=ctx, dev=dev,
+                _ = targeted_preference_cases(
+                    load_verified_tokenizer(tok_path), "dev", seed, preference_panel(seed, "dev", count),
+                    exclusions=exclusions,
                 )
             result = _run_pref_stage(
                 model,
                 payload,
                 ctx,
                 build_dir=build_dir,
+                tok_path=tok_path,
                 manifest=manifest,
                 manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,

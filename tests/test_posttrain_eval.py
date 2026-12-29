@@ -21,6 +21,7 @@ from aro.train.posttrain_eval import (
     VerificationVerdict,
     evaluate_stage,
     promotion_report,
+    summarize_cases,
     summarize_domain,
     validate_eval_roster,
 )
@@ -689,7 +690,7 @@ def test_promotion_rejects_incomparable_reports() -> None:
 
 @pytest.mark.parametrize(
     ("stage", "metric"),
-    [("long_extension", "grounding"), ("pref", "preference"), ("rl", "macro_verified"), ("sft", "sft_core")],
+    [("long_extension", "grounding"), ("pref", "preference_generation"), ("rl", "macro_verified"), ("sft", "sft_core")],
 )
 def test_promotion_requires_cases_for_the_primary_metric(stage: StageName, metric: str) -> None:
     chat_only = _make_report("base", {"chat": [0.0] * 8})
@@ -1239,42 +1240,67 @@ def test_locked_sft_promotion_requires_significant_gain_over_reference() -> None
     assert r_locked_noisy_ref.reference_primary_delta.ci95_low <= 0.0
 
 
-def test_preference_promotion_requires_matched_generations_and_protects_them() -> None:
-    def _pref(rank: float, generated: float) -> StageEvalReport:
-        report = _make_report("pref", {
-            "preference": [rank] * 4,
-            "preference_generation": [generated] * 4,
-        }, panel_kind="dev")
-        return replace(report, cases=tuple(
-            replace(c, group_id=c.case_id.replace("preference_generation_", "preference_"))
-            for c in report.cases
-        ))
-
-    parent = _pref(0.0, 1.0)
-    candidate = _pref(1.0, 1.0)
-    ok = _dev("pref", parent, candidate)
-    assert ok.promote
-    assert ok.primary_metric == "preference"
-    assert ok.domain_deltas["preference_generation"].delta == 0
-    dropped = _dev("pref", parent, _pref(1.0, 0.0))
-    _assert_blocked(dropped, "'preference_generation' regressed")
-    rank_only = _dev(
-        "pref", _make_report("pref", {"preference": [0.0, 0.0]}, panel_kind="dev"),
-        _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"),
+def _preference_report(wins: int, passes: int, *, stopped: int = 128) -> StageEvalReport:
+    report = _make_report("pref", {
+        "preference": [1.0] * wins + [0.0] * (128 - wins),
+        "preference_generation": [1.0] * passes + [0.0] * (128 - passes),
+    }, panel_kind="dev")
+    cases = tuple(
+        replace(
+            c, group_id=c.case_id.replace("preference_generation_", "preference_"),
+            valid_stop=c.domain == "preference" or int(c.case_id.rsplit("_", 1)[1]) < stopped,
+        )
+        for c in report.cases
     )
-    _assert_blocked(rank_only, *["generation for every ranked prompt"] * 2)
+    return replace(report, cases=cases, domains=summarize_cases(cases))
 
-    def _broken(report: StageEvalReport, change: str) -> StageEvalReport:
-        last = report.cases[-1]
-        bad = replace(last, group_id="other") if change == "mismatch" else replace(last, valid_stop=False)
-        return replace(report, cases=(*report.cases[:-1], bad))
+
+def _compare_preferences(parent: StageEvalReport, child: StageEvalReport, kinds: int = 4) -> PromotionReport:
+    families = {c.case_id: str(int(c.case_id.rsplit("_", 1)[1]) % kinds) for c in parent.cases}
+    return promotion_report(
+        "pref", parent, child, preference_families=families, require_reference=False, n_resamples=200,
+    )
+
+
+def test_preference_promotion_requires_correct_generations_across_families() -> None:
+    parent = _preference_report(93, 41, stopped=127)
+    ok = _compare_preferences(parent, _preference_report(93, 49))
+    assert ok.promote
+    assert not ok.confirmed_claim
+    assert ok.primary_metric == "preference_generation"
+    assert ok.domain_deltas["preference"].delta == 0
+    change = ok.preference_change
+    assert change
+    assert change.clustered_delta.n_groups == 4
+    assert change.clustered_delta.n_cases == 128
+    assert change.net_without_best_family == 6
+    assert all(row["gains"] == 2 and row["losses"] == 0 for row in change.by_family.values())
+    _assert_blocked(_compare_preferences(parent, _preference_report(94, 39)), "did not improve")
+    _assert_blocked(_compare_preferences(parent, _preference_report(128, 41)), "did not improve")
+    _assert_blocked(_compare_preferences(parent, _preference_report(100, 43)), "below two percentage points")
+    _assert_blocked(_compare_preferences(parent, _preference_report(94, 49), 1), "strongest task family")
+    _assert_blocked(_compare_preferences(parent, _preference_report(90, 49)), "'preference' regressed")
+    _assert_blocked(_compare_preferences(parent, _preference_report(93, 49, stopped=124)), "valid stops regressed")
+    _assert_blocked(_dev("pref", parent, _preference_report(95, 49)), "matched task families")
+    with pytest.raises(ValueError, match="passed without a valid stop"):
+        _ = _compare_preferences(parent, _preference_report(100, 46, stopped=45))
+
+
+def test_preference_promotion_requires_matched_generations() -> None:
+    with pytest.raises(ValueError, match="Primary metric 'preference_generation'"):
+        _ = _dev(
+            "pref", _make_report("pref", {"preference": [0.0, 0.0]}, panel_kind="dev"),
+            _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"),
+        )
+
+    def broken(report: StageEvalReport) -> StageEvalReport:
+        last = replace(report.cases[-1], group_id="other")
+        return replace(report, cases=(*report.cases[:-1], last))
 
     _assert_blocked(
-        _dev("pref", _broken(parent, "mismatch"), _broken(candidate, "mismatch")),
+        _dev("pref", broken(_preference_report(93, 41)), broken(_preference_report(97, 55))),
         *["generation for every ranked prompt"] * 2,
     )
-    with pytest.raises(ValueError, match="passed without a valid stop"):
-        _ = _dev("pref", parent, _broken(candidate, "invalid"))
 
 
 def test_frozen_roster_rejects_shared_omissions() -> None:

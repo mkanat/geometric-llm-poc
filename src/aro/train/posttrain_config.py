@@ -127,6 +127,8 @@ CALIBRATION_RL_SANDBOX_USD = 0.05
 DEFAULT_SFT_BATCH_POSITIONS = 65_536
 CUDA_MICROBATCH_TOKENS = 16_384
 CUDA_LONG_MICROBATCH_TOKENS = 8_192
+# The targeted recipe interleaves 30 short contrasts and two variable-length retention pairs.
+TARGETED_SIMPO_BATCHES = ((30, 384), (2, 2048))
 B01_SFT_PROBE_SHA256 = "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0"
 DEFAULT_SFT_SCORED_DENSITY = 0.5
 DEFAULT_PREF_BATCH_PAIRS = 32
@@ -266,7 +268,7 @@ class PostTrainDataConfig:
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
-        if self.sft_scored_tokens <= 0:
+        if not self.targeted_preferences and self.sft_scored_tokens <= 0:
             raise ValueError(f"sft_scored_tokens must be positive, got {self.sft_scored_tokens}")
         if self.targeted_preferences and self.pref_pairs != 2048:
             raise ValueError("Targeted preferences require exactly 2048 pairs")
@@ -358,6 +360,8 @@ class PostTrainDataConfig:
         build = self.preference_parent_build_id
         sha = self.preference_parent_manifest_sha256
         if self.targeted_preferences:
+            if self.sft_scored_tokens != 0:
+                raise ValueError("Targeted preference releases reuse the pinned SFT build and require zero SFT tokens")
             if not build or Path(build).name != build or build == ".." or not sha or not _is_hex_sha256(sha):
                 raise ValueError("Targeted preferences require a pinned SFT parent build ID and manifest SHA-256")
         elif build is not None or sha is not None:
@@ -667,8 +671,18 @@ class PostTrainSpec:
         return self.pref_pairs // self.pref_batch_pairs
 
     @property
+    def compact_simpo(self) -> bool:
+        """Use two fixed shapes for the single-rank targeted recipe."""
+        return (
+            self.targeted_preferences and self.pref_method == "simpo" and self.world_size == 1
+            and self.pref_batch_pairs == 32 and self.pref_slot_positions == 2048
+        )
+
+    @property
     def pref_positions(self) -> int:
-        """Total preference training positions including both branches."""
+        """Positions processed by the backbone after removing unused padding."""
+        if self.compact_simpo:
+            return self.pref_steps * sum(n * width for n, width in TARGETED_SIMPO_BATCHES)
         return self.pref_pairs * self.pref_slot_positions
 
     @property
@@ -822,7 +836,7 @@ class PostTrainSpec:
         blob = json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
 
-    def phase_canonical_sha256(self, phase: str, *, effective_parent_sha: str | None = None) -> str:
+    def phase_canonical_sha256(self, phase: str, *, effective_parent_sha: str | None = None) -> str:  # noqa: PLR0912
         """Return a phase-scoped SHA-256 excluding spending ceilings, eval sizes, and unrelated stages."""
         norm = normalize_budget_phase(phase)
         eff_parent_sha = self.parent_sha256 if effective_parent_sha is None else effective_parent_sha
@@ -928,6 +942,10 @@ class PostTrainSpec:
             )
         if norm in {"pref", "calibration"} and self.pref_method == "simpo" and self.pref_pairs:
             payload["simpo_readout"] = "scored_positions_v1"
+            if self.compact_simpo:
+                payload["simpo_batches"] = TARGETED_SIMPO_BATCHES
+                payload["simpo_execution"] = sft_execution_policy(self.sft_fp8)
+                payload["sft_probe_sha256"] = self.sft_probe_sha256
         blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
 
@@ -1064,8 +1082,8 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         extension_resume=_optional_str(camp, "extension_resume", "PostTrainCampaignConfig"),
         extra_pretrain_tokens=_require_int(camp, "extra_pretrain_tokens", "PostTrainCampaignConfig"),
         sft_batch_positions=sft_batch,
-        sft_steps=sft_steps,
-        sft_scored_tokens=sft_scored,
+        sft_steps=0 if data_cfg.targeted_preferences else sft_steps,
+        sft_scored_tokens=0 if data_cfg.targeted_preferences else sft_scored,
         sft_fp8=parse_choice("SftConfig.fp8", sft_raw["fp8"], SFT_FP8_MODES),
         long_sft_fraction=_require_float(sft_raw, "long_sft_fraction", "SftConfig"),
         pref_method=parse_choice("PrefConfig.method", pref_raw["method"], PREF_METHODS),

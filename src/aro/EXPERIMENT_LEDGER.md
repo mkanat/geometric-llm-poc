@@ -526,3 +526,9 @@ The [offline preflight](https://modal.com/apps/avatraxiom/main/ap-wEDWEHaBPZTRN7
 ## V5 and V10 full public comparison
 
 The [14-suite results](../../configs/posttrain/SFT_PUBLIC_RESULTS.md) favor keeping V5 as the preference parent. V5 scored 38.45% versus 32.53% on strict IFEval and 2.36 versus 2.13 on Sol-rated MT-Bench. Neither checkpoint qualified for release. Both ARO archives verified. Two external controls required a result-upload retry. Modal charges totaled about $2.10. No training, promotion or locked evaluation followed.
+
+## V5 targeted preference release (2026-12-29)
+
+The first [CPU attempt](https://modal.com/apps/avatraxiom/main/ap-ue7NvZGky9Bjd1npXglH2M) failed closed on the builder's unavailable Linux sandbox. The [production build](https://modal.com/apps/avatraxiom/main/ap-Hdifh9c5irMUrrruzxh6bM) used isolated network-blocked verification with two seeds. It published `aro-runs:/posttrain/data/pt_cd2_v5_pref_v2`, manifest `a8d034c80b5cac3f24351598c4a0d1cbbfe9e395d6d8f7be2fc087141bbb529f`. No new SFT or downloaded source data. Estimated successful build cost $0.0078.
+
+Local readback verified both masks, every packed pair, zero public hits across 4,096 branches, zero exact prompt matches across 823,088 parent user turns and zero exact or folded matches with the 128 preference development prompts. Case and spacing alerts concern formatting contrasts. All 64 batches retain the same rows and 83,334 chosen plus 82,543 rejected targets after dropping suffix padding. The [decision rule](../../configs/posttrain/PREFERENCE_V2_AUDIT.md) requires gains on generated answers across families. No promotion or locked scoring at this stage.

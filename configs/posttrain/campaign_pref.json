@@ -2,7 +2,7 @@
   "run_name": "aro717_v5_c8_cd2_pt_v5_pref_v2",
   "build_id": "pt_cd2_v5_pref_v2",
   "stage": "pref",
-  "gpu": "H100:4",
+  "gpu": "H100!",
   "max_seq_len": 2048,
   "seed": 42,
   "parent_path": "posttrain/aro717_v5_c8_cd2_pt_v5_sft_19ecc924/sft/checkpoint_step_003970.pt",

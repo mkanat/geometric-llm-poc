@@ -12,7 +12,7 @@ from aro.data.posttrain_sources import verify_python_code_tests_batch
 from aro.data.posttrain_tasks import Task
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from aro.data.chat_format import JsonValue
     from aro.data.posttrain_tasks import TaskSplit
@@ -213,7 +213,10 @@ def _contract(  # noqa: PLR0913, PLR0914
     return replace(row, prompt=prompt + "\n".join(row.tests[:3]))
 
 
-def verify_contract_contrasts(rows: Sequence[Contrast]) -> None:
+type ContractVerifier = Callable[[Sequence[tuple[str, Sequence[str]]]], list[bool | None]]
+
+
+def verify_contract_contrasts(rows: Sequence[Contrast], *, verify_python: ContractVerifier | None = None) -> None:
     """Run positives and require the intended failure from each authored negative."""
     checks: list[tuple[str, Sequence[str]]] = []
     for row in rows:
@@ -232,12 +235,12 @@ def verify_contract_contrasts(rows: Sequence[Contrast]) -> None:
             for test in (row.tests[-1:] if row.body_mutation else row.tests)
         ]
         checks.extend(((good, row.tests), (bad, negative_tests)))
-    for start in range(0, len(checks), 64):
-        batch = checks[start : start + 64]
-        if verify_python_code_tests_batch(batch) != [True] * len(batch):
-            raise ValueError(
-                "Python preference contract or expected mutation failure did not verify"
-            )
+    verdicts = verify_python(checks) if verify_python is not None else [
+        result for start in range(0, len(checks), 64)
+        for result in verify_python_code_tests_batch(checks[start : start + 64])
+    ]
+    if verdicts != [True] * len(checks):
+        raise ValueError("Python preference contract or expected mutation failure did not verify")
 
 
 def make_contrast(  # noqa: PLR0911, PLR0914

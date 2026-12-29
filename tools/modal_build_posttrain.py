@@ -166,7 +166,7 @@ if TYPE_CHECKING:
 
     from aro.data.chat_format import TrainingRecord
     from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
-    from aro.data.posttrain_preferences import Contrast
+    from aro.data.posttrain_preferences import ContractVerifier, Contrast
     from aro.data.posttrain_sources import PreferencePair
     from aro.data.posttrain_tasks import (
         ArithmeticDifficulty,
@@ -1689,6 +1689,7 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seen_pair_fps: set[str] | None = None,
     parent_users: SftUserIndex | None = None,
     parent_skipped: Counter[str] | None = None,
+    verify_python: ContractVerifier | None = None,
     targeted: bool = False,
 ) -> list[PreferencePair]:
     """Generate `target_pairs` accepted, deduplicated, firewalled, packable local pairs across 4 domains."""
@@ -1768,7 +1769,7 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if targeted:
         if len(pairs) != target_pairs:
             raise ValueError(f"Targeted preference stratum exhausted at pair {len(pairs)}")
-        verify_contract_contrasts(contrasts)
+        verify_contract_contrasts(contrasts, verify_python=verify_python)
     return pairs
 
 
@@ -5006,6 +5007,17 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 ) -> int | None:
     """Enforce production SFT volume, complete schedulable batches, domain shares, local caps, and preference mix."""
     need_pairs = data_cfg.pref_pairs if min_pref_pairs is None else min_pref_pairs
+    if data_cfg.targeted_preferences:
+        if any((min_sft_positions, min_sft_scored_tokens, required_bucket, manifest.buckets,
+                manifest.domain_scored_tokens, manifest.total_records)):
+            raise ValueError("Unexpected SFT data or target for a preference-only production release")
+        if (
+            need_pairs != 2048
+            or manifest.pref_pairs != need_pairs or manifest.pref_slot_len != 2048
+            or manifest.pref_source_counts != TARGETED_SOURCE_COUNTS
+        ):
+            raise ValueError("Expected a preference-only production release with the complete targeted mixture")
+        return None
     use_long = (
         data_cfg.use_long_buckets
         if include_long_buckets is None
@@ -5419,6 +5431,11 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     )
     if data_cfg.targeted_preferences and target_pairs_total != 2048:
         raise ValueError("Targeted preference build requires 2048 pairs")
+    if data_cfg.targeted_preferences and any((
+        sft_scored_tokens is not None, min_sft_positions is not None, required_bucket is not None,
+        hf_rows_per_source is not None, extra_rows, local_count_per_domain,
+    )):
+        raise ValueError("Targeted preference builds do not accept new SFT rows or targets")
     hf_pref_pairs = 0 if data_cfg.targeted_preferences else target_pairs_total
     if target_pairs_total < 0:
         raise ValueError(f"pref_pairs must be >= 0, got {target_pairs_total}")
@@ -5427,7 +5444,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             raise ValueError(f"sft_scored_tokens must be positive, got {sft_scored_tokens}")
         target_scored_req: int | None = sft_scored_tokens
     elif min_sft_positions is None:
-        target_scored_req = data_cfg.sft_scored_tokens
+        target_scored_req = data_cfg.sft_scored_tokens or None
     else:
         target_scored_req = None
 
@@ -5543,6 +5560,20 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else frozenset()
     )
 
+    contract_seconds = 0.0
+
+    def _verify_contracts(checks: Sequence[tuple[str, Sequence[str]]]) -> list[bool | None]:
+        nonlocal contract_seconds
+        keys = [(code, tuple(tests)) for code, tests in checks]
+        cache: dict[tuple[str, tuple[str, ...]], PythonTestReceipt] = {}
+        contract_seconds += _run_python_test_batches_parallel(
+            list(dict.fromkeys(keys)), verdict_cache=cache, python_verifier=python_verifier,
+        )
+        for (program, tests), receipt in cache.items():
+            validate_python_receipt(program, tests, receipt)
+        return [cast("bool | None", cache[key]["verdict"]) for key in keys]
+
+    contract_verifier = _verify_contracts if python_verifier is not None or not modal.is_local() else None
     parent_users = None
     parent_skipped: Counter[str] = Counter()
     if data_cfg.targeted_preferences:
@@ -5557,18 +5588,19 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         parent_users = index_sft_users(prior_dir, prior, tok)
         for split in ("dev", "locked"):
             panel = preference_panel(seed, split, excl_n)
-            verify_contract_contrasts(panel)
+            verify_contract_contrasts(panel, verify_python=contract_verifier)
             if any(parent_users.contains(tok, row.prompt) for row in panel):
                 raise ValueError("Targeted evaluation prompt found in the parent SFT release")
     elif preference_parent_dir is not None:
         raise ValueError("Preference parent overrides require targeted preferences")
 
-    use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
+    ingest_sft = not is_fixture and not data_cfg.targeted_preferences and (hf_loader is not None or not extra_rows)
+    use_scored_sft = ingest_sft and hf_rows_per_source is None
 
     local_seed = seed + data_cfg.local_seed_offset
     seed_count_per_domain = (
         0
-        if use_scored_sft and local_count_per_domain is None
+        if data_cfg.targeted_preferences or (use_scored_sft and local_count_per_domain is None)
         else (16 if local_count_per_domain is None else local_count_per_domain)
     )
     local_rows = build_local_seed_rows(
@@ -5635,7 +5667,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     allocated_local_rows: list[PostTrainRow] = []
 
     cap_dir = capability_eval_dir or tokenizer_path.parent / "eval"
-    build_workers = _resolve_build_workers(
+    build_workers = 1 if data_cfg.targeted_preferences else _resolve_build_workers(
         is_fixture=is_fixture,
         target_scored_req=target_scored_req,
         min_sft_positions=min_sft_positions,
@@ -5655,7 +5687,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         need_byte_table=build_workers > 1 and pub_filter is not None,
     )
     try:
-        if not is_fixture and (hf_loader is not None or not extra_rows):
+        if ingest_sft:
             loader_fn = _load_hf_stream if hf_loader is None else hf_loader
             if use_scored_sft:
                 if target_scored_req is not None:
@@ -5808,6 +5840,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 targeted=data_cfg.targeted_preferences,
                 parent_users=parent_users,
                 parent_skipped=parent_skipped,
+                verify_python=contract_verifier,
                 target_pairs=target_pairs_total if data_cfg.targeted_preferences else local_pair_target,
                 seed=local_seed,
                 firewall=fw,
@@ -5949,7 +5982,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else None
     )
     elapsed_s = time.perf_counter() - t0
-    verifier_s = sum(float(str(stats.get("verifier_elapsed_s", 0))) for stats in quarantine_stats.values())
+    verifier_s = contract_seconds + sum(float(str(stats.get("verifier_elapsed_s", 0))) for stats in quarantine_stats.values())
     receipt = {
         "build_id": build_id,
         "sft_build_policy": SFT_BUILD_POLICY,
@@ -6168,7 +6201,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
         hf_loader=_make_cached_hf_loader(hf_cache_dir),
         pre_publish_hook=_commit_and_reload,
         cache_elapsed_s=cache_elapsed_s,
-        builder_usd_per_hour=BUILD_CPU_USD_PER_HOUR,
+        builder_usd_per_hour=CPU_USD_PER_HOUR if data_cfg.targeted_preferences else BUILD_CPU_USD_PER_HOUR,
         verifier_usd_per_hour=VERIFIER_WORKER_USD_PER_HOUR,
     )
     _runs_vol.commit()
@@ -6193,6 +6226,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     cache_elapsed_s = 0.0
     if (
         not fixture
+        and not data_cfg.targeted_preferences
         and data_cfg.require_tested_imported_code
         and data_cfg.hf_source_shares.get("code", {}).get("opencodeinstruct")
     ):
@@ -6200,7 +6234,10 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         # builder mounts the data volume read-only and starts the expensive scan.
         cache_res = run_modal_cache_hf.remote(source_names=["opencodeinstruct"], force=force_cache)
         cache_elapsed_s = float(str(cache_res["elapsed_s"]))
-    res = run_modal_build.remote(
+    builder = run_modal_build
+    if data_cfg.targeted_preferences:
+        builder = builder.with_options(cpu=4.0, memory=16384, timeout=600, retries=0, scaledown_window=2)
+    res = builder.remote(
         data_cfg.to_dict(),
         build_id,
         seed,

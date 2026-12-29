@@ -233,6 +233,28 @@ def _pair_scores(lp: Tensor, chosen: Tensor, rejected: Tensor) -> PairScores:
     )
 
 
+def preference_loss_terms(
+    model: AROLanguageModel, mb: object, *, pair_cfg: PairLossConfig, chunk_size: int,
+    ref_cache: ReferenceScoreCache | None = None,
+) -> LossTerms:
+    """Use the same scored readout and objective in SimPO calibration and real updates."""
+    dev = module_device(model)
+    x, y, c_mask, r_mask, pair_idxs = cast(
+        "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
+    )
+    cm, rm = c_mask.to(dev), r_mask.to(dev)
+    lp = preference_log_probs(
+        model, x.to(dev), y.to(dev), cm, rm, mode=pair_cfg.mode, chunk_size=chunk_size
+    )
+    if ref_cache is not None:
+        lp = lp.to(torch.float64)
+    scores = _pair_scores(lp, cm, rm)
+    ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
+    terms = pair_loss(scores, ref_scores, pair_cfg)
+    terms.metrics["consumed_tokens"] = float(x.numel())
+    return terms
+
+
 @torch.no_grad()
 def build_reference_score_cache(
     ref_model: AROLanguageModel,
@@ -618,7 +640,7 @@ def run_stage(  # noqa: PLR0913
             "corpus": cfg.corpus_sha256, "lineage": cfg.lineage_sha256, "execution": cfg.execution_policy,
             "probe": probe_panel.digest(),
         }
-        recorder = SftJournal(attempt_dir, lineage, cfg.total_steps, 0, {}, "")
+        recorder = SftJournal(attempt_dir, lineage, cfg.total_steps, 0, {}, "", preference=cfg.stage == "pref")
     try:
         return _run_stage(
             model, cfg, ctx, batch_fn, attempt_dir=attempt_dir, resume_from=resume_from, ref_cache=ref_cache,
@@ -655,7 +677,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     probe_sha = ""
     if probe_panel is not None:
         probe_sha = probe_panel.digest()
-        if cfg.stage != "sft" or cfg.tokenizer_sha256 != probe_panel.tokenizer_sha256:
+        if cfg.tokenizer_sha256 != probe_panel.tokenizer_sha256:
             raise ValueError("SFT probe and stage identities disagree")
         if recorder is not None:
             probes = ProbeSeries(probe_panel, model, attempt_dir / "probes" / recorder.segment_id)
@@ -682,7 +704,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         raise ValueError("Cannot start fresh with a settled SFT restart")
     if resume_from is not None:
         if recorder is not None:
-            previous = validate_sft_boundary(resume_from)
+            previous = validate_sft_boundary(resume_from, preference=cfg.stage == "pref")
             if previous["scheduled_steps"] != cfg.total_steps:
                 raise ValueError("Cannot change the SFT schedule at a segment boundary")
         snap = resume_boundary(
@@ -747,20 +769,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 attribution_seconds += time.perf_counter() - t_attr
             terms.metrics["consumed_tokens"] = float(x.numel())
             return terms
-        x, y, c_mask, r_mask, pair_idxs = cast(
-            "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
-        )
-        cm, rm = c_mask.to(dev), r_mask.to(dev)
-        lp = preference_log_probs(
-            model, x.to(dev), y.to(dev), cm, rm, mode=cfg.pair_cfg.mode, chunk_size=cfg.chunk_size
-        )
-        if ref_cache is not None:
-            lp = lp.to(torch.float64)
-        scores = _pair_scores(lp, cm, rm)
-        ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
-        terms = pair_loss(scores, ref_scores, cfg.pair_cfg)
-        terms.metrics["consumed_tokens"] = float(x.numel())
-        return terms
+        return preference_loss_terms(model, mb, pair_cfg=cfg.pair_cfg, chunk_size=cfg.chunk_size, ref_cache=ref_cache)
 
     losses: list[float] = []
     stopped_reason: str | None = None
@@ -831,10 +840,13 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         last_saved_step = committed_step
 
     last_saved_step = start_step
-    if cfg.stage == "sft":
+    measure_pref = cfg.stage == "pref" and bool(cfg.execution_policy) and dev.type == "cuda"
+    warm_positions = 0
+    warm_seconds = 0.0
+    if cfg.stage == "sft" or measure_pref:
         check_sft_execution(model, cfg.execution_policy)
     for step in range(start_step, end_step):
-        tick = time.perf_counter() if trial is not None else 0.0
+        tick = time.perf_counter() if trial is not None or measure_pref else 0.0
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
         if bool(allreduce_any_bool_(torch.tensor(p0_pre_dl, device=dev, dtype=torch.bool), ctx).item()):
             if committed_step != last_saved_step:
@@ -895,7 +907,13 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             break
         if probe_panel is not None:
             t_attr = time.perf_counter()
-            res.metrics.update(attribution.reduce(ctx, count=res.global_count, loss=res.loss))
+            if cfg.stage == "sft":
+                res.metrics.update(attribution.reduce(ctx, count=res.global_count, loss=res.loss))
+            else:
+                if ctx.world_size != 1 or res.global_count != 32 or res.metrics["pair_count"] != res.global_count:
+                    raise ValueError("Expected one global batch of 32 targeted preference pairs")
+                for index, name in ((2, "chosen_tokens"), (3, "rejected_tokens")):
+                    res.metrics[name] = sum(float(cast("tuple[Tensor, ...]", mb)[index].sum().item()) for mb in mbs)
             res.metrics["attribution_seconds"] = attribution_seconds + (time.perf_counter() - t_attr)
             if recorder is not None:
                 phase = "warmup" if step < sched.warmup_steps else "stable"
@@ -903,6 +921,23 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     phase = "cooldown"
                 recorder.update(step + 1, res.metrics, phase, opt)
         committed_step = step + 1
+        if measure_pref:
+            # step_update has already synchronized to check the optimizer state. Exclude cold compilation
+            # and checkpoint writes from the three-step throughput check, keeping the updates themselves.
+            elapsed = time.perf_counter() - tick
+            res.metrics["step_seconds"] = elapsed
+            res.metrics["peak_allocated_bytes"] = float(torch.cuda.max_memory_allocated(dev))
+            if step > start_step:
+                warm_positions += int(res.metrics.get("consumed_tokens", 0))
+                warm_seconds += elapsed
+            if step == start_step + 3:
+                rate = warm_positions / max(warm_seconds, 1e-6)
+                res.metrics["pilot_positions_per_s"] = rate
+                print(f"[pref] warmed throughput {rate:,.0f} positions/s on {torch.cuda.get_device_name(dev)}", flush=True)
+                if rate < 8_000:
+                    stopped_reason = "slow_preference_pilot"
+            if committed_step % 16 == 0:
+                print(f"[pref] step={committed_step} loss={res.loss:.5f} step_s={elapsed:.3f}", flush=True)
         if res.stepped:
             losses.append(res.loss)
             consumed += int(res.metrics.get("consumed_tokens", 0.0))
@@ -958,7 +993,7 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         deadline_hit, time_save_hit = cast("list[bool]", flags.tolist())  # pyright: ignore[reportUnknownMemberType]
         is_final = (step + 1) == end_step
         should_save = is_final or deadline_hit or time_save_hit or (cfg.save_every > 0 and (step + 1) % cfg.save_every == 0)
-        if should_save or (probe_panel is not None and committed_step in milestone_steps):
+        if should_save or stopped_reason or (cfg.stage == "sft" and probe_panel is not None and committed_step in milestone_steps):
             started_save = time.perf_counter() if trial is not None else 0.0
             _save_committed(now_t)
             if trial is not None and committed_step == TRIAL_STEPS:
@@ -967,6 +1002,8 @@ def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     attempt_dir / f"resume_step_{committed_step:06d}.pt", model, opt,
                     rank=ctx.rank, lineage=cfg.lineage_sha256, parent=cfg.parent_sha256, inputs=cfg.input_sha256,
                 )
+        if stopped_reason:
+            break
         if deadline_hit and committed_step < cfg.total_steps:
             stopped_reason = "wall_clock_deadline_reached"
             break

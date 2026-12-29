@@ -1,4 +1,4 @@
-"""SFT diagnostics with exact attribution to packed assistant targets and committed boundaries."""
+"""Training diagnostics for packed assistant targets, preference pairs and committed boundaries."""
 
 from __future__ import annotations
 
@@ -27,6 +27,16 @@ if TYPE_CHECKING:
 
 SFT_DOMAINS = ("chat", "code", "math", "tools", "grounded", "reasoning")
 SFT_TELEMETRY_VERSION = "sft-3"
+PREF_TELEMETRY_VERSION = "pref-1"
+PREF_COUNTERS = ("pairs", "wins", "chosen_tokens", "rejected_tokens", "chosen_nll_sum", "rejected_nll_sum")
+
+
+def _check_preference_counts(counts: dict[str, float], step: int) -> None:
+    if (
+        counts.get("pairs", 0) != 32 * step or counts.get("wins", 0) > 32 * step
+        or counts.get("chosen_tokens", 0) + counts.get("rejected_tokens", 0) != counts.get("tokens", 0)
+    ):
+        raise ValueError("Targeted preference counters disagree with the committed schedule")
 
 
 def quarter_steps(steps: int) -> tuple[int, ...]:
@@ -185,6 +195,7 @@ class SftJournal:
     last_boundary: str = ""
     last_inference: str = ""
     failure: str = ""
+    preference: bool = False
 
     def add_probe(self, entry: dict[str, object]) -> None:
         """Account for the diagnostic separately from optimization and data exposure."""
@@ -206,11 +217,14 @@ class SftJournal:
         for key in ("steps", "clips"):
             if sum(total.get(f"{phase}_{key}", 0) for phase in ("warmup", "stable", "cooldown")) != total.get(key, 0):
                 raise ValueError("SFT phase counts disagree")
+        if self.preference:
+            _check_preference_counts(total, step)
+        elif sum(total.get(f"{d}_tokens", 0) for d in SFT_DOMAINS) != scored:
+            raise ValueError("SFT telemetry and boundary counters disagree")
         if (
             total.get("steps", 0) != step
             or total.get("positions", 0) != consumed
             or total.get("tokens", 0) != scored
-            or sum(total.get(f"{d}_tokens", 0) for d in SFT_DOMAINS) != scored
             or step != self.start_step + self.segment.get("steps", 0)
         ):
             raise ValueError("SFT telemetry and boundary counters disagree")
@@ -241,9 +255,18 @@ class SftJournal:
             "clips": float(metrics["clip_coefficient"] < 1.0),
             "diagnostic_seconds": metrics.get("update_diagnostic_seconds", 0.0) + metrics.get("attribution_seconds", 0.0),
         }
-        for d in SFT_DOMAINS:
-            for key in (f"{d}_tokens", f"{d}_nll_sum"):
-                values[key] = metrics[key]
+        if self.preference:
+            pairs = metrics["pair_count"]
+            values.update({
+                "pairs": pairs, "wins": metrics["win_rate"] * pairs,
+                "chosen_tokens": metrics["chosen_tokens"], "rejected_tokens": metrics["rejected_tokens"],
+                "chosen_nll_sum": metrics["chosen_nll"] * pairs,
+                "rejected_nll_sum": metrics["rejected_nll"] * pairs,
+            })
+        else:
+            for d in SFT_DOMAINS:
+                for key in (f"{d}_tokens", f"{d}_nll_sum"):
+                    values[key] = metrics[key]
         for counts in (self.interval, self.segment, self.cumulative):
             for key, value in values.items():
                 counts[key] = counts.get(key, 0.0) + value
@@ -263,7 +286,7 @@ class SftJournal:
             self.last_boundary = checkpoint
             self.last_inference = inference
         data = {
-            "schema": SFT_TELEMETRY_VERSION,
+            "schema": PREF_TELEMETRY_VERSION if self.preference else SFT_TELEMETRY_VERSION,
             "status": status,
             "attempt": self.root.name,
             "segment_id": self.segment_id,
@@ -284,7 +307,8 @@ class SftJournal:
             "applicability": {
                 "optimization": "failed" if self.failure else "applicable",
                 "assistant_nll": "applicable", "witness": "inapplicable",
-                "recursive": "inapplicable", "multi_loss": "inapplicable", "architecture_change": "inapplicable",
+                "recursive": "inapplicable", "multi_loss": "deferred" if self.preference else "inapplicable",
+                "architecture_change": "inapplicable",
                 "geometry": "applicable" if self.probes else "deferred" if self.lineage.get("probe") else "inapplicable",
                 "memory": "inapplicable", "locked_eval": "deferred",
             },
@@ -311,21 +335,24 @@ def _reconcile_interval_records(log: dict[str, object], step: int) -> None:
         cursor = int(item["last"])
     if cursor != step or counters["steps"] != step:
         raise ValueError("SFT telemetry has a different committed step")
-    for key in ("steps", "positions", "tokens", "clips", *(f"{d}_{suffix}" for d in SFT_DOMAINS for suffix in ("nll_sum", "tokens"))):
+    keys = PREF_COUNTERS if log["schema"] == PREF_TELEMETRY_VERSION else tuple(
+        f"{d}_{suffix}" for d in SFT_DOMAINS for suffix in ("nll_sum", "tokens")
+    )
+    for key in ("steps", "positions", "tokens", "clips", *keys):
         if not math.isclose(sum(i[key] for i in intervals), segment[key], rel_tol=1e-11, abs_tol=1e-10):
             raise ValueError(f"Inconsistent SFT interval counters for {key}")
         if not 0 <= segment[key] <= counters[key] or not math.isfinite(counters[key]):
             raise ValueError(f"Invalid SFT cumulative counters for {key}")
 
 
-def validate_sft_boundary(resume: Path, *, final: bool = False) -> dict[str, object]:
+def validate_sft_boundary(resume: Path, *, final: bool = False, preference: bool = False) -> dict[str, object]:
     """Reconcile the committed weight pair, counters, and immutable milestone before reuse."""
     infer = resume.with_name(resume.name.replace("resume_step_", "checkpoint_step_", 1))
-    return validate_sft_receipts(resume, sha256_file(resume), sha256_file(infer), final=final)
+    return validate_sft_receipts(resume, sha256_file(resume), sha256_file(infer), final=final, preference=preference)
 
 
 def validate_sft_receipts(
-    resume: Path, resume_sha256: str, infer_sha256: str, *, final: bool,
+    resume: Path, resume_sha256: str, infer_sha256: str, *, final: bool, preference: bool = False,
 ) -> dict[str, object]:
     """Validate receipts against independently streamed local or volume checkpoint bytes."""
     root = resume.parent
@@ -334,8 +361,10 @@ def validate_sft_receipts(
     step = int(str(snapshot["step"]))
     infer = root / f"checkpoint_step_{step:06d}.pt"
     segment_id = str(snapshot["sft_segment_id"])
+    stage = "pref" if preference else "sft"
+    schema = PREF_TELEMETRY_VERSION if preference else SFT_TELEMETRY_VERSION
     if (
-        snapshot["stage"] != "sft" or meta["resume_filename"] != resume.name or resume.name != f"resume_step_{step:06d}.pt"
+        snapshot["stage"] != stage or meta["resume_filename"] != resume.name or resume.name != f"resume_step_{step:06d}.pt"
         or meta["infer_checkpoint"] != infer.name or not re.fullmatch(r"[a-f0-9]{32}", segment_id)
     ):
         raise ValueError("Unexpected SFT checkpoint identity")
@@ -343,7 +372,7 @@ def validate_sft_receipts(
         raise ValueError("SFT checkpoint digest mismatch")
     log = _document(root / "milestones" / f"{step:06d}_{segment_id}.json")
     if (
-        log["schema"] != SFT_TELEMETRY_VERSION or log["segment_id"] != segment_id or log["attempt"] != root.name
+        log["schema"] != schema or log["segment_id"] != segment_id or log["attempt"] != root.name
         or log["status"] not in {"committed", "complete"}
         or any(log[key] != meta[other] for key, other in (("resume_sha256", "resume_sha256"), ("inference_sha256", "infer_sha256")))
     ):
@@ -351,10 +380,13 @@ def validate_sft_receipts(
     if final and (log["status"] != "complete" or log["scheduled_steps"] != step):
         raise ValueError("SFT telemetry does not describe a completed schedule")
     actual = cast("dict[str, float]", log["cumulative"])
+    if preference:
+        _check_preference_counts(actual, step)
+    elif sum(actual[f"{d}_tokens"] for d in SFT_DOMAINS) != actual["tokens"]:
+        raise ValueError("SFT checkpoint and telemetry counters differ")
     if (
         snapshot["sft_counters"] != actual or snapshot["scored_tokens"] != actual["tokens"]
         or snapshot["consumed_tokens"] != actual["positions"]
-        or sum(actual[f"{d}_tokens"] for d in SFT_DOMAINS) != actual["tokens"]
         or any(snapshot[key] != step for key in ("executed_steps", "scheduled_steps", "data_cursor", "policy_version"))
     ):
         raise ValueError("SFT checkpoint and telemetry counters differ")

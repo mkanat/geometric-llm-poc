@@ -1,10 +1,10 @@
 {
-  "sft_scored_tokens": 100663296,
+  "sft_scored_tokens": 0,
   "pref_pairs": 2048,
   "max_seq_len": 2048,
   "include_long_buckets": false,
   "batch_positions": 65536,
-  "world_size": 4,
+  "world_size": 1,
   "local_seed_offset": 0,
   "tokenizer_relpath": "scaling_v5/sota_v5_21b/b01/tokenizer.json",
   "firewall_relpath": "scaling_v5/sota_v5_21b/b01/firewall_bin",

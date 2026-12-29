@@ -951,6 +951,13 @@ def test_targeted_preference_campaign() -> None:
     assert cfg.spec.stage == "pref"
     assert cfg.spec.pref_method == "simpo"
     assert cfg.spec.pref_steps == 64
+    assert cfg.spec.world_size == cfg.data_config.world_size == 1
+    assert cfg.spec.compact_simpo
+    assert cfg.spec.pref_positions == 64 * (30 * 384 + 2 * 2048)
+    assert replace(cfg.spec, pref_method="dpo").pref_positions == 2048 * 2048
+    assert cfg.data_config.sft_scored_tokens == 0
+    with pytest.raises(ValueError, match="zero SFT tokens"):
+        _ = replace(cfg.data_config, sft_scored_tokens=1)
     assert cfg.data_config.targeted_preferences
     assert cfg.data_config.targeted_preference_version == 2
     assert cfg.data_config.preference_parent_build_id == "pt_cd2_v5"

@@ -199,20 +199,46 @@ For the [current recipe](../../configs/posttrain/rl.json), distinguish the pilot
 
 Compare `mixed_outcomes` with `mixed` in each stratum. The former counts variation in task success. The latter includes differences solely from a requested math trace bonus. The gate uses the unrounded aggregate fraction of mixed outcomes. Python tools alone occupy 32 of the 128 groups, so passing cannot establish useful signal elsewhere. Inspect successes, invalid stops, truncations and representative failures in each domain.
 
-The pilot and training call the same [task builder](train/posttrain_worker.py). Recipe v8 generates training tasks inside the worker from deterministic seeds. No public benchmark questions or private developer transcripts enter the prompts. Each batch of 16 has the following composition.
+The pilot and training call the same [task builder](train/posttrain_worker.py). RL recipe v9 generates training tasks inside the worker from deterministic seeds. No public benchmark questions or private developer transcripts enter the prompts. Each batch of 16 has the following composition.
 
 | Prompts | Task | What to check |
 |---:|---|---|
-| 4 + 2 | Word problems and arithmetic | Use correctness for the pilot gate. A trace bonus alone can change the training advantage. |
+| 2 + 2 | Word problems and arithmetic | Use correctness for the pilot gate. A trace bonus alone can change the training advantage. |
 | 4 | Python tool use | Both a verified tool result and a correct final answer are required. |
 | 1 | Python programming | The first eight batches cover eight categories. The first 18 cover all 18 families. Require one Python block and passing hidden cases. |
 | 1 | Chat | Short rewrites can include an earlier worked example with a different subject and owner. Only the new answer is scored. Report this as assisted practice. |
+| 1 | Debugging | Slot 11 alternates an open-ended Python repair with a proposed regression test. The test must give the right result for a valid input on which the old code fails. |
+| 1 | Revisions and planning | Slot 15 revises a prior change, resumes a failed sequence or compares passing builds after a correction. |
 | 2 + 1 | Grounding | Slots 4 and 8 (zero-based) share a question. The second changes only the price record, often leaving either the project or the hub correct. Reject both if either is excluded. Slot 12 has its own price change or document order. The task wording varies while the JSON contract stays fixed. |
 | 1 | Warehouse | At 2K, each eight-batch cycle contains five full quotes covering four through seven calls, one resumed quote and two next-call exercises. Check the first failing transition before attributing errors to arithmetic. |
 
 Keep the warehouse results separate. `warehouse` requires the entire route. `warehouse_resume` supplies four calls and their results, then requires the model to obtain shipping and report the correct quote. `warehouse_next` scores one call after an offline warehouse observation. Check the exact action against the simulator state and reject reused call IDs. In both exercises, all supplied history must be outside the action mask. Only full quotes measure end-to-end success.
 
-Use the 80 math and Python-tool prompts as controls when comparing with [v6](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29) at revision `3a8aeae`. The [v7 pilot](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-broader-tasks-2026-12-29) at `00133c7` also shares the programming and chat prompts with v8, giving 96 controls. Count the four draws for each prompt as one group, even when two prompts share a grounding scenario. More mixed outcomes indicate more opportunities for learning. Only evaluation of updated weights on independent tasks can establish transfer.
+Against [v8](EXPERIMENT_LEDGER.md#v5-focused-rl-checks-2026-12-29), 112 of 128 pilot prompts are unchanged. Of those, 103 retain their one-rank sampling seed offsets and budgets. Check the offsets after sharding before comparing draws. Count the four draws for each prompt as one group, even when two prompts share a grounding scenario. More mixed outcomes indicate more opportunities for learning. Only evaluation of updated weights on independent tasks can establish transfer.
+
+#### Developer exercises
+
+The [generator](data/posttrain_developer.py) uses synthetic code, names and records. A local review of software conversations informed the kinds of problems to generate. Reproduction needs no conversation archive. Use only `task.prompt_turns` as model input. The draft, any worked example and the user's follow-up are all context. The worker scores only the final action.
+
+* `developer_repair` requires a complete Python function. The existing isolated grader checks a visible failure and hidden cases that cover working behavior and boundaries.
+* `review_reproduce`, `review_revision`, `review_checks` and `review_timing` include a worked example and two suggestions. The verifier checks the submitted result, including valid alternatives outside the suggestions. A successful test case must expose the defect. A release plan must respect dependencies, omit already-passed checks and finish the release. Independent checks may run in either order.
+* The four layouts cross both suggestion orders for the worked example and the actual request. The 32-batch schedule uses all four for each review slot. Omit `layout` when inspecting the same problem without hints. Treat these as training diagnostics. Keep the held-out panels independent.
+
+Try a plan with two valid orders locally. Compilation already passed and unit tests need to run again. Lint is independent.
+
+```sh
+PYTHONPATH=src .venv/bin/python - <<'PY'
+from aro.data.posttrain_developer import make_developer_task, verify_developer_answer
+
+task = make_developer_task(340, family="checks")
+for turn in task.prompt_turns:
+    print(turn.role, turn.content)
+for plan in ["lint unit release", "unit lint release", "unit release lint"]:
+    print(plan, verify_developer_answer(task, plan))
+PY
+```
+
+Run `bazelisk test //tests:test_posttrain_developer //tests:test_posttrain_worker` for the executable checks. The local Python tests use repository fixtures. Model-written programs go through the production sandbox.
 
 #### Follow a trajectory
 

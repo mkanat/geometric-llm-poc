@@ -113,6 +113,20 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_developer",
+    srcs = ["posttrain_developer.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":posttrain_tasks",
+    ],
+)
+
+py_library(
     name = "posttrain_eval_tasks",
     srcs = ["posttrain_eval_tasks.py"],
     imports = ["../.."],
@@ -346,6 +360,7 @@ pyright_test(
         ":posttrain_code_eval",
         ":posttrain_contract_probes",
         ":posttrain_data",
+        ":posttrain_developer",
         ":posttrain_eval_tasks",
         ":posttrain_preferences",
         ":posttrain_python_checks",

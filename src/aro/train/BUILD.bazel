@@ -485,6 +485,7 @@ py_library(
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_chat_eval",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_developer",
         "//src/aro/data:posttrain_eval_tasks",
         "//src/aro/data:posttrain_preferences",
         "//src/aro/data:posttrain_ranking_eval",

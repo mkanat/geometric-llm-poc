@@ -477,6 +477,18 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_developer",
+    size = "small",
+    srcs = ["test_posttrain_developer.py"],
+    deps = [
+        "//src/aro/data:posttrain_developer",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/train:posttrain_sandbox",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_dispatch",
     size = "small",
     srcs = ["test_posttrain_dispatch.py"],
@@ -1164,6 +1176,7 @@ pyright_test(
         ":test_posttrain_code_eval",
         ":test_posttrain_config",
         ":test_posttrain_data",
+        ":test_posttrain_developer",
         ":test_posttrain_dispatch",
         ":test_posttrain_eval",
         ":test_posttrain_eval_calibration",

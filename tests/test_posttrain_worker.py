@@ -1547,6 +1547,117 @@ def test_rl_python_tool_tasks_cover_all_eight_families_equally() -> None:
     assert set(families.values()) == {4}
 
 
+def test_developer_schedule_and_worker_rewards() -> None:
+    """Score the real prefixes, including the old code and a patch that only fixes the visible example."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    counts = Counter[str]()
+    groups: set[str] = set()
+
+    def grade(task: Task, turn: tuple[int, ...]) -> float:
+        return posttrain_worker.score_task_ids(task, turn, None, byte_table=bt, sandbox_backend=SubprocessSandboxBackend())[0]
+
+    for batch_idx in range(8):
+        batch = _rl_batch(tok, batch_idx, max_seq_len=2048)
+        assert batch.strata.count("math_word") == 2
+        for slot in (11, 15):
+            task = batch.tasks[slot]
+            counts.update([batch.strata[slot]])
+            assert task.task_id not in batch.worlds
+            assert task.group_id not in groups
+            groups.add(task.group_id)
+            assert task.reference_conversation is not None
+            ref = _encode_turn(tok, task.reference_conversation.turns[-1].content)
+            assert len(ref) <= task.max_new_tokens
+            assert grade(task, ref) == 1
+            assert grade(task, ref[:-1]) == 0
+            assert grade(task, _encode_call(tok, "a", "run_python", {"code": "pass"})) == 0
+            assert grade(task, _encode_turn(tok, task.prompt_turns[-2].content)) == 0
+            if task.domain == "code":
+                key = task.private_key
+                visible = cast("list[dict[str, object]]", key["cases"])[0]
+                patch = f"```python\ndef {key['function_name']}(x):\n    return {visible['expected']!r}\n```"
+                assert grade(task, _encode_turn(tok, patch)) == 0
+    assert counts == {
+        "developer_repair": 4, "review_reproduce": 4, "review_revision": 3, "review_checks": 3, "review_timing": 2,
+    }
+
+
+def test_copying_the_example_position_has_no_advantage_in_any_review_family() -> None:
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    layouts: dict[str, Counter[tuple[int, int]]] = {}
+    for batch_idx in range(32):
+        batch = _rl_batch(tok, batch_idx, max_seq_len=2048)
+        for slot in (11, 15):
+            task = batch.tasks[slot]
+            if task.domain == "code":
+                continue
+            assert task.reference_conversation is not None
+            turns = task.reference_conversation.turns
+            demo = turns[2].content.splitlines()[-3:-1].index(turns[3].content)
+            target = turns[-2].content.splitlines()[-3:-1].index(turns[-1].content)
+            family = str(task.private_key["family"])
+            layouts.setdefault(family, Counter())[(demo, target)] += 1
+    assert len(layouts) == 9
+    for counts in layouts.values():
+        assert len(counts) == 4
+        assert len(set(counts.values())) == 1
+
+
+@pytest.mark.parametrize("slot", [11, 15])
+def test_developer_history_never_contributes_actions(monkeypatch: pytest.MonkeyPatch, slot: int) -> None:
+    from aro.data.chat_format import EOD_ID, render_generation_prefix  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import collect  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    batch = _rl_batch(tok, 0, max_seq_len=2048)
+    task = batch.tasks[slot]
+    assert task.reference_conversation is not None
+    prompt = (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
+    actions = [_encode_turn(tok, t.content) for t in (task.reference_conversation.turns[-1], task.prompt_turns[-2])]
+    sampler = _ScriptedSampler({prompt: actions})
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    model = _tiny_double_model(seed=42).eval()
+    model.cfg = replace(model.cfg, max_seq_len=2048)
+
+    def grade(t: Task, turn: tuple[int, ...], state: ToolWorldState | None) -> tuple[float, str | None]:
+        return posttrain_worker.score_task_ids(t, turn, state, byte_table=bt, sandbox_backend=SubprocessSandboxBackend())
+
+    trajectories = collect(
+        StaticInferenceSession(model), [task], group_size=2, policy_version=0, tok=tok, byte_table=bt, verifier=grade,
+    ).trajectories
+    assert sampler.unused_turns == 0
+    assert [tr.reward for tr in trajectories] == [1.0, 0.0]
+    for tr, action in zip(trajectories, actions, strict=True):
+        assert tr.full_ids == (*prompt, *action)
+        assert tr.action_mask == (False,) * len(prompt) + (True,) * len(action)
+
+
+def test_maintenance_exclusions_cover_individual_user_turns_including_demos() -> None:
+    from aro.data.posttrain_data import normalize_fingerprint  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    original = _rl_batch(tok, 0).tasks
+    for slot in (11, 15):
+        task = original[slot]
+        for turn in task.prompt_turns:
+            if turn.role != "user":
+                continue
+            excluded = frozenset({normalize_fingerprint(turn.content)})
+            replaced = _rl_batch(tok, 0, exclude=excluded).tasks
+            assert replaced[slot].task_id != task.task_id
+            assert turn not in replaced[slot].prompt_turns
+            assert [t.task_id for i, t in enumerate(original) if i != slot] == [
+                t.task_id for i, t in enumerate(replaced) if i != slot
+            ]
+
+
 def test_rl_batch_caps_every_task_at_the_requested_budget() -> None:
     tok = train_tiny_tokenizer(["system user assistant tool run_python Project Aurora DOC-01 SKU-100"], vocab_size=256)
     assert {t.max_new_tokens for t in _rl_batch(tok, 0, max_new_tokens=8, max_seq_len=2048).tasks} == {8}

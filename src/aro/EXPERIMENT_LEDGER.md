@@ -627,3 +627,31 @@ The invoice problem illustrates the remaining gap. All four answers cited the ri
 **Reproduction.** For each batch index 0 through 7, construct all 16 tasks with `_make_rl_task_batch` and shard them on one rank as in `_collect_rl_batch`. Keep slots 4, 8, 9 and 12 in their sharded order. Pass the original group indices and minibatch seed offsets (0 and 31) to `posttrain_rollouts.collect` with seed `42 + 997 × batch_idx`, policy version zero, four draws per prompt, temperature 1, full support and 1,024 action tokens. Use the original prompts, world states, strata and `score_task_ids`. All 512 planned prompts were distinct and passed the exclusion check. The 192 reference responses in the four revised domains passed their verifiers. All 32 deliberately broken programs failed. The 96 prompts outside the CPU subset in the first eight batches matched v7 token for token.
 
 Local replay checked all 152 sampled trajectories against their prompts, action masks, host replies and rewards. The first draw of each of 38 prompts covered 4,937 generated tokens. Maximum replay ratio error was 6.4e-05 against the 0.01 guard. Private records are in `tmp/rl-pilot-v8/cpu/` and `tmp/rl-pilot-v8/fallbacks/` with per-file hashes and replay errors in `tmp/rl-pilot-v8/replayed.json`.
+
+## V5 developer exercises (2026-12-29)
+
+**RL recipe v9 adds 64 software maintenance exercises to the 512-prompt schedule.** In local conversations, repeated patterns included rerunning tests after editing a fix, narrowing a request while preserving previous work, resuming after a failed check and revisiting performance claims after a correction. Only these patterns informed the [synthetic generator](data/posttrain_developer.py). It uses no transcript data at runtime. Slots 11 and 15 replace two word problems per batch. All 448 other prompts match v8, with unchanged one-rank sampling offsets and budgets for 411. The new recipe has its own run name and resume identity.
+
+**Frozen V5 almost never solved these problems unaided.** V5 often wrote Python functions instead of supplying a failing input, or repeated an earlier plan. We used four draws on each of the same 48 problems in each condition. The review form supplied a separate worked example and two proposed answers. The third column of scores reverses only the final suggestions. The counts exclude the 16 open-ended Python repairs.
+
+| Exercise | Unassisted correct | Review correct | Reversed correct | Mixed review groups |
+| --- | ---: | ---: | ---: | ---: |
+| Find a failing regression case | 0/64 | 26/64 | 26/64 | 7/16 |
+| Correct the scope or order of an edit | 1/48 | 16/48 | 10/48 | 7/12 |
+| Resume checks after a failure | 0/48 | 14/48 | 16/48 | 6/12 |
+| Compare clean builds after a correction | 0/32 | 17/32 | 15/32 | 4/8 |
+| **Total** | **1/192** | **73/192** | **67/192** | **24/48** |
+
+One unassisted group contained both a correct and an incorrect answer. The scheduled order produced 24 such groups, the reversed order 22, with 10 in common. In the scheduled order 16 of those 24 groups sampled both proposals. Mixed groups contained 468 action tokens versus 21 unassisted.
+
+**Check for position copying.** Across both orders V5 picked a suggestion on 270/384 draws, choosing correctly 140 times (51.9%). It followed the example's answer position 189 times (70%). The schedule balances the example and final positions independently. Selection was near chance. These exercises supply feedback, but the comparison cannot establish that training will improve independent problem solving. Keep them separate from held-out evaluation.
+
+Removing suggestions from the worked example while preserving its solution and the final suggestions reduced correct draws to 32/192 and 30/192. Each order produced 17 mixed groups. Only 3 and 6 of those groups sampled both alternatives, compared with 16 and 9 in the chosen version. We kept suggestions in the worked example to give the learner more opportunities to compare answers. An earlier wording yielded 69 and 67 correct draws with the same position bias.
+
+**Verifier checks.** The production scorer accepted all 64 references and rejected all 64 earlier drafts. The local sandbox ran only repository fixtures. All 16 patches hard-coding the visible result failed hidden checks. The review grader accepts valid alternatives, including different orders for independent steps. A wider seed sweep found that an unsuccessful proposal in a demonstration could sometimes solve the new request. The generator now rejects any demonstration whose draft or either proposal would earn credit. All 36,864 variants across the nine review families passed the copy and proposal checks after the fix.
+
+**Replay.** Use the [v9 walkthrough](POST_TRAINING.md#developer-exercises) and campaign seed 42. For batch b from 0 to 31 and slot s in {11, 15}, the scheduled seed was `5200000 + 16*b + s`. Index `DEBUG_CYCLE` or `WORKFLOW_CYCLE` by `b % 8`. Use layout `(b // 8 + (b % 8) // 2) % 4`, flip its low bit to swap suggestions, or omit it for unassisted answers. The full 2K and 8K schedules each had 512 distinct prompts disjoint from 15,107 exclusions. No replacements were needed for the developer slots.
+
+The local run followed the [v8 CPU protocol](#v5-focused-rl-checks-2026-12-29) using the 2K schedule, original group IDs and offsets after sharding all 16 tasks. Sample only the two new slots with domain `chat`, using ten PyTorch threads for unassisted answers, six for the final review and eight for the example without suggestions. The program repairs await isolated policy grading.
+
+All 960 sampled answers in these five conditions matched their prefixes, action masks and rewards. First-draw replay for the three table conditions covered 1,740 generated tokens in 144 trajectories with maximum ratio error 3.10e-05 against the 0.01 guard. Local receipts are in `tmp/rl-pilot-v9/guided-replayed.json`. The offline campaign check admitted one frozen pilot. No Modal job, training, held-out evaluation or promotion ran.

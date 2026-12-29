@@ -55,6 +55,12 @@ from aro.data.posttrain_data import (
     verify_build_with_sha,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_developer import (
+    DEBUG_CYCLE,
+    WORKFLOW_CYCLE,
+    make_developer_task,
+    verify_developer_answer,
+)
 from aro.data.posttrain_eval_tasks import (
     PANEL_VERSION,
     generation_tasks,
@@ -976,6 +982,8 @@ _NO_FINGERPRINTS: frozenset[str] = frozenset()
 type _RlSlotKind = Literal[
     "code_broad",
     "chat_broad",
+    "developer_debug",
+    "developer_workflow",
     "math_word",
     "python_tool",
     "math_arithmetic",
@@ -997,11 +1005,11 @@ _RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
     "grounded_missing",
     "warehouse",
     "python_tool",
-    "math_word",
+    "developer_debug",
     "grounded_varied",
     "math_arithmetic",
     "python_tool",
-    "math_word",
+    "developer_workflow",
 )
 _RL_CYCLE_COUNTS = Counter(_RL_TASK_CYCLE)
 _RL_PREFIX_OCC: tuple[int, ...] = tuple(
@@ -1127,6 +1135,13 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             elif kind == "chat_broad":
                 t_ch = _rl_chat(cur_seed)
                 cand = replace(t_ch, max_new_tokens=min(max_new_tokens, 256))
+            elif kind in {"developer_debug", "developer_workflow"}:
+                cycle = DEBUG_CYCLE if kind == "developer_debug" else WORKFLOW_CYCLE
+                repeat, index = divmod(occ, len(cycle))
+                # Each position in an eight-batch cycle sees all four review layouts in 32 batches.
+                exercise = make_developer_task(cur_seed, family=cycle[index], layout=(repeat + index // 2) % 4)
+                stratum = "developer_repair" if exercise.domain == "code" else f"review_{exercise.private_key['developer_kind']}"
+                cand = replace(exercise, max_new_tokens=min(max_new_tokens, exercise.max_new_tokens))
             elif kind == "math_word":
                 wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2")[occ % 2]
                 t_wp = make_word_problem(cur_seed, split="train", difficulty=wp_diff)
@@ -1230,6 +1245,11 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
     if p.stop_reason != "im_end":
         return 0.0, f"bad_stop:{p.stop_reason}"
     pk = task.private_key
+    if "developer_kind" in pk and p.tool_calls:
+        return 0.0, "unexpected_tool_call"
+    if task.domain == "chat" and "developer_kind" in pk:
+        passed, reason = verify_developer_answer(task, p.content)
+        return float(passed), reason
     if task.domain == "chat":
         verifier = verify_chat_eval if pk.get("chat_eval_version") == 2 else verify_compositional_chat
         passed_c, reason_c = verifier(task, p.content)

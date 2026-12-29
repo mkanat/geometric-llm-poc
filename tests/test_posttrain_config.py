@@ -707,6 +707,19 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
         _ = admit(replace(base, stage="calibrate", calibrate_for="pref", pref_method="off", pref_pairs=0))
 
 
+def test_rl_recipe_change_invalidates_pilot_and_rl_resume_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aro.train import posttrain_config  # noqa: PLC0415
+
+    pilot = PostTrainSpec(stage="rl_pilot")
+    pilot_sha = pilot.canonical_sha256()
+    rl_sha = pilot.phase_canonical_sha256("rl")
+    pref_sha = pilot.phase_canonical_sha256("pref")
+    monkeypatch.setattr(posttrain_config, "RL_RECIPE_VERSION", "future")
+    assert pilot.canonical_sha256() != pilot_sha
+    assert pilot.phase_canonical_sha256("rl") != rl_sha
+    assert pilot.phase_canonical_sha256("pref") == pref_sha
+
+
 def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
     """Per-phase budgets isolate stages, job planning skips zero-sized work, and lineage hashes scope cleanly."""
     sft_only = PostTrainSpec(

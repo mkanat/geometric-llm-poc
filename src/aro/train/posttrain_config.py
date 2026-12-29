@@ -135,6 +135,7 @@ DEFAULT_PREF_BATCH_PAIRS = 32
 DEFAULT_PREF_SLOT_POSITIONS = 2_048
 DEFAULT_RL_PROMPTS_PER_BATCH = 16
 DEFAULT_RL_MINIBATCHES_PER_ROLLOUT = 2
+RL_RECIPE_VERSION = "v7"
 DEFAULT_LONG_EXT_TOKENS = 524_288_000
 DEFAULT_LONG_EXT_GLOBAL_BATCH = 131_072
 DEFAULT_EVAL_MAX_NEW_TOKENS = 1_024
@@ -831,6 +832,8 @@ class PostTrainSpec:
             del d["targeted_preferences"]
         if self.stage != "rl_pilot":
             del d["pilot_batches"], d["pilot_min_mixed_frac"]
+        else:
+            d["rl_recipe_version"] = RL_RECIPE_VERSION
         for key in (
             "resume_from",
             "stage",
@@ -900,6 +903,7 @@ class PostTrainSpec:
         elif norm == "rl":
             payload.update(
                 {
+                    "rl_recipe_version": RL_RECIPE_VERSION,
                     "rl_prompts": self.rl_prompts,
                     "group_size": self.group_size,
                     "rl_prompts_per_batch": self.rl_prompts_per_batch,

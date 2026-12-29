@@ -44,6 +44,7 @@ from aro.train.posttrain_config import (
     LOCKED_EVAL_SANDBOX_USD,
     LOCKED_GROUNDED_EVAL_CASES,
     POSTTRAIN_STAGES,
+    RL_RECIPE_VERSION,
     BudgetLedger,
     ScheduledJob,
     ThroughputRates,
@@ -985,8 +986,6 @@ def _expected_stage_input_sha(
     if stage in {"sft", "pref"}:
         return release_manifest_sha256 or None
     if stage == "rl":
-        from aro.train.posttrain_worker import RL_RECIPE_VERSION  # noqa: PLC0415
-
         return f"rl_{RL_RECIPE_VERSION}_seed:{plan.seed}:H:{plan.rl_max_new_tokens}"
     return None
 

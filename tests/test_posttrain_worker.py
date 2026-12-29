@@ -6,6 +6,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1315,11 +1316,11 @@ class _RlBatch(NamedTuple):
 
 
 def test_rl_batches_cover_every_domain_and_fit_an_8k_context() -> None:
-    """Six batches include every answerable grounding variant, short and long contexts, and long warehouse chains."""
+    """Cover paired and varied evidence, all context lengths and long warehouse chains."""
     from aro.data.chat_format import render_generation_prefix  # noqa: PLC0415
 
     tok = train_tiny_tokenizer([_CORPUS_TEXT])
-    batches = [_rl_batch(tok, i) for i in range(6)]
+    batches = [_rl_batch(tok, i) for i in range(8)]
     for batch in batches:
         assert len(batch.tasks) == 16
         assert {t.domain for t in batch.tasks} == {"math", "code", "grounded", "tools", "chat"}
@@ -1328,19 +1329,82 @@ def test_rl_batches_cover_every_domain_and_fit_an_8k_context() -> None:
             prompt = batch.prompt_ids.get(t.task_id) or (0, *render_generation_prefix(tok, t.prompt_turns))
             assert 0 < t.max_new_tokens <= 8192 - len(prompt)
     horizons = {w.max_turns for batch in batches for w in batch.worlds.values()}
-    assert min(horizons) == 4
-    assert max(horizons) > 4
+    assert horizons == {4, 5, 6, 7, 8}
     grounded = [(t, len(b.prompt_ids[t.task_id])) for b in batches for t in b.tasks if t.domain == "grounded"]
-    assert {str(t.private_key["variant"]) for t, _ in grounded} == {"normal", "swapped", "reordered"}
-    assert not any(t.private_key["insufficient"] for t, _ in grounded)
+    assert {str(t.private_key["variant"]) for t, _ in grounded} == {"normal", "swapped", "reordered", "missing"}
+    assert Counter(int(t.group_id.split("_")[3]) for t, _ in grounded) == {256: 12, 4096: 6, 7168: 6}
     assert min(n for _, n in grounded) < 1024
     assert max(n for _, n in grounded) > 4096
 
 
-def test_rl_stratum_sequence_does_not_depend_on_batch_size() -> None:
+def test_rl_pilot_includes_broad_code_and_full_warehouse_routes_at_2k() -> None:
     tok = train_tiny_tokenizer([_CORPUS_TEXT])
-    small = [stratum for i in range(4) for stratum in _rl_batch(tok, i, prompts=4).strata]
-    assert small == _rl_batch(tok, 0).strata
+    batches = [_rl_batch(tok, i, max_seq_len=2048) for i in range(8)]
+    code = [b.tasks[0] for b in batches]
+    assert len({str(t.private_key["category"]) for t in code}) == 8
+    assert all(t.private_key["require_python_block"] and "one ```python``` block" in t.prompt_turns[0].content for t in code)
+    worlds = [w for b in batches for w in b.worlds.values()]
+    assert {(w.max_turns, w.quote_style) for w in worlds} == {
+        (n, style) for n in (4, 5, 6, 7) for style in ("concise", "guided")
+    }
+    for world in worlds:
+        prompt = world.to_task().prompt_turns[-1].content
+        assert "Quote only" in prompt
+        assert str(world.budget_limit) in prompt
+        assert ("tariff before" in prompt) == (world.max_turns >= 6)
+        assert ("carrier after" in prompt) == (world.max_turns >= 7)
+
+
+@pytest.mark.parametrize("exclude_slot", [4, 8])
+def test_rl_grounding_exclusions_replace_both_variants_even_across_batches(exclude_slot: int) -> None:
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    original = _rl_batch(tok, 0).tasks
+    excluded = frozenset({task_prompt_fingerprint(original[exclude_slot])})
+    replaced = _rl_batch(tok, 0, exclude=excluded)
+    small = [_rl_batch(tok, i, prompts=4, exclude=excluded) for i in range(4)]
+    assert [t for b in small for t in b.tasks] == replaced.tasks
+    assert [s for b in small for s in b.strata] == replaced.strata
+    assert [i for i, (a, b) in enumerate(zip(original, replaced.tasks, strict=True)) if a != b] == [4, 8]
+    assert replaced.tasks[4].group_id == replaced.tasks[8].group_id
+
+
+def test_rl_grounding_requires_the_right_price_record_and_adjustment() -> None:
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    for i in range(4):
+        batch = _rl_batch(tok, i)
+        full, missing = batch.tasks[4], batch.tasks[8]
+        assert full.group_id == missing.group_id
+        assert full.task_id != missing.task_id
+        lines = full.prompt_turns[-1].content.splitlines()
+        other = missing.prompt_turns[-1].content.splitlines()
+        changes = [(a, b) for a, b in zip(lines, other, strict=True) if a != b]
+        assert len(changes) == 1
+        assert all("Current unit cost" in line for line in changes[0])
+        units = re.search(r"authorized (\d+) units", full.prompt_turns[-1].content)
+        price = re.search(r"is (\d+) credits", changes[0][0])
+        assert units
+        assert price
+        expected = int(units[1]) * int(price[1])
+        if fee := re.search(r"one-time fee of (\d+)", lines[-1]):
+            expected += int(fee[1])
+        if budget := re.search(r"the (\d+) credit budget", lines[-1]):
+            expected = int(budget[1]) - expected
+        assert full.private_key["answer"] == expected
+        assert missing.private_key["answer"] == "INSUFFICIENT_EVIDENCE"
+        for source in (full, missing):
+            assert source.reference_conversation is not None
+            answer = _encode_turn(tok, source.reference_conversation.turns[-1].content)
+            for target in (full, missing):
+                reward, _ = posttrain_worker.score_task_ids(
+                    target, answer, None, byte_table=bt, sandbox_backend=SubprocessSandboxBackend()
+                )
+                assert reward == pytest.approx(float(source is target))
 
 
 def test_rl_batch_replaces_a_prompt_that_the_release_excludes() -> None:
@@ -1389,8 +1453,11 @@ def test_rl_chat_reward_checks_owner_and_zone_in_the_generated_answer() -> None:
     bt = token_id_byte_table(tok)
     chat = _rl_batch(tok, 1, max_new_tokens=1024, max_seq_len=2048).tasks[1]
     assert chat.task_id == "comp_chat_train_5200017"
-    assert "- Owner: Liam Cho\n- Zone: metro" in chat.prompt_turns[0].content
+    assert [t.role for t in chat.prompt_turns] == ["user", "assistant", "user"]
+    assert "Liam Cho" not in chat.prompt_turns[1].content
+    assert "- Owner: Liam Cho\n- Zone: metro" in chat.prompt_turns[-1].content
     assert chat.reference_conversation
+    assert chat.reference_conversation.turns[:-1] == chat.prompt_turns
     answer = chat.reference_conversation.turns[-1].content
     assert "Owner is Liam Cho" in answer
     assert "Zone is metro" in answer
@@ -1398,6 +1465,7 @@ def test_rl_chat_reward_checks_owner_and_zone_in_the_generated_answer() -> None:
     swapped = answer.replace("Owner is Liam Cho", "Owner is metro").replace("Zone is metro", "Zone is Liam Cho")
     for text, expected in (
         (answer, 1.0),
+        (chat.prompt_turns[1].content, 0.0),
         (paraphrase, 1.0),
         (swapped, 0.0),
         (answer.replace("Owner is Liam Cho", "Owner is metro, according to Liam Cho"), 0.0),
@@ -1891,7 +1959,7 @@ def test_rl_pilot_reports_each_stratum_and_gates_on_mixed_groups(
 
     tok = train_tiny_tokenizer([_BASIC_TEXT])
     batch = _rl_batch(tok, 0, prompts=2, max_new_tokens=1024, max_seq_len=2048)
-    assert batch.strata == ["code_basic", "chat_broad"]
+    assert batch.strata == ["code_broad", "chat_broad"]
     code, chat = batch.tasks
     assert chat.reference_conversation is not None
     golden = _encode_turn(tok, f"```python\n{code.private_key['golden_solution']}\n```")
@@ -1910,7 +1978,7 @@ def test_rl_pilot_reports_each_stratum_and_gates_on_mixed_groups(
     assert res["gate_passed"] is gate_passed
     shared = {"groups": 1, "all_zero": 0, "rollouts": 2, "truncation_rate": 0.0, "invalid_stop_rate": 0.0}
     assert res["strata"] == {
-        "code_basic": {
+        "code_broad": {
             "successes": 2, "mixed_outcomes": 0,
             **shared, "mixed": 0, "mixed_rate": 0.0, "all_one": 1, "success_rate": 1.0,
             "mean_output_tokens": float(len(golden)), "top_failure_reasons": {},
@@ -1987,7 +2055,7 @@ def test_rl_pilot_samples_the_real_policy(
 ) -> None:
     _, res = _run_payload({**pilot_payload, "max_new_tokens": 8}, tmp_path, monkeypatch)
     strata = cast("dict[str, dict[str, object]]", res["strata"])
-    assert {name: (s["groups"], s["rollouts"]) for name, s in strata.items()} == {"code_basic": (1, 2), "chat_broad": (1, 2)}
+    assert {name: (s["groups"], s["rollouts"]) for name, s in strata.items()} == {"code_broad": (1, 2), "chat_broad": (1, 2)}
     assert all(1.0 <= float(str(s["mean_output_tokens"])) <= 8.0 for s in strata.values())
 
 

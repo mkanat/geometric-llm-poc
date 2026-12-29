@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
+type GroundedRequest = Literal["cost", "order", "invoice", "balance"]
 type TaskSplit = Literal["train", "dev", "locked"]
 type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
 type PrimitiveMathOp = Literal["mul", "add_sub", "div_reduce", "compare"]
@@ -1665,12 +1666,15 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     variant: GroundedVariant = "normal",
     split: TaskSplit = "train",
     train_easy: bool = False,
+    request: GroundedRequest = "cost",
 ) -> Task:
     """Generate a split-partitioned multi-document grounding task (strictly zero EOD in prompt)."""
     if budget < 256:
         raise ValueError(f"Grounding budget must be >= 256 tokens, got {budget}")
     if train_easy and split != "train":
         raise ValueError("train_easy is only permitted on split='train'")
+    if request != "cost" and split != "train":
+        raise ValueError("Alternative grounding requests are only permitted on split='train'")
     rng = _rng_for(f"grounded_{split}_easy" if train_easy else f"grounded_{split}", seed)
     for _ in range(256):
         lead = rng.choice(_GROUNDED_NAMES)
@@ -1713,6 +1717,12 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if variant == "missing":
         other_proj = rng.choice([p for p in _GROUNDED_PROJECTS if p != project])
         other_city = rng.choice([c for c in _GROUNDED_CITIES if c not in {city_a, city_b}])
+        if request != "cost":
+            # A close match in just one field is still the wrong price.
+            if rng.getrandbits(1):
+                other_proj = project
+            else:
+                other_city = city_a
         facts[2] = (
             "unrelated_price",
             f"Current unit cost for Project {other_proj} at hub {other_city} is {active_cost} credits.",
@@ -1727,10 +1737,39 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         f"for Project {project} led by {lead} at hub {city_a}. "
         'Reply with JSON: {"answer": <int or "INSUFFICIENT_EVIDENCE">, "evidence_ids": [<DOC IDs>]}.'
     )
+    extra_step = ""
+    if request != "cost":
+        # Draw adjustments independently of the price, even when the supporting record is absent.
+        request_rng = _rng_for("grounded_request", seed)
+        if request == "invoice":
+            fee = request_rng.randint(5, 75)
+            query = f"What should the invoice total be in credits, including a one-time fee of {fee} credits?"
+            extra_step = "\n" + render_add_steps(total, fee)
+            total += fee
+        elif request == "balance":
+            budget_limit = request_rng.randint(20_000, 30_000)
+            query = f"How much of the {budget_limit} credit budget will remain after paying for the order?"
+            extra_step = "\n" + render_sub_steps(budget_limit, total)
+            total = budget_limit - total
+        else:
+            query = "How many credits will we need for the entire order?"
+        question = (
+            f"Check {lead}'s order for Project {project} in {city_a}. {query} "
+            + "Cite the current assignment, quantity and price records. If any is missing, return "
+            + 'INSUFFICIENT_EVIDENCE with no citations. Use JSON {"answer": <int or string>, "evidence_ids": [<DOC IDs>]}.'
+        )
     # Build filler documents in O(N) time to scale cleanly to short / 4K / 8K budgets!
     target_prompt_tokens = int(budget * 0.72)
     max_prompt_tokens = budget - 96
-    base_str = "\n".join(f"[DOC-{i + 1:03d}] {text}" for i, (_, text) in enumerate(docs)) + "\n\n" + question
+    # Keep the same number and placement of fillers when the price record is changed.
+    base_str = "\n".join(
+        f"[DOC-{i + 1:03d}] "
+        + (
+            f"Current unit cost for Project {project} at hub {city_a} is {active_cost} credits."
+            if tag == "unrelated_price" and split == "train" and not train_easy else text
+        )
+        for i, (tag, text) in enumerate(docs)
+    ) + "\n\n" + question
     est_tokens = len(encode_literal(tok, base_str))
     filler_idx = 0
     max_fillers = max(64, budget // 12)
@@ -1784,12 +1823,15 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             f"Assignment: {assign_id}. Units: {order_id}, {units}.\n"
             f"Price: {price_id}, {project}, {city_a}. Match.\n"
             f"{units} units at {active_cost} each.\n"
-            f"{render_mul_steps(units, active_cost)}."
+            f"{render_mul_steps(units, active_cost)}.{extra_step}"
         )
     asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
+    group = f"grounded_{split}_{seed}_{budget}"
+    if request != "cost":
+        group += f"_{request}"
     return Task(
-        task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
-        group_id=f"grounded_{split}_{seed}_{budget}",
+        task_id=f"{group}_{variant}",
+        group_id=group,
         domain="grounded",
         prompt_turns=(user_turn,),
         private_key={
@@ -1895,6 +1937,7 @@ class ToolWorldState:
     catalog_context: str
     canonical_key: str
     quote_only: bool
+    quote_style: Literal["standard", "concise", "guided"] = "standard"
     transitions_done: tuple[str, ...] = ()
     used_call_ids: frozenset[str] = frozenset()
 
@@ -1964,15 +2007,34 @@ def _world_to_task(
     prefix_ctx = f"{world.catalog_context}\n\n" if world.catalog_context else ""
     # The declared tools can quote and check costs. None can place an order.
     request = "We need a quote for" if world.quote_only else "Order"
-    user_turn = ChatTurn(
-        role="user",
-        content=(
+    if world.quote_style == "standard":
+        instructions = (
             f"{prefix_ctx}{request} {world.quantity} units of {world.sku}. Our total budget limit is "
             f"{world.budget_limit} credits. Check inventory, verify warehouse availability "
             "(follow fallback warehouses if any are offline), get a shipment quote"
-            f"{extra_user}, and "
-            'reply with JSON {"total_cost": <int>, "within_budget": <bool>, "warehouse": <str>}.'
-        ),
+            f"{extra_user}, and reply"
+        )
+    else:
+        route = "Check each fallback in order until a warehouse is online."
+        if world.quote_style == "guided":
+            route = (
+                "Look up the inventory. Start at the primary warehouse and check each next_fallback until one is online."
+            )
+        if world.max_turns >= 6:
+            route += " Check the tariff before getting the shipment quote."
+        else:
+            route += " Get a shipment quote."
+        if world.max_turns >= 7:
+            route += " Verify the carrier after that quote."
+        if world.quote_style == "guided":
+            route += " Count each fee once, including handling. An exact budget match is within budget."
+        instructions = (
+            f"{prefix_ctx}Can we get {world.quantity} of {world.sku} delivered for at most "
+            f"{world.budget_limit} credits? Quote only. {route} Reply"
+        )
+    user_turn = ChatTurn(
+        role="user",
+        content=instructions + ' with JSON {"total_cost": <int>, "within_budget": <bool>, "warehouse": <str>}.',
     )
     return Task(
         task_id=world.world_id,

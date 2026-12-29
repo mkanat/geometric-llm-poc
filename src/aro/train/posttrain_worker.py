@@ -62,7 +62,7 @@ from aro.data.posttrain_eval_tasks import (
 from aro.data.posttrain_preferences import preference_generation_task, preference_panel
 from aro.data.posttrain_ranking_eval import make_ranking_eval
 from aro.data.posttrain_tasks import (
-    make_code,
+    make_broad_code,
     make_compositional_chat,
     make_grounded,
     make_math,
@@ -110,6 +110,7 @@ from aro.train.posttrain_config import (
     EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
+    RL_RECIPE_VERSION,
     TARGETED_SIMPO_BATCHES,
     calibration_probes_for_mode,
     eval_baseline_cache_index_relpath,
@@ -206,7 +207,12 @@ if TYPE_CHECKING:
     from aro.data.chat_format import JsonValue, ParsedAssistantTurn
     from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
     from aro.data.posttrain_preferences import Contrast
-    from aro.data.posttrain_tasks import ArithmeticDifficulty, Task, ToolWorldState
+    from aro.data.posttrain_tasks import (
+        ArithmeticDifficulty,
+        GroundedRequest,
+        Task,
+        ToolWorldState,
+    )
     from aro.models.aro_lm import AROLanguageModel
     from aro.train.distributed import DistributedContext
     from aro.train.posttrain_config import CalibrateForMode
@@ -960,22 +966,23 @@ def _load_build_exclusions(
     )
 
 
-RL_RECIPE_VERSION = "v6"
 # The short grounding cell is 256 tokens in every RL and eval stage, including `long_extension`.
 _SHORT_GROUNDED_BUDGET = 256
 _NO_FINGERPRINTS: frozenset[str] = frozenset()
 type _RlSlotKind = Literal[
-    "code_basic",
+    "code_broad",
     "chat_broad",
     "math_word",
     "python_tool",
     "math_arithmetic",
     "grounded_answerable",
+    "grounded_missing",
+    "grounded_varied",
     "warehouse",
 ]
 # Shared by the frozen pilot and training. Measure within-prompt variation on the selected parent.
 _RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
-    "code_basic",
+    "code_broad",
     "chat_broad",
     "python_tool",
     "math_word",
@@ -983,11 +990,11 @@ _RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
     "math_arithmetic",
     "python_tool",
     "math_word",
-    "grounded_answerable",
+    "grounded_missing",
     "warehouse",
     "python_tool",
     "math_word",
-    "grounded_answerable",
+    "grounded_varied",
     "math_arithmetic",
     "python_tool",
     "math_word",
@@ -996,17 +1003,66 @@ _RL_CYCLE_COUNTS = Counter(_RL_TASK_CYCLE)
 _RL_PREFIX_OCC: tuple[int, ...] = tuple(
     sum(1 for prev in _RL_TASK_CYCLE[:idx] if prev == kind) for idx, kind in enumerate(_RL_TASK_CYCLE)
 )
-_RL_ANSWERABLE_GROUNDED: tuple[Literal["normal", "swapped", "reordered"], ...] = (
-    "normal",
-    "swapped",
-    "reordered",
-)
+# One family per category in the pilot, then the remaining ten during training.
+_RL_CODE_FAMILIES = (8, 10, 1, 3, 5, 7, 15, 16, 0, 2, 4, 6, 9, 11, 12, 13, 14, 17)
+_RL_GROUNDED_REQUESTS: tuple[GroundedRequest, ...] = ("cost", "order", "invoice", "balance")
+_RL_GROUNDED_BUDGETS = (_SHORT_GROUNDED_BUDGET, _SHORT_GROUNDED_BUDGET, 4096, 7168)
 
 
 def _rl_slot_kind_and_occ(global_idx: int) -> tuple[_RlSlotKind, int]:
     cycle, pos = divmod(global_idx, len(_RL_TASK_CYCLE))
     kind = _RL_TASK_CYCLE[pos]
     return kind, cycle * _RL_CYCLE_COUNTS[kind] + _RL_PREFIX_OCC[pos]
+
+
+def _rl_chat(seed: int) -> Task:
+    """Show how to fit six facts into a short response using a different training example."""
+    task = make_compositional_chat(seed, split="train")
+    spec = cast("dict[str, JsonValue]", task.private_key["constraints"])
+    # Revision requests already include the complete facts in the previous answer.
+    if len(task.prompt_turns) > 1 or "rewrite_facts" not in spec or spec.get("list_count") == 5:
+        return task
+    if task.reference_conversation is None:
+        raise ValueError("Missing chat reference")
+    facts = cast("dict[str, JsonValue]", spec["rewrite_facts"])
+    for idx in range(512):
+        demo = make_compositional_chat(seed * 1000 + idx, split="train")
+        if demo.private_key["family"] != task.private_key["family"] or demo.reference_conversation is None:
+            continue
+        other = cast("dict[str, JsonValue]", demo.private_key["constraints"])
+        if any(spec.get(k) != other.get(k) for k in ("list_count", "exact_sentences", "bullet_prefix")):
+            continue
+        other_facts = cast("dict[str, JsonValue]", other["rewrite_facts"])
+        if facts["subject"] == other_facts["subject"] or facts["owner"] == other_facts["owner"]:
+            continue
+        turns = (*demo.reference_conversation.turns, *task.prompt_turns)
+        ref = replace(task.reference_conversation, turns=(*turns, task.reference_conversation.turns[-1]))
+        return replace(task, prompt_turns=turns, reference_conversation=ref)
+    return task
+
+
+def _rl_code(seed: int, occ: int) -> Task:
+    """Require the same single-block response format that we test on fresh programs."""
+    family = _RL_CODE_FAMILIES[occ % len(_RL_CODE_FAMILIES)]
+    task = make_broad_code(seed, family=family, split="train")
+    if task.reference_conversation is None:
+        raise ValueError("Missing Python reference")
+    user = task.prompt_turns[0]
+    user = replace(user, content=user.content + "\n\nReturn only the solution in one ```python``` block.")
+    return replace(
+        task,
+        prompt_turns=(user,),
+        private_key={**task.private_key, "require_python_block": True},
+        reference_conversation=replace(task.reference_conversation, turns=(user, task.reference_conversation.turns[-1])),
+    )
+
+
+def _rl_warehouse(seed: int, occ: int, tok: Tokenizer, *, use_long: bool) -> ToolWorldState:
+    """Alternate explicit routing instructions with shorter requests on the same route lengths."""
+    turns = (4, 5, 6, 7, 4, 5, 6, 8 if use_long else 7)[occ % 8]
+    context = (3072 if turns == 6 else 5632) if use_long and turns >= 6 else 0
+    world = make_tool_world(seed, turns=turns, split="train", tok=tok, context_budget=context)
+    return replace(world, quote_style="guided" if occ % 8 < 4 else "concise")
 
 
 def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -1036,11 +1092,11 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             cur_seed = base + i + attempt * 10_000_000
             cand_prefix: tuple[int, ...] | None = None
             cand_world: ToolWorldState | None = None
-            if kind == "code_basic":
-                t_c = make_code(cur_seed, language="python", split="train")
+            if kind == "code_broad":
+                t_c = _rl_code(cur_seed, occ)
                 cand = replace(t_c, max_new_tokens=min(max_new_tokens, 256))
             elif kind == "chat_broad":
-                t_ch = make_compositional_chat(cur_seed, split="train")
+                t_ch = _rl_chat(cur_seed)
                 cand = replace(t_ch, max_new_tokens=min(max_new_tokens, 256))
             elif kind == "math_word":
                 wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2")[occ % 2]
@@ -1056,16 +1112,30 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     difficulty=m_diff,
                 )
                 cand = replace(t_m, max_new_tokens=min(max_new_tokens, max(512, t_m.max_new_tokens)))
-            elif kind == "grounded_answerable":
-                eff_budget = (
-                    (_SHORT_GROUNDED_BUDGET, _SHORT_GROUNDED_BUDGET, 4096, 7168)[occ % 4]
-                    if use_long
-                    else _SHORT_GROUNDED_BUDGET
-                )
-                g_var = _RL_ANSWERABLE_GROUNDED[occ % 3]
-                t_g = make_grounded(
-                    cur_seed, tok, eff_budget, variant=g_var, split="train", train_easy=True
-                )
+            elif kind in {"grounded_answerable", "grounded_missing", "grounded_varied"}:
+                # Rotate the two slots together and offset the independent third task.
+                offset = (occ + occ // 4 + (2 if kind == "grounded_varied" else 0)) % 4
+                budget = _RL_GROUNDED_BUDGETS[offset] if use_long else _SHORT_GROUNDED_BUDGET
+                if kind == "grounded_varied":
+                    t_g = make_grounded(
+                        cur_seed, tok, budget,
+                        variant="swapped" if occ % 2 == 0 else "reordered",
+                        split="train", request=_RL_GROUNDED_REQUESTS[(occ // 2) % 4],
+                    )
+                else:
+                    # Anchor both variants to the same position even across batch boundaries.
+                    # Reject the whole pair if either prompt is held out.
+                    pair_seed = cur_seed - global_idx % len(_RL_TASK_CYCLE) + _RL_TASK_CYCLE.index("grounded_answerable")
+                    request = _RL_GROUNDED_REQUESTS[occ % 4]
+                    complete = make_grounded(pair_seed, tok, budget, split="train", request=request)
+                    missing = make_grounded(
+                        pair_seed, tok, budget, split="train", request=request, variant="missing"
+                    )
+                    if excluded_fingerprints and not excluded_fingerprints.isdisjoint(
+                        task_fingerprints(complete) | task_fingerprints(missing)
+                    ):
+                        continue
+                    t_g = complete if kind == "grounded_answerable" else missing
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_g.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
@@ -1087,27 +1157,13 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 else:
                     cand = t_py
             else:
-                # Curriculum warehouse tool worlds (easy operand range on train; 4/4/6/8-turn when extended).
-                if use_long:
-                    t_turns = (4, 4, 6, 8)[occ % 4]
-                    t_ctx = (0, 0, 3072, 5632)[occ % 4]
-                else:
-                    t_turns = 4
-                    t_ctx = 0
-                w = make_tool_world(
-                    cur_seed,
-                    turns=t_turns,
-                    split="train",
-                    tok=tok,
-                    context_budget=t_ctx,
-                    train_easy=True,
-                )
+                w = _rl_warehouse(cur_seed, occ, tok, use_long=use_long)
                 t = w.to_task()
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
                     # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has generous budget.
-                    tool_turn_reserve = t_turns * (64 + 96)
+                    tool_turn_reserve = w.max_turns * (64 + 96)
                     safe_turn = min(
                         max_new_tokens,
                         max(512, t.max_new_tokens),

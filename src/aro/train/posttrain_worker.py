@@ -127,7 +127,7 @@ from aro.train.posttrain_eval import (
     is_tools_chain_ok,
     promotion_report,
     score_preference_case,
-    summarize_domain,
+    summarize_cases,
     validate_eval_roster,
 )
 from aro.train.posttrain_eval_calibration import dev_timings, price_public_work
@@ -2464,10 +2464,6 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
         all_cases.extend(rep.cases)
     order = {c.case_id: idx for idx, c in enumerate(full_panel.cases)}
     all_cases.sort(key=lambda r: order[r.case_id])
-    by_domain: dict[str, list[EvalCaseResult]] = {}
-    for res in all_cases:
-        by_domain.setdefault(res.domain, []).append(res)
-    domain_metrics = {dom: summarize_domain(dom, by_domain[dom]) for dom in sorted(by_domain)}
     primary_rep = shard_reports[0]
     merged = StageEvalReport(
         stage=stage,
@@ -2475,7 +2471,7 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
         panel_id=full_panel.panel_id,
         panel_sha256=panel_sha256,
         panel_kind=full_panel.panel_kind,
-        domains=domain_metrics,
+        domains=summarize_cases(all_cases),
         cases=tuple(all_cases),
         public_macro=public_macro,
         raw_bpb=primary_rep.raw_bpb,

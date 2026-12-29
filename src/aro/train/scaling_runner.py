@@ -783,7 +783,7 @@ def scaling_numerics_scope(spec: ScalingJobSpec, dev: torch.device) -> Generator
         cpu_threads_scope(dev, 16),
         highest_precision_scope(),
         fast_hopper_mode() if spec.fast_hopper else nullcontext(),
-        hopper_fp8_mode(spec.fp8_mode) if spec.fast_hopper and spec.fp8_mode != "off" else nullcontext(),
+        hopper_fp8_mode(spec.fp8_mode) if spec.fast_hopper else nullcontext(),
     ):
         yield
 

@@ -87,6 +87,12 @@ class PythonScriptResult:
     truncated: bool = False
     infra_error: bool = False
 
+    @property
+    def failure_kind(self) -> str:
+        """Classify a completed, failed run as `'timeout'` or `'runtime_or_assertion_error'`."""
+        err = (self.error or "").lower()
+        return "timeout" if "timeout" in err or "timed_out" in err else "runtime_or_assertion_error"
+
 
 class SandboxBackend(Protocol):
     """Minimal pluggable backend implemented by Modal Sandbox or local test subprocesses."""

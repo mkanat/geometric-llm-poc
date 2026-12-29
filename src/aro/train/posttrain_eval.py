@@ -679,7 +679,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         panel_id=panel.panel_id,
         panel_sha256=panel.sha256() if panel_sha256 is None else panel_sha256,
         panel_kind=panel.panel_kind,
-        domains=_summarize_cases(results),
+        domains=summarize_cases(results),
         cases=tuple(results),
         public_macro=public_macro,
         raw_bpb=raw_bpb if raw_targets > 0 else None,
@@ -743,7 +743,8 @@ def _bootstrap_group_arrays(
     )
 
 
-def _summarize_cases(results: Sequence[EvalCaseResult]) -> dict[str, DomainMetrics]:
+def summarize_cases(results: Sequence[EvalCaseResult]) -> dict[str, DomainMetrics]:
+    """Summarize `results` per domain, in sorted domain order."""
     by_domain: dict[str, list[EvalCaseResult]] = {}
     for res in results:
         by_domain.setdefault(res.domain, []).append(res)
@@ -751,7 +752,7 @@ def _summarize_cases(results: Sequence[EvalCaseResult]) -> dict[str, DomainMetri
 
 
 def _validate_summaries(report: StageEvalReport) -> None:
-    if report.domains != _summarize_cases(report.cases):
+    if report.domains != summarize_cases(report.cases):
         raise ValueError("Evaluation roster and domain summaries disagree")
 
 

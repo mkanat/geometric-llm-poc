@@ -442,11 +442,7 @@ def _run_code_scripts(
             raise SandboxInfraError(f"Code eval sandbox infra error on item {idx}: {res.error}")
         if res.ok:
             return True, None, None
-        raw_err = res.error or "RuntimeError"
-        err = raw_err.lower()
-        if "timeout" in err or "timed_out" in err:
-            return False, "timeout", raw_err
-        return False, "runtime_or_assertion_error", raw_err
+        return False, res.failure_kind, res.error or "RuntimeError"
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         return list(pool.map(_exec_one, scripts))

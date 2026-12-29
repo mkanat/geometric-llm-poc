@@ -326,12 +326,7 @@ def verify_program(tr: Trajectory, backend: SandboxBackend, stop: float) -> Reco
         result = execute_python_script(script, backend=backend, require_completion=True)
         if result.infra_error:
             raise SandboxInfraError("Incomplete transfer sandbox receipt")
-        if result.ok:
-            runs.append("passed")
-        elif "timeout" in (result.error or "").lower() or "timed_out" in (result.error or "").lower():
-            runs.append("timeout")
-        else:
-            runs.append("runtime_or_assertion_error")
+        runs.append("passed" if result.ok else result.failure_kind)
     if runs[0] != runs[1]:
         raise SandboxInfraError("Disagreement on a repeated transfer program")
     return {"script_sha256": hashlib.sha256(script.encode()).hexdigest(), "runs": runs}

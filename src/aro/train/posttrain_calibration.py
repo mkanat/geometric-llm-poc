@@ -96,12 +96,10 @@ class ExactUpdate:
 
 @dataclass(slots=True)
 class UpdateParity:
-    """Compare selected-action updates from the same parent or verified optimizer cursor."""
+    """Compare selected-action updates from the same parent and a fresh optimizer."""
 
     params: Sequence[Tensor]
     opt: torch.optim.Optimizer
-    resume_step: int = 0
-    original_state: list[dict[str, Tensor]] = field(default_factory=list, init=False)
     initial: list[Tensor] = field(init=False)
     rng: dict[str, object] = field(init=False)
     eager_logp: list[Tensor] = field(default_factory=list)
@@ -109,15 +107,9 @@ class UpdateParity:
     deltas: list[Tensor] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        """For a continuation, rewind the moments as well as the weights after each control."""
-        if not self.params or (self.opt.state and not self.resume_step):
-            raise ValueError("SFT qualification requires fresh AdamW or an explicit continuation")
-        if self.resume_step:
-            for p in self.params:
-                state = cast("dict[str, Tensor]", self.opt.state.get(p, {}))
-                if set(state) != {"step", "exp_avg", "exp_avg_sq"} or state["step"].item() != self.resume_step:
-                    raise ValueError("SFT optimizer cursor differs from the continuation")
-                self.original_state.append({k: v.to("cpu", copy=True) for k, v in state.items()})
+        """Record the weights and RNG that every control rewinds to."""
+        if not self.params or self.opt.state:
+            raise ValueError("SFT qualification requires fresh AdamW")
         self.initial = [p.detach().clone() for p in self.params]
         self.rng = capture_local_rng_state(self.params[0].device)
 
@@ -125,13 +117,7 @@ class UpdateParity:
     def _reset(self) -> None:
         for dest, original in zip(self.params, self.initial, strict=True):
             _ = dest.copy_(original)
-        if self.original_state:
-            for p, original in zip(self.params, self.original_state, strict=True):
-                current = cast("dict[str, Tensor]", self.opt.state[p])
-                for key, value in original.items():
-                    _ = current[key].copy_(value)
-        else:
-            self.opt.state.clear()
+        self.opt.state.clear()
         self.opt.zero_grad(set_to_none=True)
         _check_rng(self.rng, self.params[0].device)
 
@@ -176,7 +162,6 @@ class SftCalibration:
     """Time real updates and checkpoint publication separately from disposable controls."""
 
     start: float
-    start_step: int = 0
     startup_s: float = 0.0
     excluded_s: float = 0.0
     step_s: list[float] = field(default_factory=list)
@@ -211,8 +196,7 @@ class SftCalibration:
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         self.reload_s = time.perf_counter() - start
-        end = self.start_step + TRIAL_STEPS
-        if snap.step != end or snap.data_cursor != end or snap.consumed_tokens != end * 65_536:
+        if snap.step != TRIAL_STEPS or snap.data_cursor != TRIAL_STEPS or snap.consumed_tokens != TRIAL_STEPS * 65_536:
             raise ValueError("Incomplete SFT calibration boundary")
         before.verify(params, opt)
 

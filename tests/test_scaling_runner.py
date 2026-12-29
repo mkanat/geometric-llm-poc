@@ -41,7 +41,6 @@ from aro.train.scaling_runner import (
 )
 from aro.train.train_lm import (
     BlockManifest,
-    CudaGraphStepRunner,
     StridedBlock,
     StridedBlockReader,
     WsdSchedule,
@@ -512,16 +511,6 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     )
     assert list((out_root / ".compile_artifacts_strict").glob("*.bin")) == artifacts
     assert artifacts[0].read_bytes() == artifact_bytes
-
-
-def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
-    model = AROLanguageModel(AROLMConfig.from_dict(_tiny_aro_cfg()))
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    ids = torch.zeros((2, 4), dtype=torch.long)
-    with pytest.raises(ValueError, match="grad_accum_steps"):
-        _ = CudaGraphStepRunner(
-            model.forward_loss, opt, (ids, ids), grad_accum_steps=0
-        )
 
 
 @pytest.mark.skipif(

@@ -645,7 +645,7 @@ def eager_accum_step(
     microbatches: Sequence[tuple[Tensor, Tensor]],
     dev: torch.device,
     *,
-    loss_scale: float | None = None,
+    loss_scale: float,
 ) -> Tensor:
     """Zero grads, accumulate scaled eager backward over `microbatches`, return detached loss.
 
@@ -654,10 +654,9 @@ def eager_accum_step(
     if not microbatches:
         raise ValueError("microbatches must be non-empty")
     opt.zero_grad(set_to_none=True)
-    scale = (1.0 / float(len(microbatches))) if loss_scale is None else float(loss_scale)
     total: Tensor | None = None
     for xb, yb in microbatches:
-        scaled = loss_fn(xb.to(dev), yb.to(dev)) * scale
+        scaled = loss_fn(xb.to(dev), yb.to(dev)) * loss_scale
         backward_loss(scaled)
         total = scaled.detach().clone() if total is None else total + scaled.detach()
     return cast("Tensor", total)

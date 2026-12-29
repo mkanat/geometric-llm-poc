@@ -39,7 +39,6 @@ class Arch717MSpec:
     scalar_dim: int
     ffn_dim: int
     n_heads: int
-    metric_head_dim: int
     est_tok_per_s: float
 
 
@@ -51,7 +50,6 @@ ARCH_717M_SPECS: dict[Arch717MName, Arch717MSpec] = {
         scalar_dim=1536,
         ffn_dim=5120,
         n_heads=6,
-        metric_head_dim=128,
         est_tok_per_s=46_000.0,
     ),
     "c8": Arch717MSpec(
@@ -61,7 +59,6 @@ ARCH_717M_SPECS: dict[Arch717MName, Arch717MSpec] = {
         scalar_dim=1536,
         ffn_dim=4992,
         n_heads=6,
-        metric_head_dim=128,
         est_tok_per_s=44_000.0,
     ),
     "14l": Arch717MSpec(
@@ -71,7 +68,6 @@ ARCH_717M_SPECS: dict[Arch717MName, Arch717MSpec] = {
         scalar_dim=2048,
         ffn_dim=5760,
         n_heads=8,
-        metric_head_dim=128,
         est_tok_per_s=52_000.0,
     ),
 }
@@ -175,7 +171,7 @@ def build_717m_aro_cfg(
         n_heads=spec.n_heads,
         scalar_dim=spec.scalar_dim,
         scalar_ffn_hidden_dims=(spec.ffn_dim,) * spec.n_layers,
-        scalar_metric_head_dims=(spec.metric_head_dim,) * spec.n_layers,
+        scalar_metric_head_dims=(128,) * spec.n_layers,
         attn_log2_power=4,
         readout_log2_power=7,
     )

@@ -93,7 +93,7 @@ if TYPE_CHECKING:
     from aro.kernels import FP8Mode
     from aro.nn_utils import OptimizerMode, PrecisionMode
     from aro.spec_parsing import ModelKind
-    from aro.train.train_lm import CooldownCurve
+    from aro.train.train_lm import CooldownCurve, MaskedTextEvalMetrics
 
 type BpbAccountingKind = Literal["exact_target_bytes"]
 type BatchReaderMode = Literal["strided"]
@@ -509,13 +509,13 @@ def _save_resume_checkpoint(
         "tokenizer_hash": rt.manifest.tokenizer_sha256,
         "corpus_manifest_hash": rt.manifest.train.sha256,
         "lineage_sha256": rt.lineage_sha256,
-        "parent_checkpoint_sha256": st.parent_checkpoint_sha256,
+        "parent_checkpoint_sha256": st.progress.parent_checkpoint_sha256,
         "phase_origin_checkpoint_sha256": st.phase_origin_checkpoint_sha256,
-        "attempt_id": st.attempt_id,
+        "attempt_id": st.progress.attempt_id,
         "code_revision": current_git_revision(),
         "precision": spec.precision,
-        "cumulative_clipped_steps": st.telemetry_counters["cumulative_clipped_steps"],
-        "nonfinite_events": st.telemetry_counters["nonfinite_events"],
+        "cumulative_clipped_steps": st.progress.cumulative_clipped_steps,
+        "nonfinite_events": st.progress.nonfinite_events,
         "history": [asdict(h) for h in st.history],
     }
     write_checkpoint(path, payload)
@@ -729,13 +729,8 @@ def _restore_resume_state(
     )
 
 
-def build_scaling_optimizer(
-    model: AROLanguageModel,
-    spec: ScalingJobSpec,
-    *,
-    use_fused: bool = True,
-) -> torch.optim.Optimizer:
-    """Build the production scaling-segment optimizer (`use_fused=False` gives the eager reference)."""
+def build_scaling_optimizer(model: AROLanguageModel, spec: ScalingJobSpec) -> torch.optim.Optimizer:
+    """Build the production scaling-segment optimizer."""
     return build_model_optimizer(
         model,
         ModelOptimizerConfig(
@@ -744,7 +739,6 @@ def build_scaling_optimizer(
             betas=(0.9, spec.beta2),
             weight_decay=spec.weight_decay,
             emb_weight_decay=spec.emb_weight_decay,
-            use_fused=use_fused,
         ),
     )
 
@@ -959,8 +953,8 @@ def step_microbatches(  # noqa: PLR0914
     spec: ScalingJobSpec,
     cursor: int,
     *,
-    rank: int = 0,
-    world_size: int = 1,
+    rank: int,
+    world_size: int,
 ) -> tuple[list[tuple[Tensor, Tensor]], int]:
     """Read this rank's microbatches (or all microbatches when `world_size=1`) plus global next cursor."""
     local_ga = spec.grad_accum_steps // world_size
@@ -1014,7 +1008,7 @@ def execute_step_update(
     step_idx: int,
     cursor: int,
     *,
-    count_eods: bool = True,
+    count_eods: bool,
 ) -> tuple[Tensor, Tensor, float, int, int]:
     """Run one WSD optimizer update; return `(loss, grad_norm, lr, next_cursor, eod_count)`."""
     lr_now = wsd_lr(step_idx, rt.schedule)
@@ -1083,6 +1077,17 @@ def execute_step_update(
 
 
 @dataclass(slots=True)
+class _AttemptProgress:
+    """What one attempt has reached so far, which a failure receipt reports."""
+
+    attempt_id: str
+    last_step_reached: int = 0
+    parent_checkpoint_sha256: str | None = None
+    cumulative_clipped_steps: int = 0
+    nonfinite_events: int = 0
+
+
+@dataclass(slots=True)
 class _SegmentLoopState:
     global_step: int
     tokens_seen: int
@@ -1093,13 +1098,7 @@ class _SegmentLoopState:
     clipped_steps_t: Tensor
     max_grad_norm_t: Tensor
     nonfinite_any_t: Tensor
-    telemetry_counters: dict[str, int]
-    dev_nll: float = 0.0
-    dev_bpb: float = 0.0
-    dev_scored_targets: int = 0
-    dev_scored_utf8_bytes: int = 0
-    attempt_id: str = ""
-    parent_checkpoint_sha256: str | None = None
+    progress: _AttemptProgress
     phase_origin_checkpoint_sha256: str | None = None
 
 
@@ -1135,13 +1134,13 @@ def _sync_interval_telemetry(
     train_loss = float(loss_t.item())
     grad_norm = float(grad_norm_t.item())
     if bool(st.nonfinite_any_t.item()) or not math.isfinite(train_loss) or not math.isfinite(grad_norm):
-        st.telemetry_counters["nonfinite_events"] += 1
+        st.progress.nonfinite_events += 1
         raise RuntimeError(
             f"Non-finite training state at step {st.global_step}: "
             + f"loss={train_loss}, grad_norm={grad_norm}"
         )
     clipped_interval = int(st.clipped_steps_t.item())
-    st.telemetry_counters["cumulative_clipped_steps"] += clipped_interval
+    st.progress.cumulative_clipped_steps += clipped_interval
     max_gn_interval = float(st.max_grad_norm_t.item())
     _ = st.clipped_steps_t.zero_()
     _ = st.max_grad_norm_t.zero_()
@@ -1172,7 +1171,7 @@ def dev_eval_shape(spec: ScalingJobSpec) -> tuple[int, int]:
     return total // eval_mb, eval_mb
 
 
-def _eval_dev_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> tuple[float, float, int, int]:
+def _eval_dev_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> MaskedTextEvalMetrics:
     """Evaluate exact masked target-byte dev NLL and BPB in strict FP32."""
     eval_n_batches, eval_batch_size = dev_eval_shape(spec)
     ctx = rt.dist_ctx
@@ -1181,7 +1180,7 @@ def _eval_dev_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> tuple[float
         return allreduce_sum_tensor_(t, ctx)
 
     with highest_precision_scope(), aro_runtime_mode("reference"):
-        m = exact_masked_text_bpb(
+        return exact_masked_text_bpb(
             rt.model,
             rt.dev_data,
             rt.dev_byte_lengths,
@@ -1194,7 +1193,6 @@ def _eval_dev_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> tuple[float
             world_size=ctx.world_size,
             reduce_fn=_reduce_sum,
         )
-        return m.mean_nll, m.bpb, m.scored_targets, m.scored_utf8_bytes
 
 
 def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
@@ -1215,12 +1213,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
     tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
         1e-6, time.perf_counter() - last_eval_t
     )
-    (
-        st.dev_nll,
-        st.dev_bpb,
-        st.dev_scored_targets,
-        st.dev_scored_utf8_bytes,
-    ) = _eval_dev_reference(rt, spec)
+    dev_m = _eval_dev_reference(rt, spec)
     opt_group_lrs = {
         f"g{i}_{g.get('kind', 'default')}": float(cast("float", g["lr"]))
         for i, g in enumerate(rt.opt.param_groups)
@@ -1232,18 +1225,18 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         lr=lr_now,
         train_loss=train_loss,
         grad_norm=grad_norm,
-        dev_nll=st.dev_nll,
-        dev_ppl=uncapped_ppl(st.dev_nll),
-        dev_bpb=st.dev_bpb,
+        dev_nll=dev_m.mean_nll,
+        dev_ppl=uncapped_ppl(dev_m.mean_nll),
+        dev_bpb=dev_m.bpb,
         tokens_per_sec=tps,
         eod_count=eod_count,
         grad_clipped=grad_norm > spec.grad_clip,
         clipped_steps_interval=clipped_interval,
         max_grad_norm_interval=max_gn_interval,
         dev_bpb_kind="exact_target_bytes",
-        dev_scored_targets=st.dev_scored_targets,
-        dev_scored_utf8_bytes=st.dev_scored_utf8_bytes,
-        dev_nll_sum=st.dev_nll * float(st.dev_scored_targets),
+        dev_scored_targets=dev_m.scored_targets,
+        dev_scored_utf8_bytes=dev_m.scored_utf8_bytes,
+        dev_nll_sum=dev_m.mean_nll * float(dev_m.scored_targets),
         optimizer_group_lrs=opt_group_lrs,
     )
     st.history.append(entry)
@@ -1251,7 +1244,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         vram_now = peak_vram_mib(rt.dev)
         rec = {
             "run_name": spec.run_name,
-            "attempt_id": st.attempt_id,
+            "attempt_id": st.progress.attempt_id,
             "timestamp_s": round(time.time(), 2),
             "step": entry.step,
             "target_steps": spec.target_steps,
@@ -1262,8 +1255,8 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
             "grad_norm": round(entry.grad_norm, 6),
             "max_grad_norm_interval": round(entry.max_grad_norm_interval, 6),
             "clipped_steps_interval": entry.clipped_steps_interval,
-            "cumulative_clipped_steps": st.telemetry_counters["cumulative_clipped_steps"],
-            "nonfinite_events": st.telemetry_counters["nonfinite_events"],
+            "cumulative_clipped_steps": st.progress.cumulative_clipped_steps,
+            "nonfinite_events": st.progress.nonfinite_events,
             "dev_nll": round(entry.dev_nll, 6),
             "dev_bpb": round(entry.dev_bpb, 6),
             "dev_ppl": round(entry.dev_ppl, 4),
@@ -1306,14 +1299,14 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
                     "phase": spec.corpus_phase,
                     "tokens_seen": st.tokens_seen,
                     "distinct_tokens_seen": st.distinct_tokens,
-                    "dev_nll": st.dev_nll,
-                    "dev_bpb": st.dev_bpb,
-                    "dev_scored_targets": st.dev_scored_targets,
-                    "dev_scored_utf8_bytes": st.dev_scored_utf8_bytes,
+                    "dev_nll": entry.dev_nll,
+                    "dev_bpb": entry.dev_bpb,
+                    "dev_scored_targets": entry.dev_scored_targets,
+                    "dev_scored_utf8_bytes": entry.dev_scored_utf8_bytes,
                     "tokenizer_hash": rt.manifest.tokenizer_sha256,
                     "corpus_manifest_hash": rt.manifest.train.sha256,
                     "lineage_sha256": rt.lineage_sha256,
-                    "attempt_id": st.attempt_id,
+                    "attempt_id": st.progress.attempt_id,
                 },
             )
         if st.global_step != end_target:
@@ -1442,6 +1435,7 @@ def _finalize_segment_result(  # noqa: PLR0914
         )
         for layer in rt.model.aro_layers
     ]
+    last_entry = st.history[-1]
     result = ScalingSegmentResult(
         run_name=spec.run_name,
         model_kind=spec.model_kind,
@@ -1463,19 +1457,19 @@ def _finalize_segment_result(  # noqa: PLR0914
         elapsed_seconds=elapsed,
         tokens_per_sec=float((st.global_step - start_step) * toks_per_step) / elapsed,
         peak_vram_mib=peak_mib,
-        final_dev_nll=st.dev_nll,
-        final_dev_ppl=uncapped_ppl(st.dev_nll),
-        final_dev_bpb=st.dev_bpb,
+        final_dev_nll=last_entry.dev_nll,
+        final_dev_ppl=last_entry.dev_ppl,
+        final_dev_bpb=last_entry.dev_bpb,
         resume_checkpoint_path=str(resume_out),
         saved_milestones=tuple(st.saved_milestones),
         history=tuple(st.history),
         emb_geometry=emb_geom,
-        attempt_id=st.attempt_id,
+        attempt_id=st.progress.attempt_id,
         lineage_sha256=rt.lineage_sha256,
         fp8_mode=spec.fp8_mode,
-        dev_scored_targets=st.dev_scored_targets,
-        dev_scored_utf8_bytes=st.dev_scored_utf8_bytes,
-        parent_checkpoint_sha256=st.parent_checkpoint_sha256,
+        dev_scored_targets=last_entry.dev_scored_targets,
+        dev_scored_utf8_bytes=last_entry.dev_scored_utf8_bytes,
+        parent_checkpoint_sha256=st.progress.parent_checkpoint_sha256,
         telemetry_schema_version="aro_scaling_v2",
         probe_manifest_sha256=probe_sha,
         precision_diagnostics={
@@ -1483,7 +1477,7 @@ def _finalize_segment_result(  # noqa: PLR0914
             "fast_hopper": spec.fast_hopper,
             "fp8_mode": spec.fp8_mode,
             "applicability": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
-            "nonfinite_events": st.telemetry_counters["nonfinite_events"],
+            "nonfinite_events": st.progress.nonfinite_events,
         },
         geometry_diagnostics={
             "applicability": "applicable",
@@ -1511,8 +1505,8 @@ def _finalize_segment_result(  # noqa: PLR0914
             run_dir,
             spec=spec,
             result=result,
-            cumulative_clipped_steps=st.telemetry_counters["cumulative_clipped_steps"],
-            nonfinite_events=st.telemetry_counters["nonfinite_events"],
+            cumulative_clipped_steps=st.progress.cumulative_clipped_steps,
+            nonfinite_events=st.progress.nonfinite_events,
             module_grad_norms=_measure_module_grad_norms(rt.model),
             optimizer_components=opt_components,
         )
@@ -1664,7 +1658,7 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
             fork_raw = dict(ckpt_raw)
             fork_raw["phase_origin_checkpoint_sha256"] = sha256_file(ckpt_path)
             write_checkpoint(imm_ckpt_path, fork_raw)
-        elif not imm_ckpt_path.is_file() or ckpt_path.resolve() != imm_ckpt_path.resolve():
+        else:
             _atomic_link_or_copy(ckpt_path, imm_ckpt_path)
         _ensure_inference_checkpoint_from_resume(
             run_dir,
@@ -1772,14 +1766,11 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
     data_root: Path,
     run_dir: Path,
     device: str,
-    attempt_id: str,
-    parent_ckpt_sha: str | None,
+    progress: _AttemptProgress,
     phase_origin_ckpt_sha: str | None,
-    step_tracker: list[int],
-    telemetry_counters: dict[str, int],
     dist_ctx: DistributedContext,
-    preloaded_ckpt: dict[str, object] | None = None,
-    preloaded_manifest: PackedCorpusManifest | None = None,
+    preloaded_ckpt: dict[str, object] | None,
+    preloaded_manifest: PackedCorpusManifest | None,
 ) -> ScalingSegmentResult:
     dev = resolve_device(device)
     with scaling_numerics_scope(spec, dev):
@@ -1801,9 +1792,7 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
             clipped_steps_t=torch.zeros((), device=rt.dev, dtype=torch.long),
             max_grad_norm_t=torch.zeros((), device=rt.dev, dtype=prec_dt),
             nonfinite_any_t=torch.zeros((), device=rt.dev, dtype=torch.bool),
-            telemetry_counters=telemetry_counters,
-            attempt_id=attempt_id,
-            parent_checkpoint_sha256=parent_ckpt_sha,
+            progress=progress,
             phase_origin_checkpoint_sha256=phase_origin_ckpt_sha,
         )
         if preloaded_ckpt is not None:
@@ -1813,13 +1802,12 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                 st.distinct_tokens,
                 st.data_cursor,
                 st.history,
-                telemetry_counters["cumulative_clipped_steps"],
-                telemetry_counters["nonfinite_events"],
+                progress.cumulative_clipped_steps,
+                progress.nonfinite_events,
             ) = _restore_resume_state(preloaded_ckpt, rt)
-            preloaded_ckpt = None
             if spec.reset_data_cursor:
                 st.data_cursor = 0
-        step_tracker[0] = st.global_step
+        progress.last_step_reached = st.global_step
 
         start_step = st.global_step
         end_target = min(spec.target_steps, start_step + spec.segment_steps)
@@ -1867,7 +1855,7 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                 count_eods=is_eval_step,
             )
             st.global_step = step
-            step_tracker[0] = step
+            progress.last_step_reached = step
             st.tokens_seen += toks_per_step
             u_end = min(st.data_cursor, len(replay_prefix) - 1)
             u_start = min(prev_cursor, u_end)
@@ -1905,10 +1893,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
     output_root: Path,
     run_dir: Path,
     device: str,
-    attempt_id: str,
-    step_tracker: list[int],
-    parent_sha_holder: list[str | None],
-    telemetry_counters: dict[str, int],
+    progress: _AttemptProgress,
     dist_ctx: DistributedContext,
 ) -> ScalingSegmentResult:
     if spec.segment_steps <= 0 or spec.target_steps <= 0:
@@ -1922,7 +1907,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
         resumed_step, ckpt_raw, peek_manifest = _peek_and_validate_resume_step(
             ckpt_path, spec, data_root
         )
-        step_tracker[0] = resumed_step
+        progress.last_step_reached = resumed_step
         if resumed_step == spec.target_steps:
             barrier(dist_ctx)
             finished: ScalingSegmentResult | None = None
@@ -1945,9 +1930,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
             return finished
         same_run_dir = ckpt_path.parent.resolve() == run_dir.resolve()
         if dist_ctx.is_primary and not spec.reset_data_cursor and same_run_dir:
-            imm_ckpt_path = run_dir / f"resume_step_{resumed_step:06d}.pt"
-            if not imm_ckpt_path.is_file() or ckpt_path.resolve() != imm_ckpt_path.resolve():
-                _atomic_link_or_copy(ckpt_path, imm_ckpt_path)
+            _atomic_link_or_copy(ckpt_path, run_dir / f"resume_step_{resumed_step:06d}.pt")
             _ensure_inference_checkpoint_from_resume(
                 run_dir,
                 resumed_step,
@@ -1957,7 +1940,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
                 lineage_sha256=compute_run_lineage_sha256(spec, peek_manifest),
             )
         parent_sha = sha256_file(ckpt_path) if dist_ctx.is_primary else None
-        parent_sha_holder[0] = parent_sha
+        progress.parent_checkpoint_sha256 = parent_sha
         is_cross_run_origin = spec.reset_data_cursor or not same_run_dir
         saved_origin = ckpt_raw["phase_origin_checkpoint_sha256"]
         phase_origin_sha = (
@@ -1975,11 +1958,8 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
         data_root=data_root,
         run_dir=run_dir,
         device=device,
-        attempt_id=attempt_id,
-        parent_ckpt_sha=parent_sha_holder[0],
+        progress=progress,
         phase_origin_ckpt_sha=phase_origin_sha,
-        step_tracker=step_tracker,
-        telemetry_counters=telemetry_counters,
         dist_ctx=dist_ctx,
         preloaded_ckpt=preloaded_ckpt,
         preloaded_manifest=preloaded_manifest,
@@ -2009,9 +1989,7 @@ def run_scaling_segment(
     ctx = DistributedContext() if dist_ctx is None else dist_ctx
     run_dir = output_root / spec.run_name
     attempt_id = f"att_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-    parent_sha_holder: list[str | None] = [None]
-    step_tracker = [0]
-    telemetry_counters: dict[str, int] = {"cumulative_clipped_steps": 0, "nonfinite_events": 0}
+    progress = _AttemptProgress(attempt_id=attempt_id)
     try:
         return _execute_scaling_segment_inner(
             spec,
@@ -2019,10 +1997,7 @@ def run_scaling_segment(
             output_root=output_root,
             run_dir=run_dir,
             device=device,
-            attempt_id=attempt_id,
-            step_tracker=step_tracker,
-            parent_sha_holder=parent_sha_holder,
-            telemetry_counters=telemetry_counters,
+            progress=progress,
             dist_ctx=ctx,
         )
     except Exception as exc:
@@ -2036,11 +2011,11 @@ def run_scaling_segment(
                 "corpus_phase": spec.corpus_phase,
                 "fp8_mode": spec.fp8_mode,
                 "world_size": ctx.world_size,
-                "last_step_reached": step_tracker[0],
+                "last_step_reached": progress.last_step_reached,
                 "target_steps": spec.target_steps,
-                "parent_checkpoint_sha256": parent_sha_holder[0],
-                "cumulative_clipped_steps": telemetry_counters["cumulative_clipped_steps"],
-                "nonfinite_events": telemetry_counters["nonfinite_events"],
+                "parent_checkpoint_sha256": progress.parent_checkpoint_sha256,
+                "cumulative_clipped_steps": progress.cumulative_clipped_steps,
+                "nonfinite_events": progress.nonfinite_events,
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
                 "timestamp_unix": time.time(),
@@ -2055,14 +2030,14 @@ def run_scaling_segment(
                         "status": "failed",
                         "run_name": spec.run_name,
                         "attempt_id": attempt_id,
-                        "parent_checkpoint_sha256": parent_sha_holder[0],
-                        "last_step_reached": step_tracker[0],
+                        "parent_checkpoint_sha256": progress.parent_checkpoint_sha256,
+                        "last_step_reached": progress.last_step_reached,
                         "target_steps": spec.target_steps,
                         "counters": {
-                            "last_step_reached": step_tracker[0],
+                            "last_step_reached": progress.last_step_reached,
                             "target_steps": spec.target_steps,
-                            "cumulative_clipped_steps": telemetry_counters["cumulative_clipped_steps"],
-                            "nonfinite_events": telemetry_counters["nonfinite_events"],
+                            "cumulative_clipped_steps": progress.cumulative_clipped_steps,
+                            "nonfinite_events": progress.nonfinite_events,
                         },
                         "error_type": type(exc).__name__,
                         "error_message": str(exc),

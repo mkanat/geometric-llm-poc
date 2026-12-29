@@ -135,7 +135,7 @@ def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     dev = torch.device("cpu")
     for step in range(3):
         xb, yb = next_strided_packed_batch(data, step, effective_batch=2, seq_len=12)
-        loss = eager_accum_step(aro.forward_loss, opt, [(xb, yb)], dev)
+        loss = eager_accum_step(aro.forward_loss, opt, [(xb, yb)], dev, loss_scale=1.0)
         assert math.isfinite(float(loss.item()))
         step_optimizer(opt)
 
@@ -248,7 +248,7 @@ def test_eval_and_step_helpers_leave_training_mode_unchanged(
     assert math.isfinite(float(model.forward_loss(xb, yb).item()))
     opt = build_adamw(model.parameters(), lr=1e-3, use_fused=False)
     with pytest.raises(ValueError, match="non-empty"):
-        _ = eager_accum_step(model.forward_loss, opt, [], torch.device("cpu"))
+        _ = eager_accum_step(model.forward_loss, opt, [], torch.device("cpu"), loss_scale=1.0)
 
 
 def test_write_checkpoint_never_leaves_a_torn_file(tmp_path: Path) -> None:

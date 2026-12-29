@@ -123,11 +123,9 @@ def _compiled_code_fingerprint() -> str:
     aro_root = Path(__file__).resolve().parent.parent
     h = hashlib.sha256()
     for rel in _COMPILED_SOURCE_RELPATHS:
-        p = aro_root / rel
-        if p.is_file():
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((aro_root / rel).read_bytes())
     return h.hexdigest()[:16]
 
 

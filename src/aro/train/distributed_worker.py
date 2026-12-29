@@ -56,11 +56,7 @@ def _parse_args() -> _WorkerArgs:
 
 
 @contextmanager
-def torchrun_process_group(
-    device_type: str = "auto",
-    *,
-    timeout_minutes: int = 30,
-) -> Generator[tuple[DistributedContext, str]]:
+def torchrun_process_group(device_type: str) -> Generator[tuple[DistributedContext, str]]:
     """Initialize and cleanly tear down a single-node `torchrun` process group."""
     ctx = DistributedContext(
         rank=int(os.environ["RANK"]),
@@ -76,7 +72,7 @@ def torchrun_process_group(
         dev_str = "cpu"
         backend = "gloo"
 
-    dist.init_process_group(backend=backend, timeout=dt.timedelta(minutes=timeout_minutes))
+    dist.init_process_group(backend=backend, timeout=dt.timedelta(minutes=30))
     try:
         yield ctx, dev_str
     finally:

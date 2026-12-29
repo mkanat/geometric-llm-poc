@@ -2266,7 +2266,6 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     texts,
                     lengths=wt_lens,
                     tail_tokens=tail_toks,
-                    task="wikitext103",
                     nll_sums_out=wiki_sums,
                     stop_deadline_unix=stop_deadline_unix,
                 )

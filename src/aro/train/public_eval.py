@@ -46,6 +46,7 @@ from aro.data.benchmark_registry import (
 from aro.data.scaling_corpus import (
     atomic_write_json,
     load_verified_tokenizer,
+    sha256_file,
     token_utf8_byte_lengths,
 )
 from aro.inference import StaticInferenceSession
@@ -83,17 +84,9 @@ class LongContextScores:
     corrupted: NDArray[np.float64] | None
 
 
-def select_long_docs(
-    docs: Sequence[Sequence[int]], num_tokens: int, max_docs: int = 0
-) -> list[list[int]]:
-    """Return the first `max_docs` (all when `<= 0`) docs with `>= num_tokens` tokens."""
-    out: list[list[int]] = []
-    for doc in docs:
-        if len(doc) >= num_tokens:
-            out.append(list(doc[:num_tokens]))
-            if 0 < max_docs <= len(out):
-                break
-    return out
+def select_long_docs(docs: Sequence[Sequence[int]], num_tokens: int) -> list[list[int]]:
+    """Return the first `num_tokens` tokens of every doc with `>= num_tokens` tokens."""
+    return [list(doc[:num_tokens]) for doc in docs if len(doc) >= num_tokens]
 
 
 def corrupt_oldest_half(docs: Sequence[Sequence[int]], context_len: int) -> list[list[int]]:
@@ -629,19 +622,18 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
     *,
     lengths: tuple[int, ...] = (128, 256, 512, 1024),
     tail_tokens: int = 32,
-    task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
     nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
-    """Matched-target zero-shot long-context BPB/NLL/PPL across `lengths`."""
+    """Matched-target zero-shot WikiText-103 long-context BPB/NLL/PPL across `lengths`."""
     return _evaluate_long_ids(
         model,
         tok,
         (tok.encode(text, add_special_tokens=False).ids for text in texts),
         lengths,
         tail_tokens,
-        task=task,
+        task="wikitext103",
         predictions_out=predictions_out,
         nll_sums_out=nll_sums_out,
         stop_deadline_unix=stop_deadline_unix,
@@ -655,7 +647,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
     lengths: tuple[int, ...],
     tail_tokens: int,
     *,
-    task: str = "wikitext103",
+    task: str,
     predictions_out: list[JsonObject] | None = None,
     nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
@@ -1085,7 +1077,6 @@ def _score_single_task(
             texts,
             lengths=(128, 256, 512, 1024),
             tail_tokens=32,
-            task="wikitext103",
             predictions_out=predictions_out,
         )
     choice_exs = [
@@ -1114,13 +1105,14 @@ def _load_verified_tokenizer(
     expected_sha256: str | None = None,
 ) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
-    tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
     tok = load_verified_tokenizer(
         tok_path,
         expected_sha256=expected_sha256,
         expected_vocab_size=expected_vocab,
         expected_eod_id=expected_eod_id,
     )
+    # A given SHA has just been verified against the file.
+    tok_sha = sha256_file(tok_path) if expected_sha256 is None else expected_sha256.lower()
     return tok, tok_sha
 
 

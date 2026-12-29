@@ -297,10 +297,6 @@ def test_select_long_docs_truncates_and_skips_short_documents() -> None:
         [6, 7, 8],
         [10, 11, 12],
     ]
-    assert pe.select_long_docs(docs, num_tokens=3, max_docs=2) == [
-        [1, 2, 3],
-        [6, 7, 8],
-    ]
 
 
 def test_corrupt_oldest_half_takes_the_next_documents_tokens() -> None:

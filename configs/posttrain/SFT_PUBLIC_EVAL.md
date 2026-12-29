@@ -25,6 +25,36 @@ PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval --smoke -
 PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval --run-id v5-v10-01
 ```
 
+## Preview and repeat the four-worker comparison
+
+Use the same Git revision and a clean checkout with the committed lockfile.
+The local preview prints the plan and SHA-256 without making a Modal call.
+The launcher starts both ARO calls and both chat controls before waiting
+for any result. A full run produces 320 conversations for 32 Sol medium
+reviewers. Review dispatch is a separate Codex step described below.
+
+```sh
+PYTHONPATH=src:. uv run --frozen python -m tools.modal_posttrain_public_eval --plan
+```
+
+Each new run saves the plan in `results/public_evals/<run-id>/inputs.json`.
+Keep this directory with the Git revision. To repeat the first comparison
+with a fresh output directory and require matching settings, run
+
+```sh
+PYTHONPATH=src:. uv run --frozen modal run -m tools.modal_posttrain_public_eval --match-run v5-v10-01 --run-id v5-v10-02
+```
+
+The launcher checks the saved plan and its digest before dispatching
+evaluation. It rejects changes to the pinned inputs, tracked runtime
+hashes, worker settings, reviewer plan or smoke mode. Runs predating the
+plan cannot be used with `--match-run`. Identical transcripts yield identical
+blind assignments across run names. Model judgments can vary. Preserve
+the original rating files to reproduce their exact averages.
+
+Runtime and cost are estimates. GPU availability, cold starts and answer
+lengths affect both. The $5 planning allowance is not an enforced cap.
+
 ## Inputs and scheduling
 
 - The CPU preflight has networking blocked and read-only mounts. It checks

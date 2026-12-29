@@ -1298,3 +1298,39 @@ def test_sol_review_batches(tmp_path: Path) -> None:
     _ = (tmp_path / "reviews" / str(jobs[0]["output"])).write_text("{}")
     with pytest.raises(ValueError, match="Unexpected review IDs"):
         _ = launcher.collect_reviews(tmp_path)
+
+
+def test_four_worker_plan_and_replay(tmp_path: Path) -> None:
+    plan = launcher.evaluation_plan()
+    assert plan == launcher.evaluation_plan()
+    assert plan["parallel_workers"] == 4
+    assert [row["name"] for row in cast("list[dict[str, str]]", plan["aro"])] == ["v5", "v10"]
+    assert plan["controls"] == ["SmolLM2-360M-Instruct", "Qwen2.5-0.5B-Instruct"]
+    assert plan["aro_worker"] == {"gpu": "H100!", "cpu": 4, "memory_mib": 32768, "timeout_s": 1200, "rows": 64}
+    assert plan["chat_only_worker"] == {"gpu": "L4", "cpu": 2, "memory_mib": 12288, "timeout_s": 600, "rows": 32}
+    assert plan["review"] == {
+        "model": "gpt-6.2-sol", "reasoning_effort": "medium", "jobs": 32, "conversations": 320, "max_per_job": 10,
+    }
+    assert plan["retries"] == 0
+    receipt = {"plan": plan, "plan_sha256": stable_json_sha256(plan)}
+    _ = (tmp_path / "inputs.json").write_text(json.dumps(receipt))
+    launcher.check_replay(plan, tmp_path)
+    smoke = launcher.evaluation_plan(smoke=True)
+    assert smoke["parallel_workers"] == 3
+    for changed in (smoke, {**plan, "max_new_tokens": 256}, {**plan, "protocol": "changed"}):
+        with pytest.raises(ValueError, match="plan changed"):
+            launcher.check_replay(changed, tmp_path)
+
+
+def test_blind_assignments_repeat_across_run_names(tmp_path: Path) -> None:
+    for name in ("first", "repeat"):
+        folder = tmp_path / name
+        (folder / "v10").mkdir(parents=True)
+        _ = (folder / "inputs.json").write_text(json.dumps({"questions": [{"question_id": 1}], "references": []}))
+        _ = (folder / "v10/posttrain_report.json").write_text(
+            json.dumps({"dialogues": [{"question_id": 1, "turns": ["first", "second"]}]})
+        )
+        launcher._review_packets(folder, ("v10",))  # pyright: ignore[reportPrivateUsage]
+        _ = launcher.prepare_reviews(folder)
+    for file in ("blind.json", "reviews/manifest.json"):
+        assert (tmp_path / "first" / file).read_bytes() == (tmp_path / "repeat" / file).read_bytes()

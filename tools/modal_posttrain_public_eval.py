@@ -8,7 +8,7 @@ import json
 import shutil
 import tempfile
 import time
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib.request import urlopen
@@ -369,6 +369,26 @@ CHECKPOINTS = {
         "cf949f0c3df795fd064477b299f016fc566b177463223434150b9b5626a854c0",
     ),
 }
+
+
+@dataclass(frozen=True)
+class Worker:
+    """Resources and decoding batch size for one model replica."""
+
+    gpu: str
+    cpu: int
+    memory_mib: int
+    timeout_s: int
+    rows: int
+
+
+_ARO = Worker(mt.DEFAULT_MODAL_GPU, 4, 32768, 1200, PUBLIC_ROWS)
+_CONTROL = Worker("L4", 2, 12288, 600, 32)
+_TOKEN_LIMIT = 512
+_SMOKE_LIMIT = 2
+_MT_QUESTIONS = 80
+_RETRIES = 0
+_SCALEDOWN_SECONDS = 2
 _PT_CACHE = Path(mt.REMOTE_DATA_MOUNT) / DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH
 
 
@@ -437,16 +457,16 @@ def verify_offline() -> JsonObject:
 
 @app.function(
     image=_gpu_image,
-    gpu=mt.DEFAULT_MODAL_GPU,
-    cpu=4,
-    memory=32768,
-    timeout=1200,
+    gpu=_ARO.gpu,
+    cpu=_ARO.cpu,
+    memory=_ARO.memory_mib,
+    timeout=_ARO.timeout_s,
     env=_OFFLINE,
     volumes=_MOUNTS,
-    max_containers=2,
-    retries=0,
+    max_containers=len(CHECKPOINTS),
+    retries=_RETRIES,
     single_use_containers=True,
-    scaledown_window=2,
+    scaledown_window=_SCALEDOWN_SECONDS,
 )
 def run_posttrain_public_eval_remote(  # noqa: PLR0914
     name: str, run_id: str, *, smoke: bool
@@ -471,7 +491,7 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
         raise ValueError("Unexpected checkpoint tokenizer")
     sandbox = ModalSandboxBackend()
     qualify_sandbox_backend(sandbox)
-    limit = 2 if smoke else 0
+    limit = _SMOKE_LIMIT if smoke else 0
     retention: JsonObject = {}
     base_predictions: list[JsonObject] = []
     conversations: list[JsonObject] = []
@@ -504,8 +524,8 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
         cache_dir=_PT_CACHE,
         sandbox_backend=sandbox,
         max_examples=limit,
-        max_new_tokens=512,
-        batch_size=PUBLIC_ROWS,
+        max_new_tokens=_TOKEN_LIMIT,
+        batch_size=_ARO.rows,
         use_compile=True,
         graph_decode=True,
         save_predictions=True,
@@ -530,9 +550,9 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
         "task_shas": task_shas,
         "protocol": public_release_protocol(),
         "sandbox_qualified": True,
-        "batch_size": PUBLIC_ROWS,
+        "batch_size": _ARO.rows,
         "max_examples": limit,
-        "max_new_tokens": 512,
+        "max_new_tokens": _TOKEN_LIMIT,
         "results": results,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "predictions_sha256": hashlib.sha256(archive).hexdigest(),
@@ -547,16 +567,16 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
     image=modal.Image.debian_slim(python_version="3.15")
     .uv_pip_install("torch==2.16.0", "tokenizers==0.22.2", "transformers==4.57.3")
     .add_local_python_source("aro"),
-    gpu="L4",
-    cpu=2,
-    memory=12288,
+    gpu=_CONTROL.gpu,
+    cpu=_CONTROL.cpu,
+    memory=_CONTROL.memory_mib,
     env=_OFFLINE,
     volumes={mt.REMOTE_DATA_MOUNT: _MOUNTS[mt.REMOTE_DATA_MOUNT]},
-    max_containers=2,
-    retries=0,
-    timeout=600,
+    max_containers=len(_MODELS),
+    retries=_RETRIES,
+    timeout=_CONTROL.timeout_s,
     block_network=True,
-    scaledown_window=2,
+    scaledown_window=_SCALEDOWN_SECONDS,
 )
 def external_chat(name: str, *, smoke: bool) -> list[JsonObject]:
     """Run offline controls on the same two-turn prompts, using each native chat template."""
@@ -576,7 +596,7 @@ def external_chat(name: str, *, smoke: bool) -> list[JsonObject]:
         .eval()
         .to("cuda")
     )
-    questions = _chat_rows("question.jsonl")[: 2 if smoke else None]
+    questions = _chat_rows("question.jsonl")[: _SMOKE_LIMIT if smoke else None]
     histories: list[list[dict[str, str]]] = [[] for _ in questions]
     with torch.inference_mode():
         for turn in range(2):
@@ -591,8 +611,8 @@ def external_chat(name: str, *, smoke: bool) -> list[JsonObject]:
                     )
                 )
             order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
-            for start in range(0, len(order), 32):
-                indices = order[start : start + 32]
+            for start in range(0, len(order), _CONTROL.rows):
+                indices = order[start : start + _CONTROL.rows]
                 batch = tok(
                     [prompts[i] for i in indices],
                     padding=True,
@@ -603,7 +623,7 @@ def external_chat(name: str, *, smoke: bool) -> list[JsonObject]:
                 ids = model.generate(
                     **inputs,
                     do_sample=False,
-                    max_new_tokens=512,
+                    max_new_tokens=_TOKEN_LIMIT,
                     use_cache=True,
                     pad_token_id=tok.pad_token_id,
                 )
@@ -658,7 +678,7 @@ def _review_packets(directory: Path, names: Sequence[str]) -> None:
             qid = q["question_id"]
             if answer["question_id"] != qid or len(cast("list[str]", answer["turns"])) != 2:
                 raise ValueError("Missing or misaligned dialogue")
-            opaque = stable_json_sha256([directory.name, name, qid, answer["turns"]])
+            opaque = stable_json_sha256([name, qid, answer["turns"]])
             key[opaque] = name
             packets.append({"id": opaque, "question": q, "answers": answer["turns"], "reference": refs.get(qid)})
     packets.sort(key=lambda packet: str(packet["id"]))
@@ -743,9 +763,55 @@ def aggregate_reviews(directory: Path, scores: JsonObject) -> JsonObject:
             for name, (a, b, n) in totals.items()}
 
 
+def evaluation_plan(*, smoke: bool = False) -> JsonObject:
+    """Generate the same content-addressed plan for preview, dispatch and replay."""
+    names = ("v10",) if smoke else tuple(CHECKPOINTS)
+    questions = _SMOKE_LIMIT if smoke else _MT_QUESTIONS
+    workers = len(names) + len(_MODELS)
+    conversations = workers * questions
+    return {
+        "schema": 1,
+        "smoke": smoke,
+        "launcher_sha256": sha256_file(Path(__file__)),
+        "retention_runtime_sha256": sha256_file(Path(mt.__file__).with_name("public_eval.py")),
+        "image_builder_sha256": sha256_file(Path(mt.__file__)),
+        "protocol": public_release_protocol(),
+        "scorer": PUBLIC_EVAL_SCORER_VERSION,
+        "tokenizer_sha256": PUBLIC_GATE_TOKENIZER,
+        "generation": PUBLIC_GATE_TASK_SHAS,
+        "retention": BASE_HASHES,
+        "chat_assets": {name: digest for name, (_, digest) in ASSETS.items()},
+        "aro": [{"name": n, "path": CHECKPOINTS[n][0], "sha256": CHECKPOINTS[n][1]} for n in names],
+        "controls": list(_MODELS),
+        "parallel_workers": workers,
+        "aro_worker": asdict(_ARO),
+        "chat_only_worker": asdict(_CONTROL),
+        "max_new_tokens": _TOKEN_LIMIT,
+        "retries": _RETRIES,
+        "scaledown_seconds": _SCALEDOWN_SECONDS,
+        "review": {
+            "model": JUDGE_MODEL, "reasoning_effort": JUDGE_EFFORT,
+            "conversations": conversations, "max_per_job": JUDGE_BATCH_SIZE,
+            "jobs": max(workers, (conversations + JUDGE_BATCH_SIZE - 1) // JUDGE_BATCH_SIZE),
+        },
+    }
+
+
+def check_replay(plan: JsonObject, previous: Path) -> None:
+    """Refuse to charge for an attempted repeat under a different protocol."""
+    old = cast("JsonObject", json.loads((previous / "inputs.json").read_bytes()))
+    if old.get("plan_sha256") != stable_json_sha256(plan) or old.get("plan") != plan:
+        raise ValueError("Evaluation plan changed since the requested run")
+
+
 @app.local_entrypoint()
-def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False) -> None:
+def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False, match_run: str = "") -> None:
     """Verify offline by default. An explicit run ID selects a new comparison."""
+    plan = evaluation_plan(smoke=smoke)
+    if match_run:
+        if not run_id or Path(match_run).name != match_run or match_run == "..":
+            raise ValueError("Specify a previous run name and a fresh run ID")
+        check_replay(plan, RESULTS_DIR / match_run)
     if cache_only:
         if run_id or smoke:
             raise ValueError("Cache setup is CPU-only")
@@ -759,18 +825,23 @@ def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False) -> 
     print(receipt["sizes"], "MT-Bench", len(cast("list[object]", receipt["questions"])))  # noqa: T201
     if not run_id:
         return
+    if len(cast("list[JsonObject]", receipt["questions"])) != _MT_QUESTIONS:
+        raise ValueError("Unexpected MT-Bench panel size")
     directory.mkdir(parents=True)
     if smoke:
-        receipt["questions"] = cast("list[JsonObject]", receipt["questions"])[:2]
+        receipt["questions"] = cast("list[JsonObject]", receipt["questions"])[:_SMOKE_LIMIT]
     receipt["smoke"] = smoke
-    receipt["launcher_sha256"] = sha256_file(Path(__file__))
+    receipt["launcher_sha256"] = plan["launcher_sha256"]
+    receipt["plan"] = plan
+    receipt["plan_sha256"] = stable_json_sha256(plan)
     _ = atomic_write_json(directory / "inputs.json", receipt)
-    names = ("v10",) if smoke else tuple(CHECKPOINTS)
+    names = [str(row["name"]) for row in cast("list[JsonObject]", plan["aro"])]
+    control_names = cast("list[str]", plan["controls"])
     runs = {
         n: run_posttrain_public_eval_remote.spawn(n, run_id + "-" + n, smoke=smoke)
         for n in names
     }
-    controls = {n: external_chat.spawn(n, smoke=smoke) for n in _MODELS}
+    controls = {n: external_chat.spawn(n, smoke=smoke) for n in control_names}
     baseline = None
     for name, call in runs.items():
         report = call.get()
@@ -781,7 +852,7 @@ def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False) -> 
         _ = atomic_write_json(
             directory / (name + ".json"), {"dialogues": control.get()}
         )
-    _review_packets(directory, (*names, *_MODELS))
+    _review_packets(directory, (*names, *control_names))
     _ = prepare_reviews(directory)
     print(directory)  # noqa: T201
 
@@ -789,6 +860,10 @@ def main(run_id: str = "", *, cache_only: bool = False, smoke: bool = False) -> 
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[1:] in (["--plan"], ["--plan", "--smoke"]):
+        preview = evaluation_plan(smoke="--smoke" in sys.argv)
+        print(json.dumps({"plan": preview, "plan_sha256": stable_json_sha256(preview)}, indent=2))  # noqa: T201
+        sys.exit(0)
     folder = Path(sys.argv[1])
     if sys.argv[2:] == ["prepare"]:
         _ = prepare_reviews(folder)

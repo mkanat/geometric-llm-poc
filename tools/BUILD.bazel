@@ -73,6 +73,7 @@ py_library(
     srcs = ["modal_posttrain_public_eval.py"],
     visibility = ["//tests:__pkg__"],
     deps = [
+        "//src/aro:inference",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:scaling_corpus",
         "//src/aro/train:modal_train",

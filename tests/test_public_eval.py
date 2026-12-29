@@ -188,7 +188,11 @@ def test_evaluate_choice_task_raw_and_byte_normalized_scoring(
         for ex in examples
         for c in ex.choices
     ]
-    lps, _ = pe.score_token_spans(model, spans, max_batch_size=1)
+    # Compare the FP32 kernels at the existing per-span tolerance, then check
+    # aggregation on identical inputs so the bits conversion cannot amplify drift.
+    serial, _ = pe.score_token_spans(model, spans, max_batch_size=1)
+    lps, _ = pe.score_token_spans(model, spans)
+    assert lps == pytest.approx(serial, abs=1e-5)
     n_bytes = [len(c.encode()) for ex in examples for c in ex.choices]
     acc = acc_norm = 0
     cursor = 0

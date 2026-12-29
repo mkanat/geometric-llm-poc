@@ -301,3 +301,7 @@ Canonical, compact record of every validated architectural/training gain, deferr
 | **ARO-WF P3 Large (`Z15`, L `46.23M`)** | DEV 2M / disjoint_128 | **3.5621** | **3.4219** | **30.63** | **1.3963** | **0.1902** | **26.36** / **27.60** *(cache `26.08`)* | `27,526` |
 | `GPT-L` (`46.21M`, P3 fixed-LR `0.001`*) | DEV 2M / disjoint_128 | 3.7863 | 3.5007 | 33.14 | 1.4285 | 0.3875 | 85.16 *(collapses)* | `70,379` |
 | **ARO-WF P3 M-Width 12L (`21.84M`)** | DEV 2M / Step 2 DEV | 3.5911 | 3.4601 | 31.82 | 1.4119 | 0.1776 | 27.44 / 28.40 | `34,551` |
+
+## Public SFT evaluation automation
+
+The [offline preflight](https://modal.com/apps/avatraxiom/main/ap-wEDWEHaBPZTRN7sdoBYlK1) verified 13 existing suites, 80 MT-Bench conversations, reference answers and two frozen chat controls. The [smoke test](https://modal.com/apps/avatraxiom/main/ap-qaunviWwhyFMuF5C92GCq5) ran two examples per suite on V10 in 34.01 seconds of H100 worker time and generated both turns for each control on L4. This validates wiring only. No full comparison, locked evaluation or promotion was performed. Use the [public SFT runner](../../configs/posttrain/SFT_PUBLIC_EVAL.md).

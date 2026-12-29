@@ -389,7 +389,9 @@ py_test(
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_public_eval",
         "//src/aro/train:posttrain_sandbox",
+        "//tools:modal_posttrain_public_eval",
         "@pypi//pytest",
+        "@pypi//torch",
     ],
 )
 

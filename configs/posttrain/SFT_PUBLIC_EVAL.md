@@ -1,0 +1,74 @@
+# Public SFT evaluation on Modal
+
+Use `tools.modal_posttrain_public_eval` for SFT. The base evaluator rejects
+post-training paths. The comparison uses pinned V5 and V10 checkpoints on
+`aro-runs` and the verified B01 tokenizer on `aro-data`. To change the
+comparison, review the checkpoint paths and full SHA-256 values in
+`CHECKPOINTS` together. The first entry is V5, the reference for the gate.
+
+Run from the repository root with the project environment and Modal credentials.
+The CPU setup command is idempotent. Only this step needs the Hugging Face
+secret. It fetches missing files, checks every digest and fails on corruption.
+
+```sh
+PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval --cache-only
+```
+
+The following commands verify inputs offline, smoke test two cases per suite
+on V10 and both chat controls, and run the full comparison, respectively.
+Use a fresh run ID each time. A full run also runs the offline check, so
+there is no need to repeat setup or smoke testing for each comparison.
+
+```sh
+PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval
+PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval --smoke --run-id check-01
+PYTHONPATH=src:. uv run modal run -m tools.modal_posttrain_public_eval --run-id v5-v10-01
+```
+
+## Inputs and scheduling
+
+- The CPU preflight has networking blocked and read-only mounts. It checks
+  the pinned records in `aro-data:/eval_cache/posttrain_v1_82c5288314a5`
+  and `aro-runs:/public_eval_cache/v3_099a0fa13a42`, the tokenizer, and
+  the files in `aro-data:/eval_cache/chat_v1`. The latter contains
+  [MT-Bench](https://github.com/lm-sys/FastChat/tree/587d5cfa1609a43d192cedb8441cac3c17db105d/fastchat/llm_judge/data/mt_bench)
+  plus the [SmolLM2](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct)
+  and [Qwen2.5](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct)
+  instruction checkpoints. Evaluation has no Hugging Face credentials.
+- Each ARO checkpoint gets one ephemeral H100. Its SHA-256 is checked during
+  loading. One compiled session uses strict FP32, readout v2, CUDA graphs,
+  length-sorted batches of up to 64 and greedy decoding up to 512 tokens.
+  HumanEval and MBPP run first. A verifier thread overlaps two rounds of
+  fresh network-isolated sandboxes with IFEval, GSM8K, chat and retention.
+  Infrastructure errors and inconsistent verdicts fail the run.
+- Retention uses all cached ARC-Easy, ARC-Challenge, BoolQ, HellaSwag,
+  LAMBADA, PIQA, SciQ, WinoGrande and WikiText-103 records. Development
+  samples overlap these records.
+- The two external controls run concurrently on one L4 each for MT-Bench
+  only, in BF16 with native templates, greedy decoding and KV caching.
+  All models see their own first answer on turn two. This comparison
+  measures chat under these settings. It is not a training-scale control.
+- The four workers have no retries. ARO timeouts are 1,200 seconds each
+  and the controls have 600 seconds each. These limits are not a dollar
+  cap. The earlier $2–3 estimate covered only the four generation suites.
+  Use attached runs and check `uv run modal container list --json` afterward.
+
+## Evidence and chat ratings
+
+`results/public_evals/<run-id>/` holds the inputs, checkpoint reports,
+prediction archives, retention evidence and MT-Bench answers. A smoke run
+has no release gate. Only the four generation suites feed the existing
+public gate. Nothing here promotes a model or touches the locked panel.
+A failed run may contain partial files. Preserve them and use a new ID.
+
+Give only `blind.json` to a reviewer. It includes a rubric and available
+reference answers. Save the returned ID-to-score-pair object as
+`ratings.json` alongside it. The local command rejects missing, extra or
+out-of-range ratings and writes `chat_scores.json`.
+
+```sh
+PYTHONPATH=src:. uv run python -m tools.modal_posttrain_public_eval results/public_evals/v5-v10-01
+```
+
+No paid judge is called. Record the reviewer and rubric with reported results.
+These are local ratings on public questions. They are not official leaderboard scores.

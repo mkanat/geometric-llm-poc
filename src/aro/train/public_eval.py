@@ -1,6 +1,6 @@
 """Standard public benchmark evaluator for ARO checkpoints (strict FP32).
 
-Scores any ARO master checkpoint on the standard small-LLM public eval suite:
+For SFT use tools.modal_posttrain_public_eval. This module scores base checkpoints on the standard small-LLM public eval suite:
   - LAMBADA (OpenAI test): exact greedy final-word accuracy, NLL, PPL, UTF-8 BPB
   - HellaSwag (val), PIQA (val), ARC-Easy (test), ARC-Challenge (test),
     SciQ (test), WinoGrande (val): acc, byte-normalized acc_norm, gold UTF-8 BPB
@@ -185,7 +185,7 @@ REPO_ROOT = _FILE_PARENTS[3] if len(_FILE_PARENTS) > 3 else Path.cwd()
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
 
 app = modal.App("aro-public-benchmarks")
-image = mt.build_modal_image(extra_pip=("datasets",))
+image = mt.build_modal_image()
 runs_vol = modal.Volume.from_name(
     mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2
 )
@@ -536,6 +536,7 @@ def evaluate_lambada(  # noqa: PLR0913
     *,
     max_batch_tokens: int = 16_384,
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: list[float] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
@@ -582,6 +583,8 @@ def evaluate_lambada(  # noqa: PLR0913
             )
 
     total_nll = -sum(log_probs)
+    if nll_sums_out is not None:
+        nll_sums_out.extend(-value for value in log_probs)
     total_tokens = sum(len(full) - start for full, start in spans)
     total_bytes = sum(n_bytes)
     mean_word_nll = total_nll / len(examples)
@@ -590,6 +593,7 @@ def evaluate_lambada(  # noqa: PLR0913
         "n_examples": len(examples),
         "acc": sum(exact_matches) / len(examples),
         "word_nll": mean_word_nll,
+        "nll_sum": total_nll,
         "word_ppl": uncapped_ppl(mean_word_nll),
         "token_nll": token_nll,
         "token_ppl": uncapped_ppl(token_nll),
@@ -605,12 +609,13 @@ def _long_length_metrics(
     total_bytes: int,
 ) -> JsonObject:
     nll_on_sum = float(scores.intact.sum())
-    if not math.isfinite(nll_on_sum):
+    if not math.isfinite(nll_on_sum) or np.any(scores.intact < 0):
         msg = f"nonfinite long-context NLL at input length {scores.context_len}"
         raise ValueError(msg)
     nll_on = nll_on_sum / total_targets
     return {
         "nll_on": nll_on,
+        "nll_on_sum": nll_on_sum,
         "ppl_on": uncapped_ppl(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
     }
@@ -626,6 +631,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
     tail_tokens: int = 32,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Matched-target zero-shot long-context BPB/NLL/PPL across `lengths`."""
@@ -637,6 +643,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
         tail_tokens,
         task=task,
         predictions_out=predictions_out,
+        nll_sums_out=nll_sums_out,
         stop_deadline_unix=stop_deadline_unix,
     )
 
@@ -650,6 +657,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
     *,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    nll_sums_out: dict[str, list[float]] | None = None,
     stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     if not lengths or min(lengths) <= 0 or tail_tokens <= 0:
@@ -679,6 +687,9 @@ def _evaluate_long_ids(  # noqa: PLR0913
     )
     if truncated_flags:
         return {"n_docs": 0, "lengths": {}, "truncated_by_deadline": True}
+    if nll_sums_out is not None:
+        for length, score in zip(lengths, scored, strict=True):
+            nll_sums_out[str(length)] = cast("list[float]", score.intact.tolist())
     if predictions_out is not None:
         for doc_idx, span in enumerate(eligible):
             doc_bytes = sum(byte_lengths[i] for i in span[-tail_tokens:])
@@ -1115,7 +1126,7 @@ def _load_verified_tokenizer(
 
 @app.function(
     image=image,
-    gpu="H100",
+    gpu=mt.DEFAULT_MODAL_GPU,
     cpu=4,
     memory=32768,
     timeout=1800,
@@ -1126,7 +1137,7 @@ def _load_verified_tokenizer(
     single_use_containers=True,
     volumes={
         mt.REMOTE_DATA_MOUNT: data_vol.with_mount_options(read_only=True),
-        mt.REMOTE_RUNS_MOUNT: runs_vol,
+        mt.REMOTE_RUNS_MOUNT: runs_vol.with_mount_options(read_only=True),
     },
 )
 def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 # pragma: no cover
@@ -1136,6 +1147,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
     dev = _require_cuda()
 
     checkpoint_rel = str(request["checkpoint"])
+    _require_base_checkpoint(checkpoint_rel)
     tokenizer_rel = str(request["tokenizer"])
     model, model_meta = load_strict_fp32_master(
         Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel,
@@ -1178,6 +1190,8 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
                 results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
                 continue
             else:
+                if not (CACHE_DIR / f"{task}.json").is_file():
+                    raise FileNotFoundError("Populate caches with tools.modal_posttrain_public_eval --cache-only")
                 items, sha = _load_or_cache_task(task, CACHE_DIR)
             task_shas[task] = sha
             subset = items[:max_examples] if max_examples > 0 else items
@@ -1208,6 +1222,12 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
 DEFAULT_TASKS_CSV = ",".join(DEFAULT_TASKS)
 
 
+def _require_base_checkpoint(checkpoint: str) -> None:
+    path = Path(checkpoint)
+    if path.is_absolute() or ".." in path.parts or "posttrain" in path.parts:
+        raise ValueError("For post-training use tools.modal_posttrain_public_eval")
+
+
 @app.local_entrypoint()
 def main(  # noqa: PLR0913, PLR0917 # pragma: no cover
     checkpoint: str,
@@ -1220,6 +1240,7 @@ def main(  # noqa: PLR0913, PLR0917 # pragma: no cover
     save_predictions: bool = False,
 ) -> None:
     """Modal local entrypoint saving the public benchmark report under results/public_evals/."""
+    _require_base_checkpoint(checkpoint)
     task_list = [t.strip() for t in tasks.split(",") if t.strip()]
     req: JsonObject = {
         "checkpoint": checkpoint,

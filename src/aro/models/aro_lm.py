@@ -94,9 +94,13 @@ class AROLMConfig:
     attn_log2_power: int = 4
     readout_log2_power: int = 7
     eod_token_id: int | None = 0
+    # Old checkpoints add the common predicted-point norm before subtracting the minimum.
+    readout_gap_version: int = 1
 
     def __post_init__(self) -> None:
         """Reject configs that `AROLanguageModel` cannot build, before any weights exist."""
+        if type(self.readout_gap_version) is not int or self.readout_gap_version not in {1, 2}:
+            raise ValueError("Unsupported readout gap version")
         if self.eod_token_id is not None and not 0 <= self.eod_token_id < self.vocab_size:
             raise ValueError("eod_token_id outside vocabulary")
         for name, dims in (
@@ -319,8 +323,14 @@ class AROLanguageModel(nn.Module):
         vocab_stats: tuple[Tensor, Tensor, Tensor, Tensor],
         *,
         use_fast_hopper: bool,
+        omit_common_norm: bool = False,
     ) -> Tensor:
-        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
+        """Return squared distances, optionally shifted by a query-specific common offset.
+
+        The gap between two squared distances is independent of ||p||². For distant
+        predicted points the common norm can exceed the gaps by orders of magnitude.
+        Dropping it before rounding also cancels its gradient analytically.
+        """
         vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
         work_dtype = work_float_dtype(pred_pts.dtype)
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
@@ -329,6 +339,10 @@ class AROLanguageModel(nn.Module):
             if use_fast_hopper and work_dtype == torch.float32
             else torch.matmul(p_w, vocab_centered_flat.transpose(0, 1))
         )
+        if omit_common_norm:
+            # These signed scores go only to gap or rank operations. Clamping them
+            # here would collapse all negative scores to a tie.
+            return safe_div(vocab_sq_norms.view(1, 1, -1) - 2.0 * dot, vocab_scale_sq)
         return vocab_d2_hat(
             (p_w * p_w).sum(dim=-1, keepdim=True),
             vocab_sq_norms.view(1, 1, -1),
@@ -340,8 +354,10 @@ class AROLanguageModel(nn.Module):
     def normalized_vocab_dist_sq(
         pred_pts: Tensor,
         frame: EmergentSpatialFrame,
+        *,
+        omit_common_norm: bool = False,
     ) -> Tensor:
-        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
+        """Compute absolute squared distances by default, with an optional shared shift."""
         return AROLanguageModel.vocab_dist_sq_from_stats(
             pred_pts,
             (
@@ -351,7 +367,12 @@ class AROLanguageModel(nn.Module):
                 frame.vocab_scale_sq,
             ),
             use_fast_hopper=fast_hopper_enabled(),
+            omit_common_norm=omit_common_norm,
         )
+
+    def vocab_gap_scores(self, pred_pts: Tensor, frame: EmergentSpatialFrame) -> Tensor:
+        """Use the checkpoint's readout arithmetic for gap weights and ranking."""
+        return self.normalized_vocab_dist_sq(pred_pts, frame, omit_common_norm=self.cfg.readout_gap_version == 2)
 
     def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
         return alg_positive(self.log_gamma.to(dtype))
@@ -410,7 +431,8 @@ class AROLanguageModel(nn.Module):
                 log2_power=self.cfg.readout_log2_power,
             )
         d2_hat = self.vocab_dist_sq_from_stats(
-            pred_pts, vocab_stats, use_fast_hopper=fast_hopper_enabled()
+            pred_pts, vocab_stats, use_fast_hopper=fast_hopper_enabled(),
+            omit_common_norm=self.cfg.readout_gap_version == 2,
         )
         return alg_gap_nll(
             d2_hat,
@@ -549,16 +571,19 @@ class AROLanguageModel(nn.Module):
         """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
         check_temperature(temperature)
         pred_pts, frame = self._forward_points(token_ids, emb_override=emb_override)
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
+        d2_hat = self.vocab_gap_scores(pred_pts, frame)
         gamma = self._readout_gamma(d2_hat.dtype) / temperature
         return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
 
     def forward_loss(self, token_ids: Tensor, targets: Tensor) -> Tensor:
         """Compute exact training NLL loss without materializing full `(B, L, V)` log-probs."""
-        pred_pts, frame = self._forward_points(token_ids)
         use_panel = self.cfg.vocab_size > 4096 and (
             get_aro_runtime_mode() == "stage2b" or targets.numel() * self.cfg.vocab_size > 1 << 26
         )
+        if use_panel and self.cfg.readout_gap_version == 2:
+            # The original panel kernel retains the common term.
+            return -self.forward_action_log_probs(token_ids, targets).mean()
+        pred_pts, frame = self._forward_points(token_ids)
         loss_fn = (
             self._compiled_loss_fn
             if (self._compiled_loss_fn is not None and self._use_compiled_regions())
@@ -585,6 +610,7 @@ class AROLanguageModel(nn.Module):
             pts_chunk.unsqueeze(0),
             (vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq),
             use_fast_hopper=fast_hopper_enabled(),
+            omit_common_norm=self.cfg.readout_gap_version == 2,
         ).squeeze(0)
         gamma = self._readout_gamma(d2_hat.dtype)
         if targets_chunk is None:
@@ -784,7 +810,7 @@ class AROLanguageModel(nn.Module):
         out_chunks: list[Tensor] = []
         for t0 in range(0, seq_len, t_chunk):
             t1 = min(seq_len, t0 + t_chunk)
-            d2_c = self.normalized_vocab_dist_sq(pred_pts[:, t0:t1], frame)
+            d2_c = self.vocab_gap_scores(pred_pts[:, t0:t1], frame)
             out_chunks.append(
                 -alg_gap_target_log_probs(
                     d2_c,
@@ -804,7 +830,7 @@ class AROLanguageModel(nn.Module):
     ) -> Tensor:
         """Compute normalized evaluation/NLL log-probabilities `(B, L, V)`."""
         pred_pts, frame = self._forward_points(token_ids, emb_override=emb_override)
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
+        d2_hat = self.vocab_gap_scores(pred_pts, frame)
         return alg_gap_log_probs(
             d2_hat, self._readout_gamma(d2_hat.dtype), log2_power=self.cfg.readout_log2_power
         )

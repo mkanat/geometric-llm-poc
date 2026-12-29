@@ -1,0 +1,85 @@
+{
+  "base": {
+    "math": {
+      "bad_stop:max_tokens": 12,
+      "wrong_answer": 2,
+      "missing_final_answer": 15,
+      "unsolved_integer_answer": 3,
+      "conflicting_final_answers": 1
+    },
+    "rank": 65,
+    "both": 2,
+    "by_family": {
+      "arithmetic": [
+        16,
+        1
+      ],
+      "correction": [
+        16,
+        0
+      ],
+      "evidence": [
+        16,
+        0
+      ],
+      "format": [
+        17,
+        1
+      ]
+    }
+  },
+  "v5": {
+    "math": {
+      "pass": 22,
+      "wrong_answer": 9,
+      "unreduced_rational_answer": 2
+    },
+    "rank": 74,
+    "both": 15,
+    "by_family": {
+      "arithmetic": [
+        14,
+        2
+      ],
+      "correction": [
+        16,
+        0
+      ],
+      "evidence": [
+        15,
+        0
+      ],
+      "format": [
+        29,
+        13
+      ]
+    }
+  },
+  "v10": {
+    "math": {
+      "pass": 25,
+      "wrong_answer": 7,
+      "unreduced_rational_answer": 1
+    },
+    "rank": 67,
+    "both": 4,
+    "by_family": {
+      "arithmetic": [
+        17,
+        2
+      ],
+      "correction": [
+        16,
+        0
+      ],
+      "evidence": [
+        17,
+        1
+      ],
+      "format": [
+        17,
+        1
+      ]
+    }
+  }
+}

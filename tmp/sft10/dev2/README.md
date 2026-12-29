@@ -1,6 +1,6 @@
 # Matched development assessment for capabilities_v2
 
-The source snapshot for the worker is `recovery/aro-sft-v10-eval`.
+The source snapshot for the worker is `9e6693dd2c10`.
 Both checkpoints use the same seed, prompts, hidden verifiers, retention
 data and strict FP32 execution. The initial B01 tokenizer replay and
 packed training overlap receipts are in `tmp/sft10/narrow/validation-v2.json`.
@@ -31,6 +31,8 @@ D=tmp/sft10/dev2
 .venv/bin/python -B "$D/replay.py"
 .venv/bin/python -B "$D/diagnose.py"
 .venv/bin/python -B "$D/bindings.py"
+mkdir -p tmp/sft10/finish/clean-src
+git archive 4dffa26f6b3a src | tar -x -C tmp/sft10/finish/clean-src
 PYTHONPATH=tmp/sft10/finish/clean-src/src:. .venv/bin/python -B "$D/bridge.py"
 .venv/bin/python -B "$D/bridge.py" cap2-v5-d01 cap2-v10-d01
 ~~~

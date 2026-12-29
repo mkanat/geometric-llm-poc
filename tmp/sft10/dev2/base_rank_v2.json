@@ -1,0 +1,902 @@
+{
+  "checkpoint": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200",
+  "panel": "cd4375992a62cd1060b0397e4f8f852d0bb9760d05cc421001415bad2c7fc3a9",
+  "rows": [
+    {
+      "case_id": "dev_rank_42_0",
+      "group_id": "ranking-dev-42-format-0",
+      "passed": false,
+      "chosen_sum": -8.159021026454866,
+      "rejected_sum": -7.4181161085143685
+    },
+    {
+      "case_id": "dev_rank_42_1",
+      "group_id": "ranking-dev-42-format-0",
+      "passed": true,
+      "chosen_sum": -7.176395687274635,
+      "rejected_sum": -9.190956834703684
+    },
+    {
+      "case_id": "dev_rank_42_2",
+      "group_id": "ranking-dev-42-correction-0",
+      "passed": false,
+      "chosen_sum": -9.109585213591345,
+      "rejected_sum": -6.887532372202259
+    },
+    {
+      "case_id": "dev_rank_42_3",
+      "group_id": "ranking-dev-42-correction-0",
+      "passed": true,
+      "chosen_sum": -6.046809716382995,
+      "rejected_sum": -7.933333890629001
+    },
+    {
+      "case_id": "dev_rank_42_4",
+      "group_id": "ranking-dev-42-arithmetic-0",
+      "passed": false,
+      "chosen_sum": -16.081245243549347,
+      "rejected_sum": -16.045861661434174
+    },
+    {
+      "case_id": "dev_rank_42_5",
+      "group_id": "ranking-dev-42-arithmetic-0",
+      "passed": true,
+      "chosen_sum": -14.770980298519135,
+      "rejected_sum": -15.454656019806862
+    },
+    {
+      "case_id": "dev_rank_42_6",
+      "group_id": "ranking-dev-42-evidence-0",
+      "passed": false,
+      "chosen_sum": -8.406438842182979,
+      "rejected_sum": -8.343406200263416
+    },
+    {
+      "case_id": "dev_rank_42_7",
+      "group_id": "ranking-dev-42-evidence-0",
+      "passed": true,
+      "chosen_sum": -8.51162832317641,
+      "rejected_sum": -8.807633285876364
+    },
+    {
+      "case_id": "dev_rank_42_8",
+      "group_id": "ranking-dev-42-format-1",
+      "passed": false,
+      "chosen_sum": -9.46035477379337,
+      "rejected_sum": -8.702677333261818
+    },
+    {
+      "case_id": "dev_rank_42_9",
+      "group_id": "ranking-dev-42-format-1",
+      "passed": true,
+      "chosen_sum": -8.660402377601713,
+      "rejected_sum": -10.593269008211792
+    },
+    {
+      "case_id": "dev_rank_42_10",
+      "group_id": "ranking-dev-42-correction-1",
+      "passed": true,
+      "chosen_sum": -6.416372605832294,
+      "rejected_sum": -8.37489078118233
+    },
+    {
+      "case_id": "dev_rank_42_11",
+      "group_id": "ranking-dev-42-correction-1",
+      "passed": false,
+      "chosen_sum": -9.54946830222616,
+      "rejected_sum": -7.362467332553933
+    },
+    {
+      "case_id": "dev_rank_42_12",
+      "group_id": "ranking-dev-42-arithmetic-1",
+      "passed": false,
+      "chosen_sum": -17.793618708848953,
+      "rejected_sum": -15.855483889579773
+    },
+    {
+      "case_id": "dev_rank_42_13",
+      "group_id": "ranking-dev-42-arithmetic-1",
+      "passed": true,
+      "chosen_sum": -15.840180546045303,
+      "rejected_sum": -18.379953414201736
+    },
+    {
+      "case_id": "dev_rank_42_14",
+      "group_id": "ranking-dev-42-evidence-1",
+      "passed": false,
+      "chosen_sum": -11.559962978586555,
+      "rejected_sum": -7.763028493151069
+    },
+    {
+      "case_id": "dev_rank_42_15",
+      "group_id": "ranking-dev-42-evidence-1",
+      "passed": true,
+      "chosen_sum": -7.8512681892025284,
+      "rejected_sum": -11.703638851642609
+    },
+    {
+      "case_id": "dev_rank_42_16",
+      "group_id": "ranking-dev-42-format-2",
+      "passed": true,
+      "chosen_sum": -7.619059294229373,
+      "rejected_sum": -10.226664891000837
+    },
+    {
+      "case_id": "dev_rank_42_17",
+      "group_id": "ranking-dev-42-format-2",
+      "passed": false,
+      "chosen_sum": -8.719225245062262,
+      "rejected_sum": -7.114083534106612
+    },
+    {
+      "case_id": "dev_rank_42_18",
+      "group_id": "ranking-dev-42-correction-2",
+      "passed": true,
+      "chosen_sum": -6.195313637974323,
+      "rejected_sum": -8.684162695193663
+    },
+    {
+      "case_id": "dev_rank_42_19",
+      "group_id": "ranking-dev-42-correction-2",
+      "passed": false,
+      "chosen_sum": -10.042990529327653,
+      "rejected_sum": -6.982867855462246
+    },
+    {
+      "case_id": "dev_rank_42_20",
+      "group_id": "ranking-dev-42-arithmetic-2",
+      "passed": true,
+      "chosen_sum": -14.082598149776459,
+      "rejected_sum": -14.733591839671135
+    },
+    {
+      "case_id": "dev_rank_42_21",
+      "group_id": "ranking-dev-42-arithmetic-2",
+      "passed": false,
+      "chosen_sum": -14.898613199591637,
+      "rejected_sum": -14.011606752872467
+    },
+    {
+      "case_id": "dev_rank_42_22",
+      "group_id": "ranking-dev-42-evidence-2",
+      "passed": false,
+      "chosen_sum": -9.189495162165258,
+      "rejected_sum": -9.080648439005017
+    },
+    {
+      "case_id": "dev_rank_42_23",
+      "group_id": "ranking-dev-42-evidence-2",
+      "passed": true,
+      "chosen_sum": -8.786861028289422,
+      "rejected_sum": -9.103599517547991
+    },
+    {
+      "case_id": "dev_rank_42_24",
+      "group_id": "ranking-dev-42-format-3",
+      "passed": true,
+      "chosen_sum": -7.454303782433271,
+      "rejected_sum": -9.893111049197614
+    },
+    {
+      "case_id": "dev_rank_42_25",
+      "group_id": "ranking-dev-42-format-3",
+      "passed": false,
+      "chosen_sum": -8.67442784179002,
+      "rejected_sum": -7.40475058555603
+    },
+    {
+      "case_id": "dev_rank_42_26",
+      "group_id": "ranking-dev-42-correction-3",
+      "passed": true,
+      "chosen_sum": -6.033764001374948,
+      "rejected_sum": -10.243905050680041
+    },
+    {
+      "case_id": "dev_rank_42_27",
+      "group_id": "ranking-dev-42-correction-3",
+      "passed": false,
+      "chosen_sum": -10.975580309983343,
+      "rejected_sum": -6.7695064409053884
+    },
+    {
+      "case_id": "dev_rank_42_28",
+      "group_id": "ranking-dev-42-arithmetic-3",
+      "passed": false,
+      "chosen_sum": -16.70725727081299,
+      "rejected_sum": -14.786811769008636
+    },
+    {
+      "case_id": "dev_rank_42_29",
+      "group_id": "ranking-dev-42-arithmetic-3",
+      "passed": true,
+      "chosen_sum": -14.541356593370438,
+      "rejected_sum": -17.2823673337698
+    },
+    {
+      "case_id": "dev_rank_42_30",
+      "group_id": "ranking-dev-42-evidence-3",
+      "passed": true,
+      "chosen_sum": -7.512357921397779,
+      "rejected_sum": -8.33095582597889
+    },
+    {
+      "case_id": "dev_rank_42_31",
+      "group_id": "ranking-dev-42-evidence-3",
+      "passed": false,
+      "chosen_sum": -8.164568802458234,
+      "rejected_sum": -7.527928809635341
+    },
+    {
+      "case_id": "dev_rank_42_32",
+      "group_id": "ranking-dev-42-format-4",
+      "passed": true,
+      "chosen_sum": -7.687843696912751,
+      "rejected_sum": -10.032060672296211
+    },
+    {
+      "case_id": "dev_rank_42_33",
+      "group_id": "ranking-dev-42-format-4",
+      "passed": false,
+      "chosen_sum": -8.467089637648314,
+      "rejected_sum": -7.234181424602866
+    },
+    {
+      "case_id": "dev_rank_42_34",
+      "group_id": "ranking-dev-42-correction-4",
+      "passed": true,
+      "chosen_sum": -6.002100890793372,
+      "rejected_sum": -7.6296299521345645
+    },
+    {
+      "case_id": "dev_rank_42_35",
+      "group_id": "ranking-dev-42-correction-4",
+      "passed": false,
+      "chosen_sum": -8.529231679742225,
+      "rejected_sum": -6.898792177613359
+    },
+    {
+      "case_id": "dev_rank_42_36",
+      "group_id": "ranking-dev-42-arithmetic-4",
+      "passed": true,
+      "chosen_sum": -15.764902248978615,
+      "rejected_sum": -17.747899413108826
+    },
+    {
+      "case_id": "dev_rank_42_37",
+      "group_id": "ranking-dev-42-arithmetic-4",
+      "passed": true,
+      "chosen_sum": -15.692960977554321,
+      "rejected_sum": -15.974711775779724
+    },
+    {
+      "case_id": "dev_rank_42_38",
+      "group_id": "ranking-dev-42-evidence-4",
+      "passed": true,
+      "chosen_sum": -8.565045760245994,
+      "rejected_sum": -8.690873172192369
+    },
+    {
+      "case_id": "dev_rank_42_39",
+      "group_id": "ranking-dev-42-evidence-4",
+      "passed": false,
+      "chosen_sum": -8.831569269939791,
+      "rejected_sum": -8.757576185744256
+    },
+    {
+      "case_id": "dev_rank_42_40",
+      "group_id": "ranking-dev-42-format-5",
+      "passed": true,
+      "chosen_sum": -8.326967941597104,
+      "rejected_sum": -10.101352228783071
+    },
+    {
+      "case_id": "dev_rank_42_41",
+      "group_id": "ranking-dev-42-format-5",
+      "passed": false,
+      "chosen_sum": -8.840685726609081,
+      "rejected_sum": -8.099888837896287
+    },
+    {
+      "case_id": "dev_rank_42_42",
+      "group_id": "ranking-dev-42-correction-5",
+      "passed": true,
+      "chosen_sum": -5.885937477723928,
+      "rejected_sum": -8.221955963294022
+    },
+    {
+      "case_id": "dev_rank_42_43",
+      "group_id": "ranking-dev-42-correction-5",
+      "passed": false,
+      "chosen_sum": -9.370729093556292,
+      "rejected_sum": -6.700243547151331
+    },
+    {
+      "case_id": "dev_rank_42_44",
+      "group_id": "ranking-dev-42-arithmetic-5",
+      "passed": false,
+      "chosen_sum": -15.569313287734985,
+      "rejected_sum": -14.602115333080292
+    },
+    {
+      "case_id": "dev_rank_42_45",
+      "group_id": "ranking-dev-42-arithmetic-5",
+      "passed": true,
+      "chosen_sum": -14.899362087249756,
+      "rejected_sum": -15.36894029378891
+    },
+    {
+      "case_id": "dev_rank_42_46",
+      "group_id": "ranking-dev-42-evidence-5",
+      "passed": false,
+      "chosen_sum": -10.705159407109022,
+      "rejected_sum": -8.458057625452057
+    },
+    {
+      "case_id": "dev_rank_42_47",
+      "group_id": "ranking-dev-42-evidence-5",
+      "passed": true,
+      "chosen_sum": -8.535119109496009,
+      "rejected_sum": -10.865795962046832
+    },
+    {
+      "case_id": "dev_rank_42_48",
+      "group_id": "ranking-dev-42-format-6",
+      "passed": false,
+      "chosen_sum": -9.352276229532436,
+      "rejected_sum": -7.660583942895755
+    },
+    {
+      "case_id": "dev_rank_42_49",
+      "group_id": "ranking-dev-42-format-6",
+      "passed": true,
+      "chosen_sum": -8.084016893059015,
+      "rejected_sum": -10.93944027973339
+    },
+    {
+      "case_id": "dev_rank_42_50",
+      "group_id": "ranking-dev-42-correction-6",
+      "passed": false,
+      "chosen_sum": -9.32677927496843,
+      "rejected_sum": -7.036597096986952
+    },
+    {
+      "case_id": "dev_rank_42_51",
+      "group_id": "ranking-dev-42-correction-6",
+      "passed": true,
+      "chosen_sum": -6.08053685077175,
+      "rejected_sum": -8.286273860605434
+    },
+    {
+      "case_id": "dev_rank_42_52",
+      "group_id": "ranking-dev-42-arithmetic-6",
+      "passed": true,
+      "chosen_sum": -14.902344226837158,
+      "rejected_sum": -15.905360013246536
+    },
+    {
+      "case_id": "dev_rank_42_53",
+      "group_id": "ranking-dev-42-arithmetic-6",
+      "passed": false,
+      "chosen_sum": -15.552574470639229,
+      "rejected_sum": -14.648027777671814
+    },
+    {
+      "case_id": "dev_rank_42_54",
+      "group_id": "ranking-dev-42-evidence-6",
+      "passed": false,
+      "chosen_sum": -13.701621157000773,
+      "rejected_sum": -7.813520719180815
+    },
+    {
+      "case_id": "dev_rank_42_55",
+      "group_id": "ranking-dev-42-evidence-6",
+      "passed": true,
+      "chosen_sum": -7.697493979241699,
+      "rejected_sum": -13.780838849022985
+    },
+    {
+      "case_id": "dev_rank_42_56",
+      "group_id": "ranking-dev-42-format-7",
+      "passed": false,
+      "chosen_sum": -9.434476199559867,
+      "rejected_sum": -7.727080705575645
+    },
+    {
+      "case_id": "dev_rank_42_57",
+      "group_id": "ranking-dev-42-format-7",
+      "passed": true,
+      "chosen_sum": -7.833794587757438,
+      "rejected_sum": -10.507636290043592
+    },
+    {
+      "case_id": "dev_rank_42_58",
+      "group_id": "ranking-dev-42-correction-7",
+      "passed": false,
+      "chosen_sum": -8.752051715913694,
+      "rejected_sum": -7.015380268698209
+    },
+    {
+      "case_id": "dev_rank_42_59",
+      "group_id": "ranking-dev-42-correction-7",
+      "passed": true,
+      "chosen_sum": -6.169391210525646,
+      "rejected_sum": -7.464441557938699
+    },
+    {
+      "case_id": "dev_rank_42_60",
+      "group_id": "ranking-dev-42-arithmetic-7",
+      "passed": false,
+      "chosen_sum": -15.568494766950607,
+      "rejected_sum": -13.46900749206543
+    },
+    {
+      "case_id": "dev_rank_42_61",
+      "group_id": "ranking-dev-42-arithmetic-7",
+      "passed": true,
+      "chosen_sum": -12.981897175312042,
+      "rejected_sum": -15.645801067352295
+    },
+    {
+      "case_id": "dev_rank_42_62",
+      "group_id": "ranking-dev-42-evidence-7",
+      "passed": true,
+      "chosen_sum": -8.601102395216003,
+      "rejected_sum": -11.441316115669906
+    },
+    {
+      "case_id": "dev_rank_42_63",
+      "group_id": "ranking-dev-42-evidence-7",
+      "passed": false,
+      "chosen_sum": -11.178701867349446,
+      "rejected_sum": -8.630572003254201
+    },
+    {
+      "case_id": "dev_rank_42_64",
+      "group_id": "ranking-dev-42-format-8",
+      "passed": true,
+      "chosen_sum": -8.164754799101502,
+      "rejected_sum": -10.729603041894734
+    },
+    {
+      "case_id": "dev_rank_42_65",
+      "group_id": "ranking-dev-42-format-8",
+      "passed": false,
+      "chosen_sum": -9.574664435815066,
+      "rejected_sum": -8.090047956444323
+    },
+    {
+      "case_id": "dev_rank_42_66",
+      "group_id": "ranking-dev-42-correction-8",
+      "passed": true,
+      "chosen_sum": -5.508330857643159,
+      "rejected_sum": -7.560123904841021
+    },
+    {
+      "case_id": "dev_rank_42_67",
+      "group_id": "ranking-dev-42-correction-8",
+      "passed": false,
+      "chosen_sum": -8.481677124858834,
+      "rejected_sum": -6.448495005141012
+    },
+    {
+      "case_id": "dev_rank_42_68",
+      "group_id": "ranking-dev-42-arithmetic-8",
+      "passed": false,
+      "chosen_sum": -15.55563998222351,
+      "rejected_sum": -15.33074826002121
+    },
+    {
+      "case_id": "dev_rank_42_69",
+      "group_id": "ranking-dev-42-arithmetic-8",
+      "passed": false,
+      "chosen_sum": -15.667183429002762,
+      "rejected_sum": -15.229076027870178
+    },
+    {
+      "case_id": "dev_rank_42_70",
+      "group_id": "ranking-dev-42-evidence-8",
+      "passed": true,
+      "chosen_sum": -7.8875321001396514,
+      "rejected_sum": -9.062885687919334
+    },
+    {
+      "case_id": "dev_rank_42_71",
+      "group_id": "ranking-dev-42-evidence-8",
+      "passed": false,
+      "chosen_sum": -8.775569656165317,
+      "rejected_sum": -7.756797382375225
+    },
+    {
+      "case_id": "dev_rank_42_72",
+      "group_id": "ranking-dev-42-format-9",
+      "passed": false,
+      "chosen_sum": -9.596612215042114,
+      "rejected_sum": -8.008487614337355
+    },
+    {
+      "case_id": "dev_rank_42_73",
+      "group_id": "ranking-dev-42-format-9",
+      "passed": true,
+      "chosen_sum": -8.211345335934311,
+      "rejected_sum": -10.880959569942206
+    },
+    {
+      "case_id": "dev_rank_42_74",
+      "group_id": "ranking-dev-42-correction-9",
+      "passed": true,
+      "chosen_sum": -5.695403756573796,
+      "rejected_sum": -8.797770438948646
+    },
+    {
+      "case_id": "dev_rank_42_75",
+      "group_id": "ranking-dev-42-correction-9",
+      "passed": false,
+      "chosen_sum": -9.698654223233461,
+      "rejected_sum": -6.536007490532938
+    },
+    {
+      "case_id": "dev_rank_42_76",
+      "group_id": "ranking-dev-42-arithmetic-9",
+      "passed": true,
+      "chosen_sum": -14.17971257865429,
+      "rejected_sum": -17.210280627012253
+    },
+    {
+      "case_id": "dev_rank_42_77",
+      "group_id": "ranking-dev-42-arithmetic-9",
+      "passed": false,
+      "chosen_sum": -16.519993633031845,
+      "rejected_sum": -14.7269067466259
+    },
+    {
+      "case_id": "dev_rank_42_78",
+      "group_id": "ranking-dev-42-evidence-9",
+      "passed": true,
+      "chosen_sum": -8.314968771475833,
+      "rejected_sum": -9.838866397039965
+    },
+    {
+      "case_id": "dev_rank_42_79",
+      "group_id": "ranking-dev-42-evidence-9",
+      "passed": false,
+      "chosen_sum": -9.511811453965493,
+      "rejected_sum": -8.264823122124653
+    },
+    {
+      "case_id": "dev_rank_42_80",
+      "group_id": "ranking-dev-42-format-10",
+      "passed": true,
+      "chosen_sum": -9.025841117836535,
+      "rejected_sum": -11.409860084531829
+    },
+    {
+      "case_id": "dev_rank_42_81",
+      "group_id": "ranking-dev-42-format-10",
+      "passed": false,
+      "chosen_sum": -9.827851302921772,
+      "rejected_sum": -8.494097555521876
+    },
+    {
+      "case_id": "dev_rank_42_82",
+      "group_id": "ranking-dev-42-correction-10",
+      "passed": false,
+      "chosen_sum": -8.943202806636691,
+      "rejected_sum": -6.570010955445468
+    },
+    {
+      "case_id": "dev_rank_42_83",
+      "group_id": "ranking-dev-42-correction-10",
+      "passed": true,
+      "chosen_sum": -5.684649032424204,
+      "rejected_sum": -7.801641743280925
+    },
+    {
+      "case_id": "dev_rank_42_84",
+      "group_id": "ranking-dev-42-arithmetic-10",
+      "passed": true,
+      "chosen_sum": -14.412645161151886,
+      "rejected_sum": -14.72591319680214
+    },
+    {
+      "case_id": "dev_rank_42_85",
+      "group_id": "ranking-dev-42-arithmetic-10",
+      "passed": false,
+      "chosen_sum": -14.92323961853981,
+      "rejected_sum": -14.009288311004639
+    },
+    {
+      "case_id": "dev_rank_42_86",
+      "group_id": "ranking-dev-42-evidence-10",
+      "passed": true,
+      "chosen_sum": -8.664857556519564,
+      "rejected_sum": -9.834889443125576
+    },
+    {
+      "case_id": "dev_rank_42_87",
+      "group_id": "ranking-dev-42-evidence-10",
+      "passed": false,
+      "chosen_sum": -9.412757884478197,
+      "rejected_sum": -8.569594236265402
+    },
+    {
+      "case_id": "dev_rank_42_88",
+      "group_id": "ranking-dev-42-format-11",
+      "passed": false,
+      "chosen_sum": -8.790249946061522,
+      "rejected_sum": -6.813877588137984
+    },
+    {
+      "case_id": "dev_rank_42_89",
+      "group_id": "ranking-dev-42-format-11",
+      "passed": true,
+      "chosen_sum": -7.2812815345823765,
+      "rejected_sum": -10.23248622007668
+    },
+    {
+      "case_id": "dev_rank_42_90",
+      "group_id": "ranking-dev-42-correction-11",
+      "passed": true,
+      "chosen_sum": -6.128786104818573,
+      "rejected_sum": -8.6324781216681
+    },
+    {
+      "case_id": "dev_rank_42_91",
+      "group_id": "ranking-dev-42-correction-11",
+      "passed": false,
+      "chosen_sum": -9.727275763638318,
+      "rejected_sum": -6.972806127101649
+    },
+    {
+      "case_id": "dev_rank_42_92",
+      "group_id": "ranking-dev-42-arithmetic-11",
+      "passed": false,
+      "chosen_sum": -15.68529810756445,
+      "rejected_sum": -15.08108675479889
+    },
+    {
+      "case_id": "dev_rank_42_93",
+      "group_id": "ranking-dev-42-arithmetic-11",
+      "passed": true,
+      "chosen_sum": -15.066425770521164,
+      "rejected_sum": -15.423311725258827
+    },
+    {
+      "case_id": "dev_rank_42_94",
+      "group_id": "ranking-dev-42-evidence-11",
+      "passed": true,
+      "chosen_sum": -8.179508443747181,
+      "rejected_sum": -8.793395055341534
+    },
+    {
+      "case_id": "dev_rank_42_95",
+      "group_id": "ranking-dev-42-evidence-11",
+      "passed": false,
+      "chosen_sum": -8.588554869405925,
+      "rejected_sum": -8.049411705578677
+    },
+    {
+      "case_id": "dev_rank_42_96",
+      "group_id": "ranking-dev-42-format-12",
+      "passed": true,
+      "chosen_sum": -6.344600206241012,
+      "rejected_sum": -9.703479941934347
+    },
+    {
+      "case_id": "dev_rank_42_97",
+      "group_id": "ranking-dev-42-format-12",
+      "passed": false,
+      "chosen_sum": -8.702076692832634,
+      "rejected_sum": -6.35196457663551
+    },
+    {
+      "case_id": "dev_rank_42_98",
+      "group_id": "ranking-dev-42-correction-12",
+      "passed": false,
+      "chosen_sum": -8.349990750779398,
+      "rejected_sum": -6.947299464707612
+    },
+    {
+      "case_id": "dev_rank_42_99",
+      "group_id": "ranking-dev-42-correction-12",
+      "passed": true,
+      "chosen_sum": -6.161376800882863,
+      "rejected_sum": -7.347323406720534
+    },
+    {
+      "case_id": "dev_rank_42_100",
+      "group_id": "ranking-dev-42-arithmetic-12",
+      "passed": false,
+      "chosen_sum": -15.177869856357574,
+      "rejected_sum": -12.752670228481293
+    },
+    {
+      "case_id": "dev_rank_42_101",
+      "group_id": "ranking-dev-42-arithmetic-12",
+      "passed": true,
+      "chosen_sum": -12.170664727687836,
+      "rejected_sum": -15.920967638492584
+    },
+    {
+      "case_id": "dev_rank_42_102",
+      "group_id": "ranking-dev-42-evidence-12",
+      "passed": true,
+      "chosen_sum": -8.30779570894083,
+      "rejected_sum": -8.485541357193142
+    },
+    {
+      "case_id": "dev_rank_42_103",
+      "group_id": "ranking-dev-42-evidence-12",
+      "passed": false,
+      "chosen_sum": -8.425472215807531,
+      "rejected_sum": -8.283389924967196
+    },
+    {
+      "case_id": "dev_rank_42_104",
+      "group_id": "ranking-dev-42-format-13",
+      "passed": true,
+      "chosen_sum": -7.839517607353628,
+      "rejected_sum": -7.949357887730002
+    },
+    {
+      "case_id": "dev_rank_42_105",
+      "group_id": "ranking-dev-42-format-13",
+      "passed": true,
+      "chosen_sum": -7.7118426617234945,
+      "rejected_sum": -8.96812577964738
+    },
+    {
+      "case_id": "dev_rank_42_106",
+      "group_id": "ranking-dev-42-correction-13",
+      "passed": false,
+      "chosen_sum": -10.082104730070569,
+      "rejected_sum": -6.906116529877181
+    },
+    {
+      "case_id": "dev_rank_42_107",
+      "group_id": "ranking-dev-42-correction-13",
+      "passed": true,
+      "chosen_sum": -6.139712518910528,
+      "rejected_sum": -9.081927532330155
+    },
+    {
+      "case_id": "dev_rank_42_108",
+      "group_id": "ranking-dev-42-arithmetic-13",
+      "passed": false,
+      "chosen_sum": -15.38705189526081,
+      "rejected_sum": -14.807775482535362
+    },
+    {
+      "case_id": "dev_rank_42_109",
+      "group_id": "ranking-dev-42-arithmetic-13",
+      "passed": true,
+      "chosen_sum": -14.97538010776043,
+      "rejected_sum": -16.164842009544373
+    },
+    {
+      "case_id": "dev_rank_42_110",
+      "group_id": "ranking-dev-42-evidence-13",
+      "passed": false,
+      "chosen_sum": -9.07429263961967,
+      "rejected_sum": -7.99756269127829
+    },
+    {
+      "case_id": "dev_rank_42_111",
+      "group_id": "ranking-dev-42-evidence-13",
+      "passed": true,
+      "chosen_sum": -7.898510478204116,
+      "rejected_sum": -9.29186523577664
+    },
+    {
+      "case_id": "dev_rank_42_112",
+      "group_id": "ranking-dev-42-format-14",
+      "passed": false,
+      "chosen_sum": -8.843465945450589,
+      "rejected_sum": -7.56667070183903
+    },
+    {
+      "case_id": "dev_rank_42_113",
+      "group_id": "ranking-dev-42-format-14",
+      "passed": true,
+      "chosen_sum": -7.8594978977926075,
+      "rejected_sum": -10.195815083803609
+    },
+    {
+      "case_id": "dev_rank_42_114",
+      "group_id": "ranking-dev-42-correction-14",
+      "passed": false,
+      "chosen_sum": -8.320119911222719,
+      "rejected_sum": -7.012531003478216
+    },
+    {
+      "case_id": "dev_rank_42_115",
+      "group_id": "ranking-dev-42-correction-14",
+      "passed": true,
+      "chosen_sum": -6.182364057778614,
+      "rejected_sum": -7.1777796315727755
+    },
+    {
+      "case_id": "dev_rank_42_116",
+      "group_id": "ranking-dev-42-arithmetic-14",
+      "passed": false,
+      "chosen_sum": -15.537617832422256,
+      "rejected_sum": -14.299129694700241
+    },
+    {
+      "case_id": "dev_rank_42_117",
+      "group_id": "ranking-dev-42-arithmetic-14",
+      "passed": true,
+      "chosen_sum": -14.022802278399467,
+      "rejected_sum": -15.61202296614647
+    },
+    {
+      "case_id": "dev_rank_42_118",
+      "group_id": "ranking-dev-42-evidence-14",
+      "passed": false,
+      "chosen_sum": -9.799260428640991,
+      "rejected_sum": -8.665688818786293
+    },
+    {
+      "case_id": "dev_rank_42_119",
+      "group_id": "ranking-dev-42-evidence-14",
+      "passed": true,
+      "chosen_sum": -8.468140441458672,
+      "rejected_sum": -9.981194099178538
+    },
+    {
+      "case_id": "dev_rank_42_120",
+      "group_id": "ranking-dev-42-format-15",
+      "passed": true,
+      "chosen_sum": -8.815142375417054,
+      "rejected_sum": -11.603543349541724
+    },
+    {
+      "case_id": "dev_rank_42_121",
+      "group_id": "ranking-dev-42-format-15",
+      "passed": false,
+      "chosen_sum": -9.914375681430101,
+      "rejected_sum": -8.480109157040715
+    },
+    {
+      "case_id": "dev_rank_42_122",
+      "group_id": "ranking-dev-42-correction-15",
+      "passed": false,
+      "chosen_sum": -9.131778392125852,
+      "rejected_sum": -6.963774012867361
+    },
+    {
+      "case_id": "dev_rank_42_123",
+      "group_id": "ranking-dev-42-correction-15",
+      "passed": true,
+      "chosen_sum": -6.112869195989333,
+      "rejected_sum": -8.000208995770663
+    },
+    {
+      "case_id": "dev_rank_42_124",
+      "group_id": "ranking-dev-42-arithmetic-15",
+      "passed": true,
+      "chosen_sum": -13.870212972164154,
+      "rejected_sum": -15.783965796232224
+    },
+    {
+      "case_id": "dev_rank_42_125",
+      "group_id": "ranking-dev-42-arithmetic-15",
+      "passed": false,
+      "chosen_sum": -15.934932321310043,
+      "rejected_sum": -14.073325455188751
+    },
+    {
+      "case_id": "dev_rank_42_126",
+      "group_id": "ranking-dev-42-evidence-15",
+      "passed": true,
+      "chosen_sum": -8.554679768974893,
+      "rejected_sum": -9.44099541020114
+    },
+    {
+      "case_id": "dev_rank_42_127",
+      "group_id": "ranking-dev-42-evidence-15",
+      "passed": false,
+      "chosen_sum": -9.418304803431965,
+      "rejected_sum": -8.591949637746438
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 **[Current post-training decision and evidence](../../configs/posttrain/README.md)** · [Review walkthroughs](#9-aro-review-walkthroughs)
 
-Keep V5 SFT step 3,970. The [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md) favored V5 over V10. Neither SFT model qualified for public release. Both SimPO trials are complete. The [corrective trial](../../configs/posttrain/PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) improved formatting but regressed on Python. No preference checkpoint advanced.
+The [RL v9 development comparison](EXPERIMENT_LEDGER.md#v5-vs-rl-v9-development-decision-2026-12-29) selected step 64 after a gain in Python tool use. The result is exploratory. The training parent was V5 SFT step 3,970. The [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md) favored V5 over V10. Neither SFT model qualified for public release. Both SimPO trials are complete. The [corrective trial](../../configs/posttrain/PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) improved formatting but regressed on Python. No preference checkpoint advanced.
 
 ## Historical preference and RL design
 
@@ -175,10 +175,12 @@ Check the plan offline from the repository root. Expect just one `rl_pilot` job 
 PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py --stage rl_pilot --dry-run
 ```
 
-For an authorized paid pilot, run the same plan on Modal. The worker verifies the parent and release digests. Use a fresh run name for an independent repeat to keep the campaign ledgers separate.
+For an authorized paid pilot, run the same plan on Modal. The worker verifies the parent and release digests. Set `RUN_NAME` once per independent repeat so the pilot and training share a fresh ledger.
 
 ```bash
-PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_posttrain --config configs/posttrain/campaign_rl.json --stage rl_pilot
+RUN_NAME="aro717_v5_rl_v9_$(date -u +%Y%m%d_%H%M%S)"
+PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_posttrain \
+    --config configs/posttrain/campaign_rl.json --stage rl_pilot --run-name "$RUN_NAME"
 ```
 
 The $1.50 ceiling covers a frozen pilot. It schedules no optimizer updates or held-out evaluations. Review `stage_outputs.rl_pilot` and the phase spend in the returned summary. The private files under `aro-runs:/posttrain/<attempt_id>/rl_pilot/` are `rl_pilot_report.json` and `rl_pilot_samples.json`. Check the samples file against `samples_sha256` before reading it. Treat its contents as untrusted data and never execute generated code locally.
@@ -187,7 +189,7 @@ Group the records by `(batch_idx, group_id)`. The group ID indexes the original 
 
 #### Reproduce the v9 training trial
 
-The [v9 pilot](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-developer-tasks-2026-12-29) passed. Keep the pilot and training run under the same run name so they share the campaign ledger. For an independent repeat, use a fresh name for both commands. The checked-in ceiling deliberately covers only the pilot. This trial used the same configuration with a $9 total ceiling, including $4 for RL and $5 for development evaluation. To reproduce the training plan offline after a pilot, run from the repository root.
+The [v9 pilot](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-developer-tasks-2026-12-29) passed. The checked-in ceiling covers only the pilot. The [training trial](EXPERIMENT_LEDGER.md#v5-dr-grpo-training-and-developer-transfer-2026-12-29) used the same configuration with a $9 total ceiling, including $4 for RL and $5 for development evaluation. To reproduce the training plan offline after a pilot, run from the repository root.
 
 ```bash
 mkdir -p tmp/rl-v9
@@ -202,8 +204,11 @@ Expect one `rl` job and one `eval` job with `eval_stage=rl` on the development p
 
 ```bash
 PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_posttrain \
-    --config tmp/rl-v9/campaign.json --stage rl --ledger-path tmp/rl-v9/ledger.json
+    --config tmp/rl-v9/campaign.json --stage rl --run-name "${RUN_NAME:?use the pilot run name}" \
+    --ledger-path "tmp/rl-v9/$RUN_NAME-ledger.json"
 ```
+
+If training finished and evaluation was interrupted, keep the same name and configuration. Check `pending_eval` in `aro-runs:/posttrain/<run_name>/campaign_manifest.json` against the final checkpoint and baseline hashes. Reconcile any outstanding reservation with the app status and billing. Add `--dry-run` to the Modal command above to read the live state. In this situation expect only one development evaluation. The local offline command cannot see the saved stage.
 
 Compare the final candidate against the exact V5 parent. CUDA evaluation uses the same probe qualification, strict FP32 masters, readout v2 and compiled CUDA Graph decoding as preference evaluation. The RL baseline cache has its own version. Check `rl/telemetry.jsonl` and the final boundary metadata against the counters and checkpoint hashes in the stage result. The paired reports, promotion decision and per-checkpoint numerical probes live under `eval_rl/`. The primary score averages math, basic Python, warehouse tools, Python tool use, grounding, broad chat and broad Python equally. A development gain still needs to pass the protected-domain and retention checks. This command leaves the locked panel untouched.
 
@@ -261,6 +266,88 @@ PY
 ```
 
 Run `bazelisk test //tests:test_posttrain_developer //tests:test_posttrain_worker` for the executable checks. The local Python tests use repository fixtures. Model-written programs go through the production sandbox.
+
+<details>
+<summary>Replay the v9 developer checks on fresh examples</summary>
+
+Use local copies of the campaign tokenizer and one checkpoint. Set `TOKENIZER`, `CHECKPOINT` and `SHA256` to their paths and the expected checkpoint digest. Run from the repo root for each model. These CPU diagnostics use new examples from the training generator and play no role in promotion.
+
+* `reviews` runs locally. For each of 48 follow-ups it tests the model unaided, then with a worked example in both orders of the final suggestions. The request and draft pairs, including demonstrations, are distinct from training.
+* For 16 Python repairs, replace the literal `reviews` argument with `repairs`. **This mode uses paid, network-isolated Modal CPU sandboxes** to check answers. Each request, draft and failing assertion together form a fresh problem. Some requests and drafts recur with a different assertion.
+
+The seed offsets reproduce the replacements made before scoring. The digests pin all 144 review prompts and 16 repair prompts.
+
+```bash
+PYTHONPATH=src:. .venv/bin/python - "$TOKENIZER" "$CHECKPOINT" "$SHA256" reviews <<'PY'
+import hashlib, json, sys
+from dataclasses import replace
+from pathlib import Path
+import torch
+from aro.data.chat_format import EOD_ID, IM_END_ID, render_generation_prefix
+from aro.data.posttrain_developer import DEBUG_CYCLE, WORKFLOW_CYCLE, make_developer_task
+from aro.data.scaling_corpus import load_verified_tokenizer, token_id_byte_table
+from aro.train.posttrain_sandbox import ModalSandboxBackend, qualify_sandbox_backend
+from aro.train.posttrain_worker import _rl_sampling_session, score_task_ids
+from aro.train.public_eval import load_strict_fp32_master
+
+torch.set_num_threads(10)
+torch.set_num_interop_threads(1)
+tokenizer, checkpoint, expected, mode = sys.argv[1:]
+assert mode in {"reviews", "repairs"}
+repairs = mode == "repairs"
+budget = 256 if repairs else 64
+tok = load_verified_tokenizer(Path(tokenizer),
+    expected_sha256="0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849")
+table = token_id_byte_table(tok)
+offsets = {(7, 15): 1000, (9, 15): 2000, (11, 11): 1000, (22, 11): 1000}
+tasks, prompts = [], []
+for b in range(32):
+    for slot, cycle in ((11, DEBUG_CYCLE), (15, WORKFLOW_CYCLE)):
+        if (slot == 11 and b % 2 == 0) != repairs:
+            continue
+        seed = 6_200_000 + 16*b + slot + offsets.get((b, slot), 0)
+        order = (b//8 + b%8//2) % 4
+        for layout in ((None,) if repairs else (None, order, order ^ 1)):
+            t = make_developer_task(seed, family=cycle[b%8], layout=layout)
+            assert t.domain == ("code" if repairs else "chat") and t.max_new_tokens == budget
+            tasks.append(t)
+            prompts.append((EOD_ID, *render_generation_prefix(tok, t.prompt_turns)))
+
+def digest(rows):
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+assert digest(prompts) == {
+    "reviews": "6b4bbec56280b92ce19a326bbcd3999a424d15096095ecec591e4c2e3bcf7ba3",
+    "repairs": "af46733892ac70799708df6481a450005695b2c8726585149282473ac3724cbe",
+}[mode]
+assert len(expected) == 64
+model, _ = load_strict_fp32_master(Path(checkpoint), expected, torch.device("cpu"))
+model.cfg = replace(model.cfg, readout_gap_version=2)
+indices = sorted(range(len(tasks)), key=lambda i: len(prompts[i]))
+answers = [None] * len(tasks)
+with torch.inference_mode(), _rl_sampling_session(model, None) as session:
+    for start in range(0, len(tasks), 8):
+        batch = indices[start:start+8]
+        draws = session.sample_actions([prompts[i] for i in batch], max_new_tokens=budget,
+            temperature=0., top_k=0, im_end_token_id=IM_END_ID, check_every=2)
+        for i, ids in zip(batch, draws.action_ids, strict=True):
+            answers[i] = ids
+backend = ModalSandboxBackend() if repairs else None
+if repairs:
+    qualify_sandbox_backend(backend)
+scores = [int(score_task_ids(t, ids, None, byte_table=table, sandbox_backend=backend)[0])
+          for t, ids in zip(tasks, answers, strict=True)]
+if repairs:
+    print("Repairs out of 16", sum(scores))
+else:
+    solo, guided, reversed_order = (scores[i::3] for i in range(3))
+    print("Solo, guided, reversed, both orders out of 48", sum(solo), sum(guided),
+          sum(reversed_order), sum(a*b for a, b in zip(guided, reversed_order, strict=True)))
+print("Action IDs SHA-256", digest(answers))
+PY
+```
+
+</details>
 
 #### Follow a trajectory
 

@@ -675,3 +675,70 @@ Developer exercises produced only 241 action tokens in mixed groups. The model s
 The [pilot procedure](POST_TRAINING.md#reproduce-the-frozen-v5-pilot) used one H100, graph decode and readout v2. The worker took 177.135 seconds for 59,725 action tokens. Maximum first-batch replay ratio error was 4.09e-05 against the 0.01 guard. The campaign ledger charged $0.2525 including isolated execution, plus a previously incurred build receipt of $0.0086. The container list was empty afterward.
 
 The report and samples under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_afc2785e/rl_pilot/` have SHA-256 `f71e4a7bf7b722d00ea17e630e44b7a39728ee9b168d59ec3473ab48bafebe2c` and `a92a85279ac8fbc32e13ef03a8e853d9612c2bda6c58b0c1da948bfe7eae65bc`. Local checks reconciled all 512 prefixes, masks and group counts, reproduced 60 successful simulator calls and rescored the 336 non-Python draws. Python verdicts came from the original sandboxes.
+
+## V5 Dr. GRPO training and developer transfer (2026-12-29)
+
+The [v9 trial](https://modal.com/apps/avatraxiom/main/ap-DqTZ6wKr1ifKebY3VEiXri) started from V5 SFT step 3,970 on one H100. It completed 64 updates on 512 prompts with four draws each. The run used revision `745ad7f`, seed 42, centered rewards, a fixed 32,768-token denominator per minibatch and no KL penalty. The learning rate peaked at 3 × 10⁻⁶ and finished at 3 × 10⁻⁷. [Reproduction instructions](POST_TRAINING.md#reproduce-the-v9-training-trial) cover both training and the paired development comparison.
+
+**The developer tasks produced little signal.** Their 64 prompts accounted for just 1,250 of 125,251 action tokens with nonzero advantage (1.00%). These counts describe the tokens carrying the reward signal. They do not measure gradient magnitude. Only 4 of 16 Python repairs had both passing and failing answers. Eleven repairs had no correct draws.
+
+| Training task | Prompts | Mixed rewards | Sampled action tokens | Tokens with nonzero advantage |
+| --- | ---: | ---: | ---: | ---: |
+| Math and Python tool use | 256 | 131 | 147,250 | 85,149 |
+| Grounding | 96 | 38 | 52,578 | 21,096 |
+| Warehouse | 32 | 13 | 19,735 | 9,922 |
+| Broad Python | 32 | 16 | 12,574 | 6,733 |
+| Broad chat | 32 | 9 | 4,213 | 1,101 |
+| Python repairs | 16 | 4 | 2,892 | 628 |
+| Assisted developer reviews | 48 | 26 | 1,097 | 622 |
+| **Total** | **512** | **237** | **240,339** | **125,251** |
+
+For each single-prompt stratum in `rl/telemetry.jsonl`, round `4 × mean_tokens` to the nearest integer. These strata have binary rewards, so all four draws have nonzero advantage exactly when the group is mixed. The grouped math and Python tool row is the remainder after subtracting these counts from the logged totals. The math trace bonus can vary the reward without changing correctness.
+
+**Python repairs improved on a small sample. Unaided corrections remained at zero.** The [developer checks](POST_TRAINING.md#developer-exercises) used new instances of the training templates and greedy FP32 decoding on CPU. These are training diagnostics. They play no role in promotion.
+
+| Fresh exercise | V5 | RL step 64 | Gained | Lost |
+| --- | ---: | ---: | ---: | ---: |
+| Python repair, visible and hidden tests | 4/16 | 8/16 | 4 | 0 |
+| Review without hints | 0/48 | 0/48 | 0 | 0 |
+| Review with example and suggestions | 24/48 | 25/48 | 1 | 0 |
+| Same review with suggestions reversed | 20/48 | 20/48 | 0 | 0 |
+| Correct in both orders | 8/48 | 8/48 | 0 | 0 |
+
+The four repair gains addressed two interval boundaries, the default for a missing key and tracking the latest status. Both models missed all four string parsing repairs. We scored identical submissions once per problem in isolated Modal sandboxes. A truncated answer failed before execution. This cost less than $0.001 at the campaign's sandbox rate.
+
+Both models gave identical unaided responses on 43 of 48 reviews. Neither produced a correct standalone line, even allowing extra lines around it. For example, both repeated already-passed checks when asked for the shortest remaining release sequence. The one assisted gain concerned check ordering and disappeared when the suggestions were reversed.
+
+The four checkpoints at steps 16, 32, 48 and 64 matched the parent, tokenizer, input recipe, policy version, data position and token counts. All 240,339 sampled action tokens were scored. No updates were skipped or rolled back. The largest replay ratio error was 0.0001824 (limit 0.01), peak second-minibatch sampled KL was 0.00027 and peak memory was 47.58 GB. The pilot and training consumed $1.8576 in the campaign ledger before evaluation.
+
+- The attempt root is `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_63103939/`. The final `rl/checkpoint_step_000064.pt` SHA-256 is `c9df8db7ce51a0333a930ad0026698d6b7451d72c55c17d489b81e7f71ae3aa3`. The shared V5 parent is pinned in [campaign_rl.json](../../configs/posttrain/campaign_rl.json).
+- `rl/latest_boundary.json` names the matching resume state. The SHA-256 for `rl/telemetry.jsonl` is `9b853170a163a2e72883d5102cc031a21a5170af68b3cdba1fa9b5b79706104b`.
+- The first evaluation stopped before scoring. The launcher had omitted the deterministic cuBLAS setting for standalone RL evaluation. Revision `97e90c7` applies it before torchrun for every evaluation. The failed telemetry remains under the original attempt. After checking that no container remained, we retained $0.15 for startup in the campaign ledger and released the unused reservation. The next launch scheduled only the pending evaluation.
+
+## V5 vs RL v9 development decision (2026-12-29)
+
+**Use RL v9 step 64 for development.** The [paired comparison](https://modal.com/apps/avatraxiom/main/ap-tqJWFxdJ8036R2a3gD84Qu) passed the [RL development criteria](train/posttrain_eval.py). Its primary score rose from 368/896 (41.07%) to 376/896 (41.96%). The gain was 0.89 percentage points with a 95% paired bootstrap interval of 0.00 to 1.79 points. The interval includes no change. Keep the claim exploratory. The locked panel remains untouched.
+
+The first seven rows contribute equally to the primary score. Each row has 128 matched cases. Gains count new passes on the same case and losses count new failures. The final two rows are additional regression checks.
+
+| Development task | V5 SFT | RL v9 | Gained | Lost |
+| --- | ---: | ---: | ---: | ---: |
+| Python tool use | 101 | 109 | 9 | 1 |
+| Basic Python | 121 | 119 | 0 | 2 |
+| Broad Python | 112 | 112 | 1 | 1 |
+| Math | 22 | 23 | 1 | 0 |
+| Warehouse tools | 12 | 13 | 1 | 0 |
+| Broad chat | 0 | 0 | 0 | 0 |
+| Grounding | 0 | 0 | 0 | 0 |
+| Narrow chat | 0 | 0 | 0 | 0 |
+| Preference ranking | 74 | 72 | 0 | 2 |
+
+**Python tool use accounts for the entire net gain.** Five gains came from table statistics, two from string transforms and one each from arithmetic and prime divisors. The regression was on a records task. Both basic Python losses were range-counting errors. Basic Python and preference ranking each dropped 1.56 points, inside the protected limit of two points. The separate [developer checks](#v5-dr-grpo-training-and-developer-transfer-2026-12-29) showed some transfer to Python repairs.
+
+All 256 RL chat answers stopped normally. Replaying the verifiers on their saved text reproduced every result. Ignoring order, punctuation and formatting, 64/128 broad chat responses omitted at least one required item or owner, including all 32 roster corrections. This check uses case-insensitive word membership for every item and owner in the expected pairs. Grounding still had 47 invalid stops, including 29 responses that exhausted the generation budget.
+
+Raw bits per byte went from 0.841529 to 0.841511 on 262,144 targets. Intact long-context NLL changed by less than 0.0001 at both 1,024 and 2,048 tokens over 32 documents. Across eight public tasks with 128 items each, mean accuracy fell from 56.93% to 56.74% (one fewer correct each on BoolQ and WinoGrande). WikiText-103 bits per byte went from 0.883302 to 0.883256 on 64 samples. These are retention checks. No full public or locked comparison ran.
+
+- The worker evaluated both checkpoints afresh on revision `97e90c7`. Both passed the strict FP32 probes with exact CUDA Graph replay and zero changes in top choices. Both showed the existing large final-layer displacement warning. The local replay verified both sets of 1,152 case IDs, zero contamination hits, the retention receipts and the decision from 10,000 paired resamples over 768 primary groups.
+- The campaign manifest selected `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_63103939/rl/checkpoint_step_000064.pt`. The [evaluation](POST_TRAINING.md#reproduce-the-v9-training-trial) is under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_637d123e/eval_rl/`. Panel SHA-256 is `f081f9cbd63e08d1c0c7d1d65267db7037c00e8517e27b0dc23355e687f08de6` and `assessment.json` SHA-256 is `dbdc9c6be738800518ecb79ce7c8bcbd326f18274f35f42eb16ba789c090a2ed`.
+- Modal reported about $2.99 across the four apps and the shared sandbox hours, including the failed start. The campaign ledger closed at $3.0390, including the $0.0086 build receipt and the conservative $0.15 startup allowance. The evaluation worker ran for 767.16 seconds. There were no outstanding reservations or active Modal containers.

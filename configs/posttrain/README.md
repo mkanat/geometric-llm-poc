@@ -1,31 +1,36 @@
 # ARO 717M CD2 post-training
 
-**Keep V5 SFT step 3,970.** SFT and the two SimPO trials are complete.
+**Use RL v9 step 64 for development.** It passed the
+[paired comparison with V5](../../src/aro/EXPERIMENT_LEDGER.md#v5-vs-rl-v9-development-decision-2026-12-29)
+at 41.96% versus 41.07%. The gain came from Python tool use. The 95% interval
+includes zero. Both chat sections and grounding remain at 0/128 each.
+The locked panel is untouched. No checkpoint qualifies for public release.
+
+The selected weights are on `aro-runs` at
+`posttrain/aro717_v5_c8_cd2_pt_v5_rl_v9_63103939/rl/checkpoint_step_000064.pt`.
+The [training record](../../src/aro/EXPERIMENT_LEDGER.md#v5-dr-grpo-training-and-developer-transfer-2026-12-29)
+gives the checkpoint digest, training inputs and recovery details.
+
+**V5 SFT step 3,970 remains the training parent.**
 None of the four preference checkpoints passed the
 [development criteria](PREFERENCE_V2_AUDIT.md#v5-decision-rule-fixed-before-training-on-29-december).
 The [configured recipe](campaign_pref.json) reproduces the completed corrective
 trial. No preference checkpoint advanced to the full public comparison or RL.
-The locked panel is untouched. Neither SFT checkpoint qualified for public release.
 
-**RL recipe v9 is ready for a frozen pilot.** V5 remains unchanged. Each batch
-has two [developer exercises](../../src/aro/POST_TRAINING.md#developer-exercises).
-On the [local check](../../src/aro/EXPERIMENT_LEDGER.md#v5-developer-exercises-2026-12-29),
-V5 answered correctly on 1 of 192 unassisted draws, 73 with a worked example
-and suggestions, and 67 when the suggestions were reversed. When it picked
-a suggestion, accuracy was near chance. Check independent answers separately.
-The last full
-[Modal pilot](../../src/aro/EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-broader-tasks-2026-12-29)
-tested v7. No RL weights were produced.
+On [new developer exercises](../../src/aro/POST_TRAINING.md#developer-exercises)
+from the training templates, Python repairs improved from 4/16 to 8/16.
+Both models solved 0/48 reviews without hints and 8/48 with suggestions
+in both orders.
 
 ## Which evidence answers the question?
 
 | Question | Start here |
 | --- | --- |
 | Which weights feed preference training? | [campaign_pref.json](campaign_pref.json) names V5 step 3,970. Match both the path and SHA-256 against the [public runner](../../tools/modal_posttrain_public_eval.py). V10 step 4,260 is the challenger. |
-| Why keep V5? | The completed [14-suite public comparison](SFT_PUBLIC_RESULTS.md) favored V5 on strict IFEval and MBPP. See the [public protocol and runner](SFT_PUBLIC_EVAL.md) for reproduction. |
+| Why train from V5? | The completed [14-suite public comparison](SFT_PUBLIC_RESULTS.md) favored V5 on strict IFEval and MBPP. See the [public protocol and runner](SFT_PUBLIC_EVAL.md) for reproduction. |
 | Did preference training help? | [SimPO v2](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results) improved ranking but cut correct answers from 41/128 to 19. [SimPO v3](PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) reached 50/128. Eight of nine net gains came from key-value formatting. Broad Python lost six passes and Python tool use lost ten. |
-| What improved on development tasks? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the promotion criteria. |
-| How do I reproduce the RL pilot? | [campaign_rl.json](campaign_rl.json) pins V5 SFT and the existing exclusion data. The [pilot walkthrough](../../src/aro/POST_TRAINING.md#reproduce-the-frozen-v5-pilot) explains the dry run, budget and private samples. |
+| What changed between SFT checkpoints? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the SFT promotion criteria. The RL primary score averages a different set of tasks. |
+| How do I reproduce RL? | [campaign_rl.json](campaign_rl.json) pins V5 SFT and the exclusion data. Start with the [frozen pilot](../../src/aro/POST_TRAINING.md#reproduce-the-frozen-v5-pilot), then follow the [training and development comparison](../../src/aro/POST_TRAINING.md#reproduce-the-v9-training-trial). |
 | How do I trace the implementation? | Follow the [review walkthrough](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) with the actual run configuration and receipts. |
 
 See the [revised panel](SFT_CAPABILITY_EVAL.md) and [paired results](SFT_CAPABILITY_RESULTS.md).

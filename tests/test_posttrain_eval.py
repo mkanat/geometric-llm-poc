@@ -1286,6 +1286,16 @@ def test_preference_promotion_requires_correct_generations_across_families() -> 
         _ = _compare_preferences(parent, _preference_report(100, 46, stopped=45))
 
 
+def test_preference_dev_requires_retention_for_both_checkpoints() -> None:
+    parent = _preference_report(93, 41)
+    child = _preference_report(93, 49)
+    assert _compare_preferences(parent, child).promote
+    for before, after in ((replace(parent, public_macro=None), child), (parent, replace(child, public_macro=None))):
+        _assert_blocked(_compare_preferences(before, after), "dev promotion requires public_macro")
+    for before, after in ((replace(parent, raw_bpb=None), child), (parent, replace(child, raw_bpb=None))):
+        _assert_blocked(_compare_preferences(before, after), "dev promotion requires raw_bpb")
+
+
 def test_preference_promotion_requires_matched_generations() -> None:
     with pytest.raises(ValueError, match="Primary metric 'preference_generation'"):
         _ = _dev(

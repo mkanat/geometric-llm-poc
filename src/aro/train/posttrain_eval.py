@@ -1170,6 +1170,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             f"contamination detected: parent={parent.contamination_hits}, child={child.contamination_hits}"
         )
 
+    require_retention = child.panel_kind == "locked" or stage in {"sft", "pref"}
     public_delta: float | None = None
     if any(v is not None and not 0 <= v <= 1 for v in (parent.public_macro, child.public_macro)):
         reasons.append("public_macro must be in [0, 1]")
@@ -1179,7 +1180,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             reasons.append(
                 f"public macro regression {public_delta:+.4f} exceeds -{MAX_PUBLIC_MACRO_REGRESSION:.2f}"
             )
-    elif child.panel_kind == "locked" or stage == "sft":
+    elif require_retention:
         reasons.append(f"{child.panel_kind} promotion requires public_macro on both parent and child")
 
     raw_bpb_rel: float | None = None
@@ -1191,7 +1192,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             reasons.append(
                 f"raw BPB rose by {raw_bpb_rel * 100.0:.2f}% (> {MAX_RAW_BPB_REL_RISE * 100.0:.1f}%)"
             )
-    elif child.panel_kind == "locked" or stage == "sft":
+    elif require_retention:
         reasons.append(f"{child.panel_kind} promotion requires raw_bpb on both parent and child")
 
     for dom, d in domain_deltas.items():

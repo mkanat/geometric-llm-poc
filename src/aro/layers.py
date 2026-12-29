@@ -229,7 +229,7 @@ class _ScalarAttentionBranch(nn.Module):
         lam_s = alg_positive(self.log_lambda_s.to(work_dtype))
         return (lam_s * lam_s) / float(self.s_metric_head_dim)
 
-    def fuse_metric_sq(  # noqa: PLR0913
+    def fuse_metric_sq(
         self,
         d2_hat: Tensor,
         s: Tensor,
@@ -237,14 +237,11 @@ class _ScalarAttentionBranch(nn.Module):
         packed_scalar: Tensor | None,
         *,
         lam_s_scaled: Tensor,
-        fast_hopper: bool,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric `||W_Q s_i - W_K s_j||^2` into `d2_hat`."""
         s_normed = self.s_norm.forward(s)
         sq, sk, sv = self._project_qkv_raw(s_normed, packed_scalar)
-        d2_s = document_distances(
-            sq.unsqueeze(-2), sk.unsqueeze(-2), starts, fast_hopper=fast_hopper
-        )
+        d2_s = document_distances(sq.unsqueeze(-2), sk.unsqueeze(-2), starts)
         return d2_hat + lam_s_scaled.view(1, self.n_heads, 1, 1) * d2_s, sv
 
     def project_qkv_for_flash(
@@ -613,9 +610,7 @@ class MetricGapAttention(nn.Module):
             )
             return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
-        d2_unshifted = document_distances(
-            u, None, eff_starts, fast_hopper=fast_hopper, already_anchored=True
-        )
+        d2_unshifted = document_distances(u, None, eff_starts, already_anchored=True)
         r_pos = self.compute_role_shifts(frame_axes, work_dtype)
         d2_sem = bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
         d_scale = d_scale_m.repeat_interleave(2, dim=1)
@@ -628,7 +623,7 @@ class MetricGapAttention(nn.Module):
         d2_total = d2_sem + time_ruler_dist_sq(gamma_t, d_scale, phi, tau_t)
         d2_hat = safe_div(d2_total, d_scale * d_scale)
         d2_hat, sv = self.scalar_branch.fuse_metric_sq(
-            d2_hat, s, eff_starts, packed_scalar, lam_s_scaled=lam_s_1d, fast_hopper=fast_hopper
+            d2_hat, s, eff_starts, packed_scalar, lam_s_scaled=lam_s_1d
         )
 
         valid = cached_causal_mask(seq_len, x.device)

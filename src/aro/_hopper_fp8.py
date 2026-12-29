@@ -205,8 +205,6 @@ else:
 type FP8Mode = Literal["off", "safe"]
 
 _FP8_MODE: ContextVar[FP8Mode] = ContextVar("aro_hopper_fp8_mode", default="off")
-_E4M3_MAX = 448.0
-_MIN_SCALE = 1e-12
 
 
 def hopper_fp8_safe_enabled() -> bool:
@@ -215,7 +213,7 @@ def hopper_fp8_safe_enabled() -> bool:
 
 
 @contextmanager
-def hopper_fp8_mode(mode: FP8Mode = "safe") -> Generator[None]:
+def hopper_fp8_mode(mode: FP8Mode) -> Generator[None]:
     """Activate selective Hopper FP8 (`'off'` or `'safe'`) within a `with` scope."""
     token = _FP8_MODE.set(mode)
     try:
@@ -224,31 +222,20 @@ def hopper_fp8_mode(mode: FP8Mode = "safe") -> Generator[None]:
         _FP8_MODE.reset(token)
 
 
-def _fp8_rowwise_quantize(x: Tensor) -> tuple[Tensor, Tensor]:
+def _fp8_rowwise_quantize(x: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover
     """Quantize 2D tensor `(M, K)` per row into `(x_e4m3_rowmajor, scale_fp32 (M, 1))`.
 
     Per-row scaling has zero cross-token dependency, preserving strict EOD isolation.
     Non-finite entries propagate a NaN row scale so instability is never masked.
     """
-    if _TRITON_FP8 and x.is_cuda:  # pragma: no cover
-        xc = x.contiguous()
-        rows, width = xc.shape
-        q = torch.empty((rows, width), device=xc.device, dtype=torch.float8_e4m3fn)
-        scale = torch.empty((rows, 1), device=xc.device, dtype=torch.float32)
-        block = min(8192, max(16, int(triton.next_power_of_2(width))))
-        _ = _fp8_rowwise_quantize_kernel[(rows,)](
-            xc, q, scale, width, block=block, num_warps=4 if block <= 1024 else 8
-        )
-        return q, scale
-    xf = x.float()
-    nonfinite = (~torch.isfinite(xf)).any(dim=-1, keepdim=True)
-    amax = xf.abs().amax(dim=-1, keepdim=True)
-    scale = torch.where(
-        nonfinite,
-        torch.full_like(amax, float("nan")),
-        (amax / _E4M3_MAX).clamp_min(_MIN_SCALE),
+    xc = x.contiguous()
+    rows, width = xc.shape
+    q = torch.empty((rows, width), device=xc.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((rows, 1), device=xc.device, dtype=torch.float32)
+    block = min(8192, max(16, int(triton.next_power_of_2(width))))
+    _ = _fp8_rowwise_quantize_kernel[(rows,)](
+        xc, q, scale, width, block=block, num_warps=4 if block <= 1024 else 8
     )
-    q = (xf * scale.reciprocal()).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
     return q, scale
 
 
@@ -263,32 +250,28 @@ def _fp8_mm_rowwise(
     return _fp8_scaled_mm_prequant(a8, sa, b_row, out_dtype=out_dtype)
 
 
-def fp8_gemm_shapes_aligned(m: int, n: int, k: int) -> bool:
-    """Return whether `(M, K) @ (K, N)` satisfies SM90 rowwise FP8 16-element alignment."""
-    return m >= 16 and n >= 16 and k >= 16 and m % 16 == 0 and n % 16 == 0 and k % 16 == 0
+_SM90_CACHE: dict[int, bool] = {}
 
 
-_FP8_CAP_CACHE: dict[int, bool] = {}
-
-
-def _cuda_device_supports_fp8(device_index: int) -> bool:  # pragma: no cover
-    cached = _FP8_CAP_CACHE.get(device_index)
+def cuda_device_is_sm90(device: torch.device) -> bool:  # pragma: no cover
+    """Return whether an indexed CUDA `device` (a tensor's device) is Hopper SM90 or newer."""
+    cached = _SM90_CACHE.get(device.index)
     if cached is not None:
         return cached
-    major, _ = torch.cuda.get_device_capability(device_index)
+    major, _ = torch.cuda.get_device_capability(device.index)
     ok = major >= 9
-    _FP8_CAP_CACHE[device_index] = ok
+    _SM90_CACHE[device.index] = ok
     return ok
 
 
-def can_use_fp8_gemm(m: int, n: int, k: int, device: torch.device) -> bool:
-    """Return whether `(M, K) @ (K, N)` is eligible for Hopper SM90+ rowwise FP8."""
-    if device.type != "cuda" or not fp8_gemm_shapes_aligned(m, n, k):
-        return False
-    if not torch.cuda.is_available():
-        return False
-    raw_idx = cast("int | None", device.index)  # pragma: no cover
-    return _cuda_device_supports_fp8(0 if raw_idx is None else raw_idx)  # pragma: no cover
+def fp8_gemm_shapes_aligned(m: int, n: int, k: int) -> bool:
+    """Return whether nonempty `(M, K) @ (K, N)` satisfies rowwise FP8 16-element alignment."""
+    return m % 16 == 0 and n % 16 == 0 and k % 16 == 0
+
+
+def can_use_fp8_gemm(m: int, n: int, k: int, device: torch.device) -> bool:  # pragma: no cover
+    """Return whether `(M, K) @ (K, N)` on CUDA `device` is eligible for Hopper SM90+ rowwise FP8."""
+    return fp8_gemm_shapes_aligned(m, n, k) and cuda_device_is_sm90(device)
 
 
 def _fp8_scaled_mm_prequant(

@@ -414,6 +414,9 @@ def test_geom_block_fake_op_reports_output_and_gradient_shapes(*, mixed: bool) -
     for grad, inp in zip(grads, inputs, strict=True):
         assert grad.shape == inp.shape
         assert grad.dtype == torch.float32
+    # Outputs left out of the loss reach the backward op as zero tensors.
+    x_out, _, _ = kernels._OP_GEOM_BLOCK_FWD(*inputs, mixed)  # pyright: ignore[reportPrivateUsage]
+    assert len(torch.autograd.grad(x_out.sum(), inputs)) == len(inputs)
 
 
 def test_end_to_end_aro_lm_stage2b_matches_reference() -> None:
@@ -1586,40 +1589,43 @@ def test_staged_bipolar_self_pair_cancellation_fp32_gsem() -> None:  # noqa: PLR
 
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
-def test_noncontiguous_starts_staged_and_tiled_isolation() -> None:  # noqa: PLR0914
+@pytest.mark.parametrize("seq_len", [64, 2112])
+def test_noncontiguous_starts_staged_and_tiled_isolation(seq_len: int) -> None:
     """Strided and zero-stride expanded `starts` must match contiguous `starts` bitwise."""
     dev = torch.device("cuda")
-    bsz, n_heads, n_mh, seq_len = 2, 2, 1, 64
+    bsz, n_heads, n_mh = 2, 2, 1
     pos = torch.arange(seq_len, device=dev)
     base_starts = torch.where(pos < 32, 0, 32)
     buf = torch.zeros((bsz, seq_len * 2), device=dev, dtype=torch.int64)
     buf[:, ::2] = base_starts.unsqueeze(0)
     starts_sliced = buf[:, ::2]
     starts_expanded = base_starts.unsqueeze(0).expand(bsz, seq_len)
-    starts_contig = starts_expanded.contiguous()
     assert not starts_sliced.is_contiguous()
     assert not starts_expanded.is_contiguous()
 
-    u = torch.zeros(bsz, n_mh, seq_len, 256, device=dev, dtype=torch.bfloat16)
-    r = torch.zeros(n_mh, 256, device=dev)
-    ds = torch.ones(bsz, n_mh, seq_len, device=dev)
-    sq = torch.zeros(bsz, n_heads, seq_len, 96, device=dev, dtype=torch.bfloat16)
-    sk = torch.zeros_like(sq)
-    sv = torch.ones(bsz, n_heads, seq_len, 192, device=dev, dtype=torch.bfloat16)
-    vv = torch.zeros(bsz, n_heads, seq_len, 128, device=dev, dtype=torch.bfloat16)
+    sq = torch.zeros(bsz, n_heads, seq_len, 96, device=dev)
     h1 = torch.ones(n_heads, device=dev)
-    fwd_in = (u, r, ds, sq, sk, sv, vv, h1, h1 * 0, h1, h1)
 
-    ref_s = _triton_ops.launch_flash_alg_attn_fwd_cached(fwd_in, log2_power=4, starts=starts_contig)
-    ref_t = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4, starts=starts_contig)
+    def run(starts: Tensor) -> tuple[Tensor, ...]:
+        with torch.no_grad(), kernels.fast_hopper_mode():
+            return fused_flash_alg_attention(
+                (
+                    torch.zeros(bsz, n_mh, seq_len, 256, device=dev),
+                    torch.zeros(n_mh, 256, device=dev),
+                    torch.ones(bsz, n_mh, seq_len, device=dev),
+                    (pos[:, None] % 7).float().expand(bsz, n_heads, seq_len, 128).contiguous(),
+                ),
+                (sq, sq, torch.ones(bsz, n_heads, seq_len, 192, device=dev)),
+                (h1, h1 * 0.1, h1, h1),
+                log2_power=4,
+                starts=starts,
+            )
+
+    ref = run(starts_expanded.contiguous())
+    # The first token of the second document attends only to itself.
+    assert torch.count_nonzero(ref[1][:, :, 32]) == 0
     for st_view in (starts_sliced, starts_expanded):
-        got_s = _triton_ops.launch_flash_alg_attn_fwd_cached(fwd_in, log2_power=4, starts=st_view)
-        got_t = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4, starts=st_view)
-        assert float(got_s[4][(0, 0, 32)].item()) == pytest.approx(1.0, abs=0.0)
-        assert float(got_t[4][(0, 0, 32)].item()) == pytest.approx(1.0, abs=0.0)
-        for a, b in zip(ref_s, got_s, strict=True):
-            assert torch.equal(a, b)
-        for a, b in zip(ref_t, got_t, strict=True):
+        for a, b in zip(ref, run(st_view), strict=True):
             assert torch.equal(a, b)
 
 

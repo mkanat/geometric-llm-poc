@@ -10,7 +10,6 @@ environments (including local unit tests and typechecking) have zero Triton depe
 
 from __future__ import annotations
 
-import ctypes
 import os
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -548,7 +547,7 @@ else:
             w3 = tl.load(w3_ptr + r[:, None] * hid_ch + r[None, :], w3_mask, 0.0).to(tl.bfloat16)
             u = _hopper_dot_acc(w1, vc, tl.zeros((16, n_pad), tl.float32))
             k = _hopper_dot_acc(w2, vc, tl.zeros((16, n_pad), tl.float32))
-            return vc, w1, w2, w3, u, k
+            return w1, w2, w3, u, k
 
         @triton.jit
         def _geom_equiv_block_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
@@ -597,7 +596,7 @@ else:
                     vc_tok_base = vc_ptr + tok64 * stride_cn
                     xo_tok_base = x_out_ptr + tok64 * stride_cn
                     if mixed:
-                        _vc, _w1, _w2, w3, u, k = _geom_channel_inputs(
+                        _w1, _w2, w3, u, k = _geom_channel_inputs(
                             vc_tok_base, w1_ptr, w2_ptr, w3_ptr, num_ch, hid_ch, dim_n, n_pad
                         )
                     else:
@@ -683,8 +682,6 @@ else:
             c_pad: tl.constexpr,
             h_pad: tl.constexpr,
             n_pad: tl.constexpr,
-            has_g_cos: tl.constexpr,
-            has_g_nu: tl.constexpr,
             tok_blk: tl.constexpr,
             mixed: tl.constexpr,
         ):
@@ -721,7 +718,7 @@ else:
                     gx_tok_base = gx_out_ptr + tok64 * stride_cn
                     gvc_tok_base = g_vc_ptr + tok64 * stride_cn
                     if mixed:
-                        _vc, w1, w2, w3, u, k = _geom_channel_inputs(
+                        w1, w2, w3, u, k = _geom_channel_inputs(
                             vc_tok_base, w1_ptr, w2_ptr, w3_ptr, num_ch, hid_ch, dim_n, n_pad
                         )
                     else:
@@ -801,16 +798,8 @@ else:
                     tl.store(g_dg1_ptr + tok64 * stride_h + h_offs, g_l1, mask=h_mask)
                     tl.store(g_dg2_ptr + tok64 * stride_h + h_offs, g_l2, mask=h_mask)
 
-                    g_cos_in = (
-                        tl.load(g_cos_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                        if has_g_cos
-                        else tl.zeros((h_pad,), dtype=tl.float32)
-                    )
-                    g_nu_in = (
-                        tl.load(g_nu_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                        if has_g_nu
-                        else tl.zeros((h_pad,), dtype=tl.float32)
-                    )
+                    g_cos_in = tl.load(g_cos_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                    g_nu_in = tl.load(g_nu_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
                     g_cos = g_cos_in + g_l1 * g1_w + g_l2 * g2_w
                     in_clamp = (raw_cos >= -1.0) & (raw_cos <= 1.0)
                     g_raw_cos = tl.where(in_clamp, g_cos, 0.0)
@@ -877,10 +866,12 @@ else:
                 return tl.dot(a, b, acc)
 
         @triton.jit
-        def _hopper_query_stop(starts, batch, key_tile, length: tl.constexpr):  # noqa: ANN202
+        def _hopper_query_stop(  # noqa: ANN202
+            starts, batch, key_tile, length: tl.constexpr, tiles_pow2: tl.constexpr,
+        ):
             # A query tile can reach a key tile iff its first document
             # starts before the end of that key tile. Starts are monotone.
-            q = tl.arange(0, 32) * 64
+            q = tl.arange(0, tiles_pow2) * 64
             first = tl.load(starts + batch * length + q, q < length, length)
             return tl.min(tl.where(first >= (key_tile + 1) * 64, q, length), axis=0)
 
@@ -891,7 +882,7 @@ else:
             # Sum only the causal tiles written by rows (and reachable under packed docs).
             m = tl.program_id(0)
             bh = tl.program_id(1)
-            stop = _hopper_query_stop(starts, bh // packed_heads, m, length) if packed_heads else length
+            stop = _hopper_query_stop(starts, bh // packed_heads, m, length, 32) if packed_heads else length
             j = m * 64 + tl.arange(0, 64)
             acc = tl.zeros((64,), tl.float32)
             for k in range(m * 64, stop, 64):
@@ -1223,7 +1214,7 @@ else:
             stop = length if transpose else (m + 1) * 64
             if packed_heads:
                 if transpose:
-                    stop = _hopper_query_stop(starts, bh // packed_heads, m, length)
+                    stop = _hopper_query_stop(starts, bh // packed_heads, m, length, 32)
                 else:
                     first = tl.load(starts + (bh // packed_heads) * length + m * 64)
                     start = first.to(tl.int32) // 64 * 64
@@ -1342,11 +1333,6 @@ else:
             tl.store(out_ptr + i, acc, valid)
 
 
-def _f32_scalar(val: float) -> float:  # pragma: no cover
-    """Round a Python float to exact IEEE-754 float32 value matching ATen scalar casts."""
-    return ctypes.c_float(val).value
-
-
 def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:  # pragma: no cover
     """Scan contiguous (batch, coordinates, length) rows, resetting on label changes."""
     batch, width, length = x.shape
@@ -1458,7 +1444,6 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
     fast_hopper: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel."""
-    fast = fast_hopper
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min = saved
     n_rows, vocab_size = dot_2d.shape
     dev = dot_2d.device
@@ -1484,21 +1469,21 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
             d2_min,
             z_out,
             tie_grad,
-            g_out.reshape(()).contiguous(),
+            g_out,
             g_dot,
             g_e_part,
             g_p_sq_part,
             row_g_denom_part,
             row_g_gamma_part,
             n_rows,
-            _f32_scalar(float(n_rows)),
+            float(n_rows),
             vocab_size,
             n_v_tiles,
             log2_power=log2_power,
             block_v=block_v,
             row_group=row_group,
             num_warps=4,
-            enable_fp_fusion=fast,
+            enable_fp_fusion=fast_hopper,
         )
         return (
             g_dot,
@@ -1507,7 +1492,7 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
             row_g_denom_part.sum(),
             row_g_gamma_part.sum(),
         )
-    g_dot = torch.empty_like(dot_2d, dtype=dt)
+    g_dot = torch.empty_like(dot_2d)
     g_p_sq = torch.empty_like(p_sq_1d)
     row_g_denom = torch.empty((n_rows,), device=dev, dtype=dt)
     row_g_gamma = torch.empty((n_rows,), device=dev, dtype=dt)
@@ -1521,16 +1506,16 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
-        g_out.reshape(()).contiguous(),
+        g_out,
         g_dot,
         g_p_sq,
         row_g_denom,
         row_g_gamma,
-        _f32_scalar(float(n_rows)),
+        float(n_rows),
         vocab_size,
         log2_power=log2_power,
-        block_v=4096 if fast and vocab_size == 4096 else 1024,
-        enable_fp_fusion=fast,
+        block_v=4096 if fast_hopper and vocab_size == 4096 else 1024,
+        enable_fp_fusion=fast_hopper,
     )
     g_e_sq = (-0.5) * g_dot.sum(dim=0)
     return g_dot, g_p_sq, g_e_sq, row_g_denom.sum(), row_g_gamma.sum()
@@ -1606,7 +1591,7 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
 
 def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
-    grads: tuple[Tensor, Tensor | None, Tensor | None],
+    grads: tuple[Tensor, Tensor, Tensor],
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch deterministic recomputing backward for fused GeometricEquivariantBlock."""
     vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = saved
@@ -1645,8 +1630,8 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
         dg1_2d,
         dg2_2d,
         gx_out_3d.contiguous(),
-        g_cos_2d.contiguous() if g_cos_2d is not None else g1_w,
-        g_nu_2d.contiguous() if g_nu_2d is not None else g1_w,
+        g_cos_2d.contiguous(),
+        g_nu_2d.contiguous(),
         g_vc,
         g_dg1,
         g_dg2,
@@ -1664,8 +1649,6 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
         c_pad=c_pad,
         h_pad=h_pad,
         n_pad=n_pad,
-        has_g_cos=int(g_cos_2d is not None),
-        has_g_nu=int(g_nu_2d is not None),
         tok_blk=tok_blk,
         mixed=mixed,
         num_warps=4,
@@ -1689,73 +1672,9 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
 _HOPPER_PAIRS = 3 << 25
 
 
-def hopper_staged_shapes(  # noqa: PLR0913 # pragma: no cover
-    heads: int,
-    length: int,
-    *,
-    d_u: int,
-    d_v: int,
-    d_s: int,
-    d_sv: int,
-) -> bool:
-    """Whether the shared-Gram Hopper path supports these head/sequence/width dimensions."""
-    return (
-        heads > 0
-        and heads % 2 == 0
-        and length % 64 == 0
-        and 64 <= length <= 2048
-        and heads * length * length <= _HOPPER_PAIRS
-        and d_u == 256
-        and d_v == 128
-        and (d_s, d_sv) in {(96, 192), (128, 256)}
-    )
-
-
-def normalize_attention_starts(
-    starts: Tensor | None,
-    batch_size: int,
-    seq_len: int,
-    device: torch.device,
-) -> Tensor | None:
-    """Validate and normalize document-start labels `(B, L)` to contiguous integer storage."""
-    if starts is None:
-        return None
-    if starts.shape != (batch_size, seq_len):
-        raise ValueError(
-            f"Expected starts shape {(batch_size, seq_len)}, got {tuple(starts.shape)}"
-        )
-    if starts.device != device:
-        raise ValueError(f"Expected starts on {device}, got {starts.device}")
-    if starts.dtype not in {torch.int32, torch.int64}:
-        raise ValueError(f"Expected int32 or int64 starts, got {starts.dtype}")
-    return starts.contiguous()
-
-
-def _validate_staged_inputs(  # noqa: PLR0913, PLR0917 # pragma: no cover
-    u_c: Tensor,
-    sq_c: Tensor,
-    sk_c: Tensor,
-    sv: Tensor,
-    v_vec: Tensor,
-    starts: Tensor | None,
-) -> Tensor | None:
-    bsz, n_heads, seq_len, d_sv = sv.shape
-    d_u = int(u_c.shape[-1])
-    d_v = int(v_vec.shape[-1])
-    d_s = int(sq_c.shape[-1])
-    if not hopper_staged_shapes(n_heads, seq_len, d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv):
-        raise ValueError(
-            "Unsupported staged Hopper attention shape: "
-            + f"heads={n_heads}, seq_len={seq_len}, d_u={d_u}, d_v={d_v}, d_s={d_s}, d_sv={d_sv}"
-        )
-    if (
-        u_c.shape[:3] != (bsz, n_heads // 2, seq_len)
-        or sq_c.shape[:3] != (bsz, n_heads, seq_len)
-        or sk_c.shape != sq_c.shape
-        or v_vec.shape[:3] != (bsz, n_heads, seq_len)
-    ):
-        raise ValueError("Mismatched staged Hopper attention operand shapes")
-    return normalize_attention_starts(starts, bsz, seq_len, sv.device)
+def hopper_staged_shapes(heads: int, length: int) -> bool:  # pragma: no cover
+    """Whether a `tiled_flash_alg_attn_shapes` head/sequence shape fits the shared-Gram staged path."""
+    return length <= 2048 and heads * length * length <= _HOPPER_PAIRS
 
 
 def _hopper_gram(  # noqa: PLR0913, PLR0917 # pragma: no cover
@@ -1826,7 +1745,7 @@ class _HopperBackward(NamedTuple):
 
 def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
     inputs: tuple[Tensor, ...], norms: tuple[Tensor, ...], stats: tuple[Tensor, ...],
-    power: int, backward: _HopperBackward | None = None, *, starts: Tensor | None = None,
+    power: int, backward: _HopperBackward | None = None, *, starts: Tensor | None,
     d_min: Tensor, k_min: Tensor,
 ) -> None:
     """Reuse one chunk of pair scratch across batches, including both sides of backward."""
@@ -1921,7 +1840,6 @@ def launch_flash_alg_attn_fwd_cached(  # noqa: PLR0914 # pragma: no cover
     """Launch staged Hopper attention forward and return cached `(d_min, k_min)` for backward."""
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
     bsz, n_heads, seq_len, _ = sv.shape
-    starts_c = _validate_staged_inputs(u_c, sq_c, sk_c, sv, v_vec, starts)
     s_agg = beta.new_empty(sv.shape)
     v_agg = beta.new_empty(v_vec.shape)
     mean_d = beta.new_empty((bsz, n_heads, seq_len))
@@ -1929,8 +1847,6 @@ def launch_flash_alg_attn_fwd_cached(  # noqa: PLR0914 # pragma: no cover
     z_out = beta.new_empty((bsz, n_heads, seq_len))
     d_min = beta.new_empty((bsz, n_heads, seq_len))
     k_min = beta.new_empty((bsz, n_heads, seq_len))
-    if bsz == 0:
-        return s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min
     u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
 
@@ -1939,7 +1855,7 @@ def launch_flash_alg_attn_fwd_cached(  # noqa: PLR0914 # pragma: no cover
         (u_sq, u_dot_r, r_sq, q_norm, k_norm),
         (s_agg, v_agg, mean_d, mean_d2, z_out),
         log2_power,
-        starts=starts_c,
+        starts=starts,
         d_min=d_min,
         k_min=k_min,
     )
@@ -2012,25 +1928,11 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     ) = saved
     g_s_agg, g_v_agg, g_md, g_md2 = grads
     bsz, n_heads, seq_len, d_sv = sv.shape
-    if bsz == 0:
-        return (
-            beta.new_empty(u_c.shape),
-            torch.zeros_like(r_pos),
-            torch.zeros_like(d_scale_m),
-            beta.new_empty(sq_c.shape),
-            beta.new_empty(sk_c.shape),
-            beta.new_empty(sv.shape),
-            beta.new_empty(v_vec.shape),
-            torch.zeros_like(beta),
-            torch.zeros_like(gamma_t),
-            torch.zeros_like(tau),
-            torch.zeros_like(lam_s),
-        )
     n_metric_heads = int(u_c.shape[1])
     d_u = int(u_c.shape[-1])
     d_v = int(v_vec.shape[-1])
-    bd_sv = max(16, int(triton.next_power_of_2(d_sv)))
-    bd_v = max(16, int(triton.next_power_of_2(d_v)))
+    bd_sv = int(triton.next_power_of_2(d_sv))
+    bd_v = int(triton.next_power_of_2(d_v))
 
     u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)

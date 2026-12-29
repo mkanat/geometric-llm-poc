@@ -16,6 +16,7 @@ py_library(
     imports = [".."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":_hopper_fp8",
         ":_triton_ops",
         "@pypi//torch",
     ],

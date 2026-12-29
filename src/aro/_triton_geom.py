@@ -574,78 +574,28 @@ else:
 
 
 def can_use_channel_proj_triton(weight: Tensor, x: Tensor) -> bool:
-    """Return whether `(weight, x)` satisfies shape/dtype limits for `_channel_proj_*` kernels."""
-    if weight.ndim != 2 or x.ndim < 2:
-        return False
-    c_out, c_in = int(weight.shape[0]), int(weight.shape[1])
-    dim_n = int(x.shape[-1])
-    return (
-        weight.dtype == torch.float32
-        and x.dtype == torch.float32
-        and int(x.shape[-2]) == c_in
-        and 1 <= c_in <= MAX_GEOM_CHANNELS
-        and 1 <= c_out <= MAX_GEOM_CHANNELS
-        and 1 <= dim_n <= MAX_GEOM_DIM
-    )
+    """Return whether `(weight, x)` is within the size limits of the `_channel_proj_*` kernels."""
+    return max(weight.shape) <= MAX_GEOM_CHANNELS and x.shape[-1] <= MAX_GEOM_DIM
 
 
-def can_use_anchor_project_uv_triton(  # noqa: PLR0913, PLR0917
+def can_use_anchor_project_uv_triton(
     x: Tensor,
-    w_uv: Tensor,
     n_metric_heads: int,
     metric_head_ch: int,
     n_heads: int,
     head_ch: int,
 ) -> bool:
-    """Return whether inputs satisfy shape/dtype limits for `_anchor_project_uv_*` kernels."""
-    if x.ndim != 4 or w_uv.ndim != 2:
-        return False
-    c_in, dim_n = int(x.shape[2]), int(x.shape[3])
-    m_total = n_metric_heads * metric_head_ch
-    v_total = n_heads * head_ch
+    """Return whether inputs are within the size limits of the `_anchor_project_uv_*` kernels."""
+    c_in, dim_n = x.shape[2:]
     return (
-        x.dtype == torch.float32
-        and w_uv.dtype == torch.float32
-        and n_metric_heads >= 1
-        and metric_head_ch >= 1
-        and n_heads >= 1
-        and head_ch >= 1
-        and int(w_uv.shape[0]) == m_total + v_total
-        and int(w_uv.shape[1]) == c_in
-        and 1 <= c_in <= MAX_GEOM_CHANNELS
-        and 1 <= m_total <= MAX_GEOM_CHANNELS
-        and 1 <= v_total <= MAX_GEOM_CHANNELS
-        and 1 <= dim_n <= MAX_GEOM_DIM
+        max(c_in, n_metric_heads * metric_head_ch, n_heads * head_ch) <= MAX_GEOM_CHANNELS
+        and dim_n <= MAX_GEOM_DIM
     )
 
 
-def can_use_combine_spatial_out_triton(
-    x: Tensor,
-    v_agg_flat: Tensor,
-    w_out: Tensor,
-) -> bool:
-    """Return whether inputs satisfy shape/dtype limits for `_combine_spatial_out_*` kernels."""
-    if x.ndim != 4 or v_agg_flat.ndim != 4 or w_out.ndim != 2:
-        return False
-    batch, seq_len, c_out, dim_n = (int(s) for s in x.shape)
-    if dim_n < 1 or dim_n > MAX_GEOM_DIM or int(v_agg_flat.shape[3]) % dim_n != 0:
-        return False
-    n_heads = int(v_agg_flat.shape[1])
-    head_ch = int(v_agg_flat.shape[3]) // dim_n
-    c_in = n_heads * head_ch
-    return (
-        x.dtype == torch.float32
-        and v_agg_flat.dtype == torch.float32
-        and w_out.dtype == torch.float32
-        and int(v_agg_flat.shape[0]) == batch
-        and int(v_agg_flat.shape[2]) == seq_len
-        and n_heads >= 1
-        and head_ch >= 1
-        and int(w_out.shape[0]) == c_out
-        and int(w_out.shape[1]) == c_in
-        and 1 <= c_in <= MAX_GEOM_CHANNELS
-        and 1 <= c_out <= MAX_GEOM_CHANNELS
-    )
+def can_use_combine_spatial_out_triton(x: Tensor, w_out: Tensor) -> bool:
+    """Return whether inputs are within the size limits of the `_combine_spatial_out_*` kernels."""
+    return max(w_out.shape) <= MAX_GEOM_CHANNELS and x.shape[-1] <= MAX_GEOM_DIM
 
 
 def launch_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:  # pragma: no cover

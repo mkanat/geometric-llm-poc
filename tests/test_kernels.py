@@ -276,24 +276,24 @@ def test_fused_geom_block_runs_only_for_fp32_cuda_in_stage2b(
     monkeypatch.setattr(kernels, "triton_available", lambda: True)
     gpu = _fake_cuda(2, 9, 8, 64)
 
-    def eligible(x: torch.Tensor, *, dim_n: int = 64) -> bool:
-        return kernels.can_use_geom_block_fusion(x, num_ch=8, hid_ch=16, dim_n=dim_n)
+    def eligible(x: torch.Tensor) -> bool:
+        return kernels.can_use_geom_block_fusion(x, 16)
 
     with kernels.geom_block_fusion_mode(enabled=True):
         assert not eligible(gpu)
         with aro_runtime_mode("stage2b"):
             assert eligible(gpu)
-            assert eligible(gpu, dim_n=8)
+            assert eligible(_fake_cuda(2, 9, 8, 8))
             assert not eligible(torch.empty(2, 9, 8, 64))
             assert not eligible(_fake_cuda(2, 9, 8, 64, dtype=torch.float64))
             assert not eligible(_fake_cuda(0, 9, 8, 64))
-            assert not eligible(gpu, dim_n=129)
+            assert not eligible(_fake_cuda(2, 9, 8, 129))
             with kernels.geom_block_fusion_mode(enabled=False):
                 assert not eligible(gpu)
     # Mixed precision is qualified only for a fixed set of block shapes.
     with kernels.fast_hopper_mode():
         assert eligible(gpu)
-        assert not eligible(gpu, dim_n=8)
+        assert not eligible(_fake_cuda(2, 9, 8, 8))
 
 
 def test_fused_geom_block_declines_cpu_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -487,8 +487,6 @@ def test_bf16_rational_ffn_declines_outside_stage2b_cuda(monkeypatch: pytest.Mon
     assert kernels.try_bf16_rational_ffn(_fake_cuda(2, 7, 13), w12, w3) is None
     with aro_runtime_mode("stage2b"):
         assert kernels.try_bf16_rational_ffn(torch.randn(2, 7, 13), w12, w3) is None
-        # An odd packed gate/value width cannot be split in half.
-        assert kernels.try_bf16_rational_ffn(_fake_cuda(2, 7, 13), w12[:33], w3) is None
 
 
 @pytest.mark.skipif(
@@ -753,25 +751,23 @@ def test_triton_launch_counts_accumulate_until_reset() -> None:
     assert counts["geom_block_fwd"] == 2
 
 
-def test_triton_geom_predicates_accept_only_supported_shapes_and_dtypes() -> None:
-    x = torch.empty(2, 17, 6, 32)
-    w = torch.empty(8, 6)
-    assert _triton_geom.can_use_channel_proj_triton(w, x)
-    assert not _triton_geom.can_use_channel_proj_triton(w.double(), x)
-    assert not _triton_geom.can_use_channel_proj_triton(w, x.double())
-    assert not _triton_geom.can_use_channel_proj_triton(w[0], x)
-    assert not _triton_geom.can_use_channel_proj_triton(w[:, :-1], x)
+def test_triton_geom_predicates_accept_only_supported_sizes() -> None:
+    x, wide, many = torch.empty(2, 17, 16, 256), torch.empty(2, 17, 16, 257), torch.empty(2, 17, 17, 8)
+    assert _triton_geom.can_use_channel_proj_triton(torch.empty(16, 16), x)
+    assert not _triton_geom.can_use_channel_proj_triton(torch.empty(16, 16), wide)
+    assert not _triton_geom.can_use_channel_proj_triton(torch.empty(17, 16), x)
+    assert not _triton_geom.can_use_channel_proj_triton(torch.empty(16, 17), many)
 
-    assert _triton_geom.can_use_anchor_project_uv_triton(x, w, 2, 2, 4, 1)
-    assert not _triton_geom.can_use_anchor_project_uv_triton(x, w[0], 2, 2, 4, 1)
-    assert not _triton_geom.can_use_anchor_project_uv_triton(x, w, 2, 2, 3, 1)
+    assert _triton_geom.can_use_anchor_project_uv_triton(x, 2, 8, 4, 4)
+    assert not _triton_geom.can_use_anchor_project_uv_triton(wide, 2, 8, 4, 4)
+    assert not _triton_geom.can_use_anchor_project_uv_triton(many, 2, 8, 4, 4)
+    assert not _triton_geom.can_use_anchor_project_uv_triton(x, 2, 9, 4, 4)
+    assert not _triton_geom.can_use_anchor_project_uv_triton(x, 2, 8, 4, 5)
 
-    v_agg = torch.empty(2, 4, 17, 32)
-    w_out = torch.empty(6, 4)
-    assert _triton_geom.can_use_combine_spatial_out_triton(x, v_agg, w_out)
-    assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[0], w_out)
-    assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[..., :-1], w_out)
-    assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg, w_out[:, :-1])
+    assert _triton_geom.can_use_combine_spatial_out_triton(x, torch.empty(16, 16))
+    assert not _triton_geom.can_use_combine_spatial_out_triton(wide, torch.empty(16, 16))
+    assert not _triton_geom.can_use_combine_spatial_out_triton(x, torch.empty(16, 17))
+    assert not _triton_geom.can_use_combine_spatial_out_triton(many, torch.empty(17, 16))
 
 
 def test_triton_geom_references_match_autograd() -> None:  # noqa: PLR0914
@@ -817,12 +813,9 @@ def test_hopper_fp8_mode_is_scoped() -> None:
     assert not _hopper_fp8.hopper_fp8_safe_enabled()
 
 
-def test_fp8_gemm_requires_aligned_shapes_on_cuda() -> None:
+def test_fp8_gemm_requires_aligned_shapes() -> None:
     assert _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 128)
     assert not _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 776)
-    assert not _hopper_fp8.can_use_fp8_gemm(32, 32, 32, torch.device("cpu"))
-    if not torch.cuda.is_available():
-        assert not _hopper_fp8.can_use_fp8_gemm(32, 64, 128, torch.device("cuda"))
 
 
 @pytest.mark.parametrize(
@@ -846,15 +839,19 @@ def test_tiled_flash_attention_shape_support(
     )
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and triton_kernels_available()),
+    reason="Requires CUDA+Triton",
+)
 def test_fp8_rowwise_quantization_isolates_rows() -> None:
     seed_all(147)
-    x = torch.randn(4, 32)
+    x = torch.randn(4, 32, device="cuda")
     q, s = _hopper_fp8._fp8_rowwise_quantize(x)  # pyright: ignore[reportPrivateUsage]
     assert q.dtype == torch.float8_e4m3fn
     assert s.shape == (4, 1)
     # E4M3 keeps four significant bits, so normal values round by at most 1/16 of themselves.
     torch.testing.assert_close(q.float() * s, x, rtol=1 / 16, atol=1e-4)
-    assert torch.equal(q.float().abs().amax(1), torch.full((4,), 448.0))
+    assert torch.equal(q.float().abs().amax(1), torch.full((4,), 448.0, device=x.device))
     # Rowwise quantization isolates rows completely.
     x2 = x.clone()
     x2[0] *= 1e6
@@ -868,22 +865,6 @@ def test_fp8_rowwise_quantization_isolates_rows() -> None:
     _, s_nf = _hopper_fp8._fp8_rowwise_quantize(x_nf)  # pyright: ignore[reportPrivateUsage]
     assert torch.isnan(s_nf[:2]).all()
     assert torch.equal(s_nf[2:], s[2:])
-
-
-def test_normalize_attention_starts_validates_and_makes_contiguous() -> None:
-    st = torch.arange(16, dtype=torch.int64).view(2, 8)[:, ::2]
-    assert not st.is_contiguous()
-    normed = _triton_ops.normalize_attention_starts(st, 2, 4, torch.device("cpu"))
-    assert normed is not None
-    assert normed.is_contiguous()
-    assert torch.equal(normed, st)
-    assert _triton_ops.normalize_attention_starts(None, 2, 4, torch.device("cpu")) is None
-    with pytest.raises(ValueError, match="starts shape"):
-        _ = _triton_ops.normalize_attention_starts(st, 2, 8, torch.device("cpu"))
-    with pytest.raises(ValueError, match="int32 or int64"):
-        _ = _triton_ops.normalize_attention_starts(st.float(), 2, 4, torch.device("cpu"))
-    with pytest.raises(ValueError, match="starts on"):
-        _ = _triton_ops.normalize_attention_starts(st, 2, 4, torch.device("meta"))
 
 
 @pytest.mark.parametrize("flags", [(False, False), (True, True)])

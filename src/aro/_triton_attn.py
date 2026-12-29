@@ -15,14 +15,12 @@ Triton itself is imported conditionally behind `try: import triton` so CPU-only 
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from aro._triton_ops import (
-    _flash_norms,  # pyright: ignore[reportPrivateUsage]
-    normalize_attention_starts,
-)
+from aro._hopper_fp8 import cuda_device_is_sm90
+from aro._triton_ops import _flash_norms  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -63,23 +61,10 @@ else:
         from aro._triton_ops import (
             _flash_row_dot_kernel,
             _hopper_dot_acc,
+            _hopper_query_stop,
         )
 
         _POS_INF = tl.constexpr(float("inf"))
-
-        @triton.jit
-        def _tiled_query_stop(  # noqa: ANN202
-            starts,
-            batch,
-            key_tile,
-            length: tl.constexpr,
-            n_q_tiles_pow2: tl.constexpr,
-        ):
-            # A query tile can reach a key tile iff its first document starts before
-            # the end of that key tile. `starts` is monotone non-decreasing.
-            q = tl.arange(0, n_q_tiles_pow2) * 64
-            first = tl.load(starts + batch * length + q, q < length, length)
-            return tl.min(tl.where(first >= (key_tile + 1) * 64, q, length), axis=0)
 
         @triton.jit
         def _tiled_bipolar_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -745,7 +730,7 @@ else:
 
             if packed:
                 labels = starts_ptr + batch * length
-                stop_m = _tiled_query_stop(starts_ptr, batch, n, length, n_q_tiles_pow2)
+                stop_m = _hopper_query_stop(starts_ptr, batch, n, length, n_q_tiles_pow2)
             else:
                 stop_m = length
 
@@ -895,7 +880,7 @@ else:
 
             if packed:
                 labels = starts_ptr + batch * length
-                stop_m = _tiled_query_stop(starts_ptr, batch, n, length, n_q_tiles_pow2)
+                stop_m = _hopper_query_stop(starts_ptr, batch, n, length, n_q_tiles_pow2)
             else:
                 stop_m = length
 
@@ -1070,9 +1055,7 @@ def tiled_flash_alg_attn_shapes(  # noqa: PLR0913
 ) -> bool:
     """Whether zero-HBM-pair-scratch tiled Hopper attention supports these dimensions."""
     return (
-        heads >= 2
-        and heads % 2 == 0
-        and length >= 64
+        heads % 2 == 0
         and length % 64 == 0
         and d_u == 256
         and d_v == 128
@@ -1088,20 +1071,8 @@ def _split_dims(d_s: int, d_sv: int) -> tuple[int, int, bool, int]:  # pragma: n
     return ds0, ds1, has_ds1, dsv1
 
 
-_SM90_CAP_CACHE: dict[int, bool] = {}
-
-
-def _pipe_stages(device: torch.device, seq_len: int, *, d_s: int = 96) -> int:  # pragma: no cover
-    if seq_len <= 64 or d_s > 96:
-        return 1
-    raw_idx = cast("int | None", device.index)
-    idx = 0 if raw_idx is None else raw_idx
-    is_sm90 = _SM90_CAP_CACHE.get(idx)
-    if is_sm90 is None:
-        major, _ = torch.cuda.get_device_capability(idx)
-        is_sm90 = major >= 9
-        _SM90_CAP_CACHE[idx] = is_sm90
-    return 2 if is_sm90 else 1
+def _pipe_stages(device: torch.device, seq_len: int, *, d_s: int) -> int:  # pragma: no cover
+    return 2 if seq_len > 64 and d_s <= 96 and cuda_device_is_sm90(device) else 1
 
 
 def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
@@ -1128,19 +1099,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     """
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
     bsz, n_heads, seq_len, d_sv = sv.shape
-    d_u = int(u_c.shape[-1])
-    d_v = int(v_vec.shape[-1])
     d_s = int(sq_c.shape[-1])
-    if log2_power < 0 or not tiled_flash_alg_attn_shapes(
-        n_heads, seq_len, d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
-    ):
-        raise ValueError(
-            f"Unsupported tiled Flash-Algebraic Attention shape: heads={n_heads}, "
-            + f"seq_len={seq_len}, d_u={d_u}, d_v={d_v}, d_s={d_s}, d_sv={d_sv}, "
-            + f"log2_power={log2_power}"
-        )
-
-    starts_c = normalize_attention_starts(starts, bsz, seq_len, sv.device)
     s_agg = beta.new_empty(sv.shape)
     v_agg = beta.new_empty(v_vec.shape)
     mean_d = beta.new_empty((bsz, n_heads, seq_len))
@@ -1148,8 +1107,6 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     z_out = beta.new_empty((bsz, n_heads, seq_len))
     d_min = beta.new_empty((bsz, n_heads, seq_len))
     k_min = beta.new_empty((bsz, n_heads, seq_len))
-    if bsz == 0:
-        return s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min
 
     u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
@@ -1171,7 +1128,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
         gamma_t,
         tau,
         lam_s,
-        z_out if starts_c is None else starts_c,
+        z_out if starts is None else starts,
         s_agg,
         v_agg,
         mean_d,
@@ -1179,7 +1136,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
         z_out,
         d_min,
         k_min,
-        starts_c is not None,
+        starts is not None,
         n_heads,
         seq_len,
         d_s,
@@ -1266,23 +1223,8 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     d_u = int(u_c.shape[-1])
     d_v = int(v_vec.shape[-1])
     d_s = int(sq_c.shape[-1])
-    if bsz == 0:
-        return (
-            beta.new_empty(u_c.shape),
-            torch.zeros_like(r_pos),
-            torch.zeros_like(d_scale_m),
-            beta.new_empty(sq_c.shape),
-            beta.new_empty(sk_c.shape),
-            beta.new_empty(sv.shape),
-            beta.new_empty(v_vec.shape),
-            torch.zeros_like(beta),
-            torch.zeros_like(gamma_t),
-            torch.zeros_like(tau),
-            torch.zeros_like(lam_s),
-        )
-
-    bd_sv = max(16, int(triton.next_power_of_2(d_sv)))
-    bd_v = max(16, int(triton.next_power_of_2(d_v)))
+    bd_sv = int(triton.next_power_of_2(d_sv))
+    bd_v = int(triton.next_power_of_2(d_v))
     ds0, ds1, has_ds1, dsv1 = _split_dims(d_s, d_sv)
     n_q_tiles_pow2 = max(32, int(triton.next_power_of_2(seq_len // 64)))
     eff_starts = z_out if starts is None else starts

@@ -57,7 +57,6 @@ from aro._triton_ops import (
     launch_segment_scan,
     launch_vocab_alg_gap_nll_bwd,
     launch_vocab_alg_gap_nll_fwd,
-    normalize_attention_starts,
     pack_readout,
     triton_available,
 )
@@ -386,7 +385,6 @@ def document_distances(
     k: Tensor | None,
     starts: Tensor,
     *,
-    fast_hopper: bool = False,
     already_anchored: bool = False,
 ) -> Tensor:
     """Pairwise Gram distances anchored independently per document, keeping FP32 gradients."""
@@ -397,7 +395,7 @@ def document_distances(
         anchor = anchor_to_starts(q if k is None else k, starts, time_dim=2).detach()
         left = (q - anchor).flatten(-2)
         right = left if k is None else (k - anchor).flatten(-2)
-    if fast_hopper and left.dtype == torch.float32:
+    if fast_hopper_enabled() and left.dtype == torch.float32:
         round_fn = cast("Callable[[Tensor], Tensor]", _BF16RoundKeepFP32Grad.apply)
         # Match `_flash_norms`: compute norms from the same BF16-rounded operands as the dot
         # product so identical points satisfy d^2(a, a) == 0 while keeping FP32 gradients.
@@ -516,7 +514,7 @@ def _panel_dot(
     if gpu:  # pragma: no cover
         launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
     else:
-        _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
+        _ = torch.mm(x_mm.to(x.dtype), e_mm.t(), out=dot)
     return dot, x_mm
 
 
@@ -573,7 +571,7 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power)
             if native:
                 g = g.bfloat16().float()
-            _ = torch.mm(g, e_mm.to(g.dtype), out=gp[sl])
+            _ = torch.mm(g, e_mm, out=gp[sl])
             _ = ge.addmm_(g.t(), x_mm.to(g.dtype))
             del inputs, dot, g
         gp[sl] += (2 * px[:, None]) * x
@@ -799,8 +797,8 @@ def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     dg1_2d: torch.Tensor,
     dg2_2d: torch.Tensor,
     gx_out_3d: torch.Tensor,
-    g_cos_2d: torch.Tensor | None,
-    g_nu_2d: torch.Tensor | None,
+    g_cos_2d: torch.Tensor,
+    g_nu_2d: torch.Tensor,
     mixed: bool,  # noqa: FBT001
 ) -> tuple[
     torch.Tensor,
@@ -845,8 +843,8 @@ def _fake_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     dg1_2d: Tensor,
     dg2_2d: Tensor,
     gx_out_3d: Tensor,
-    g_cos_2d: Tensor | None,
-    g_nu_2d: Tensor | None,
+    g_cos_2d: Tensor,
+    g_nu_2d: Tensor,
     mixed: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (gx_out_3d, g_cos_2d, g_nu_2d, mixed)
@@ -890,11 +888,11 @@ def _setup_geom_equiv_block(  # pragma: no cover
 
 def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
     ctx: object,
-    g_x_out: Tensor | None,
-    g_cos: Tensor | None,
-    g_nu: Tensor | None,
+    g_x_out: Tensor,
+    g_cos: Tensor,
+    g_nu: Tensor,
 ) -> tuple[
-    Tensor | None,
+    Tensor,
     Tensor,
     Tensor,
     Tensor,
@@ -909,7 +907,6 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
 ]:
     state = cast("_GeomBlockBwdCtx", ctx)
     vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = state.saved_tensors
-    eff_gx = torch.zeros_like(vc_3d, dtype=torch.float32) if g_x_out is None else g_x_out
     g_vc, g_w1, g_w2, g_w3, g_g1w, g_g1b, g_g2w, g_ra, g_dg1, g_dg2 = _OP_GEOM_BLOCK_BWD(
         vc_3d,
         w1,
@@ -921,7 +918,7 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
         res_alpha,
         dg1_2d,
         dg2_2d,
-        eff_gx,
+        g_x_out,
         g_cos,
         g_nu,
         state.mixed,
@@ -954,8 +951,9 @@ _OP_GEOM_BLOCK_FWD = cast(
 )
 
 
-def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int) -> bool:
-    """Return whether `x` is eligible for fused Triton `GeometricEquivariantBlock`."""
+def can_use_geom_block_fusion(x: Tensor, hid_ch: int) -> bool:
+    """Return whether `x: (B, L, C, N)` is eligible for fused Triton `GeometricEquivariantBlock`."""
+    num_ch, dim_n = x.shape[2:]
     return (
         get_geom_block_fusion()
         and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) in _HOPPER_GEOM_BLOCK_DIMS)
@@ -980,7 +978,7 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
     dg1, dg2 = dg
     bsz, seq_len, num_ch, dim_n = x.shape
     hid_ch = int(w1.shape[0])
-    if not can_use_geom_block_fusion(x, num_ch=num_ch, hid_ch=hid_ch, dim_n=dim_n):
+    if not can_use_geom_block_fusion(x, hid_ch):
         return None
     mixed = fast_hopper_enabled()  # pragma: no cover
     x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(  # pragma: no cover
@@ -992,7 +990,7 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
         g1_w,
         g1_b,
         g2_w,
-        res_alpha.reshape(()),
+        res_alpha,
         dg1.reshape(bsz * seq_len, hid_ch),
         dg2.reshape(bsz * seq_len, hid_ch),
         mixed,
@@ -1017,7 +1015,7 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     tau: torch.Tensor,
     lam_s: torch.Tensor,
     log2_power: int,
-    starts: torch.Tensor | None = None,
+    starts: torch.Tensor | None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1041,14 +1039,7 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         tau,
         lam_s,
     )
-    if hopper_staged_shapes(
-        int(sv.shape[1]),
-        int(sv.shape[2]),
-        d_u=int(u_c.shape[-1]),
-        d_v=int(v_vec.shape[-1]),
-        d_s=int(sq_c.shape[-1]),
-        d_sv=int(sv.shape[-1]),
-    ):
+    if hopper_staged_shapes(int(sv.shape[1]), int(sv.shape[2])):
         return launch_flash_alg_attn_fwd_cached(packed_in, log2_power=log2_power, starts=starts)
     return launch_tiled_flash_alg_attn_fwd(packed_in, log2_power=log2_power, starts=starts)
 
@@ -1066,7 +1057,7 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     tau: Tensor,
     lam_s: Tensor,
     log2_power: int,
-    starts: torch.Tensor | None = None,
+    starts: torch.Tensor | None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (u_c, r_pos, d_scale_m, sq_c, sk_c, gamma_t, tau, lam_s, log2_power, starts)
     bsz, n_heads, seq_len, _ = sv.shape
@@ -1142,14 +1133,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         k_min,
     )
     packed_grads = (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous())
-    if hopper_staged_shapes(
-        int(sv.shape[1]),
-        int(sv.shape[2]),
-        d_u=int(u_c.shape[-1]),
-        d_v=int(v_vec.shape[-1]),
-        d_s=int(sq_c.shape[-1]),
-        d_sv=int(sv.shape[-1]),
-    ):
+    if hopper_staged_shapes(int(sv.shape[1]), int(sv.shape[2])):
         return launch_flash_alg_attn_bwd(
             packed_saved, packed_grads, log2_power=log2_power, starts=starts
         )
@@ -1254,7 +1238,7 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
         log2_power: int,
         starts: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        starts_c = normalize_attention_starts(starts, int(sq.shape[0]), int(sq.shape[2]), sq.device)
+        starts_c = None if starts is None else starts.contiguous()
         # A shared document origin preserves pairwise distances without summing noise into pos 0.
         origin = (
             sq[:, :, :1].detach()
@@ -1286,7 +1270,7 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
     @override
     def backward(  # noqa: PLR0914
         ctx: _FlashAlgAttnBwdCtx,
-        *grad_outputs: Tensor | None,
+        *grad_outputs: Tensor,
     ) -> tuple[
         Tensor,
         Tensor,
@@ -1344,10 +1328,10 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             z_out,
             d_min,
             k_min,
-            torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg,
-            torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg,
-            torch.zeros_like(mean_d) if g_md is None else g_md,
-            torch.zeros_like(mean_d2) if g_md2 is None else g_md2,
+            g_s_agg,
+            g_v_agg,
+            g_md,
+            g_md2,
             starts,
             ctx.log2_power,
         )
@@ -1580,9 +1564,7 @@ def rational_swiglu_packed(ab: Tensor) -> Tensor:
     """Compute `(a * rational_sigmoid(a)) * b`, saving only packed inputs on Stage 2b CUDA."""
     if (
         _can_use_triton_fp32_cuda(ab)
-        and ab.ndim > 0
         and ab.numel() > 0
-        and ab.shape[-1] % 2 == 0
         and ab.is_contiguous()
     ):  # pragma: no cover
         return _OP_RATIONAL_FWD(ab, False)  # noqa: FBT003
@@ -1615,10 +1597,8 @@ class _BF16RationalFFN(torch.autograd.Function):  # pragma: no cover
 
 def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
     """Use fused stores only on the opt-in Stage 2b mixed projection path."""
-    if not _can_use_triton_fp32_cuda(x) or x.numel() == 0 or w12.shape[0] == 0 or w12.shape[0] % 2:
+    if not _can_use_triton_fp32_cuda(x) or x.numel() == 0:
         return None
-    if w12.dtype != torch.float32 or w3.dtype != torch.float32:  # pragma: no cover
-        raise ValueError("Selective BF16 requires FP32 inputs and master weights")
     flat = x.reshape(-1, x.shape[-1])  # pragma: no cover
     if (
         hopper_fp8_safe_enabled()
@@ -1801,7 +1781,7 @@ def try_fused_anchor_project_uv(  # noqa: PLR0913
 ) -> tuple[Tensor, Tensor] | None:
     """Use fused anchor + UV projection + head-layout store on Stage 2b CUDA."""
     if _can_use_triton_fp32_cuda(x) and can_use_anchor_project_uv_triton(
-        x, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
+        x, n_metric_heads, metric_head_ch, n_heads, head_ch
     ):  # pragma: no cover
         return _OP_ANCHOR_PROJ_UV_FWD(
             x, starts, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
@@ -1888,11 +1868,6 @@ def try_fused_combine_spatial_out(
     x: Tensor, v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor
 ) -> Tensor | None:
     """Use fused head-unpermute + w_out channel projection + residual add on Stage 2b CUDA."""
-    if (
-        _can_use_triton_fp32_cuda(x)
-        and res_alpha.dtype == torch.float32
-        and res_alpha.ndim == 0
-        and can_use_combine_spatial_out_triton(x, v_agg_flat, w_out)
-    ):  # pragma: no cover
+    if _can_use_triton_fp32_cuda(x) and can_use_combine_spatial_out_triton(x, w_out):  # pragma: no cover
         return _OP_COMBINE_SPATIAL_OUT_FWD(x, v_agg_flat, w_out, res_alpha)
     return None

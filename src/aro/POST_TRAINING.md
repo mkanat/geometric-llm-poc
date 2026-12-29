@@ -168,6 +168,24 @@ jq '(.data_config, .sft_config, .pref_config, .rl_config, .eval_config) |= "../.
     --ledger-path "tmp/maintenance/$RUN_NAME-review.json"
 ```
 
+The RL panel checks the RL roster. Separately rebuild that panel with
+`index_sft_users(build, manifest, tok)` as `sft_users` in
+`build_eval_panel_and_tasks` and check zero hits. Preserve the original
+1,152 case IDs and retention digest for these comparisons.
+
+The [frozen pilot](#reproduce-the-frozen-v5-pilot) uses this same release
+and the new inference checkpoint. Its budget is separate from SFT and
+evaluation. Use the same variables as above for the pilot alone.
+
+```bash
+jq '(.data_config, .sft_config, .pref_config, .rl_config, .eval_config) |= "../../configs/posttrain/" + .
+    | .stage="rl_pilot" | .extra_cpu_sandbox_usd=0.35 | .phase_budgets={rl:1.5}' \
+    "$config" > tmp/maintenance/pilot.json
+.venv/bin/modal run -m tools.modal_posttrain --config tmp/maintenance/pilot.json \
+    --run-name "${RUN_NAME}_rl" --stage rl_pilot --parent "$CHECKPOINT" --parent-sha256 "$SHA" \
+    --ledger-path "tmp/maintenance/$RUN_NAME-rl.json"
+```
+
 #### Historical accounting example
 
 - [v5 failure analysis](../../configs/posttrain/SFT_V5_FAILURE_REPORT.md) reports 100,663,296 requested, 100,675,063 scheduled and 100,701,602 packed scored tokens. It also records a loose IFEval comparison of 235 versus 224 passes that became 215 versus 224 under common scoring. Inspect both exposure and scorer identity before attributing a delta to model quality.

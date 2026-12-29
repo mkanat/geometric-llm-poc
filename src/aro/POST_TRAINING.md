@@ -121,7 +121,9 @@ is context and only the correction or regression test gets a label. RL separatel
 scores actions sampled by the current policy.
 
 Use [the campaign](../../configs/posttrain/campaign_maintenance.json) and the
-[experiment ledger](EXPERIMENT_LEDGER.md#maintenance-sft-and-frozen-pilot-2026-12-29).
+[experiment ledger](EXPERIMENT_LEDGER.md#earlier-maintenance-checkpoints-and-recovery-plan-2026-12-29).
+Revision `8dd8b00` retains the first release and diagnostics. The second release
+adds multi-call warehouse demonstrations and general code, math and grounding practice.
 The pinned build is in `aro-runs:/posttrain/data/<build_id>/`. To rebuild locally,
 use the tokenizer and `firewall_bin` from `aro-data:/scaling_v5/sota_v5_21b/b01/`
 and `aro-runs:/posttrain/data/pt_cd2_v5_pref_v3/eval_exclusions.json`. The builder

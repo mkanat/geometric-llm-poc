@@ -1,5 +1,5 @@
 {
-  "sft_scored_tokens": 114183,
+  "sft_scored_tokens": 391144,
   "pref_pairs": 0,
   "max_seq_len": 2048,
   "include_long_buckets": false,
@@ -11,30 +11,33 @@
   "share_tolerance": 0.01,
   "max_local_scored_share": 1.0,
   "max_local_record_share": 1.0,
-  "max_local_code_examples": 800,
+  "max_local_code_examples": 1568,
   "opencodeinstruct_concise_share": 0.0,
   "min_concise_python_share": 0.0,
   "min_closed_tool_loop_share": 1.0,
   "min_local_pref_share": 0.0,
   "domain_shares": {
-    "chat": 0.5098657418354746,
-    "code": 0.2596358477181367,
-    "math": 0.1142551868491807,
-    "tools": 0.11624322359720798
+    "chat": 0.1479889759270243,
+    "code": 0.22853987278342502,
+    "grounded": 0.09957202462520197,
+    "math": 0.18989681549506066,
+    "tools": 0.334002311169288
   },
   "hf_source_shares": {
     "chat": {},
     "code": {},
+    "grounded": {},
     "math": {},
     "tools": {}
   },
   "magicoder_python_share": 0.0,
   "magicoder_non_python_share": 0.0,
   "local_shares": {
-    "chat": 0.5098657418354746,
-    "code": 0.2596358477181367,
-    "math": 0.1142551868491807,
-    "tools": 0.11624322359720798
+    "chat": 0.1479889759270243,
+    "code": 0.22853987278342502,
+    "grounded": 0.09957202462520197,
+    "math": 0.18989681549506066,
+    "tools": 0.334002311169288
   },
-  "local_python_tool_share": 0.11624322359720798
+  "local_python_tool_share": 0.06712617348086639
 }

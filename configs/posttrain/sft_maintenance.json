@@ -1,8 +1,8 @@
 {
-  "scored_tokens": 114183,
+  "scored_tokens": 391144,
   "steps": null,
   "batch_positions": 16384,
   "fp8": "off",
   "long_sft_fraction": 0.0,
-  "lr": 1e-05
+  "lr": 4.5e-06
 }

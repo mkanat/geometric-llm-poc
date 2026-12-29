@@ -1,7 +1,7 @@
 {
-  "run_name": "aro717_c8_v5_maintenance_sft01",
-  "build_id": "pt_cd2_maintenance_01",
-  "release_manifest_sha256": "3ddd4c75cde2ea5d6166b1678cd5e9cd5e3c05f581fc2016cda2d58cf6f50111",
+  "run_name": "aro717_c8_v5_maintenance_sft02",
+  "build_id": "pt_cd2_maintenance_02",
+  "release_manifest_sha256": "8304f2f060527944455f66e7543d8a100c1b80c4c7ee90501c43a3e34c5b909d",
   "stage": "sft",
   "gpu": "H100!",
   "max_seq_len": 2048,

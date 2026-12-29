@@ -183,3 +183,12 @@ def test_transfer_pairs_change_the_answer_while_preserving_the_initial_request()
 def test_changed_repair_contracts_detect_mutations() -> None:
     for task in (*developer_diagnostics()[128:], developer_practice(51, "rerun")):
         check_fixture(task)
+
+
+def test_contract_practice_checks_both_the_reference_and_a_negative_control() -> None:
+    task = posttrain_tasks.make_contract_code(14, style="docstring")
+    assert "wrong_mutation" not in task.private_key
+    check_fixture(task)
+    task.private_key["golden_solution"] = f"def {task.private_key['function_name']}(*args): return None"
+    with pytest.raises(ValueError, match="golden_solution"):
+        check_fixture(task)

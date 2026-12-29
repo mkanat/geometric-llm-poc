@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -35,8 +36,14 @@ from aro.data.posttrain_developer import (
 from aro.data.posttrain_eval_tasks import task_fingerprints
 from aro.data.posttrain_tasks import (
     make_broad_code,
+    make_code,
     make_compositional_chat,
+    make_contract_code,
+    make_grounded,
+    make_math,
     make_python_tool_task,
+    make_tool_world,
+    make_tool_world_reference_conversation,
     make_word_problem,
 )
 from aro.data.scaling_corpus import (
@@ -52,20 +59,26 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
     from aro.data.chat_format import JsonValue
-    from aro.data.posttrain_tasks import Task
+    from aro.data.posttrain_tasks import ContractCodeStyle, GroundedVariant, Task
 
-BUILD = "pt_cd2_maintenance_01"
+BUILD = "pt_cd2_maintenance_02"
 TOKENIZER = "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849"
 FIREWALL = "d9276585b7a72154a652f66c8216ef210edbd1937f850e01408e0a3fcfd1be07"
 EXCLUSIONS = "0750ca9bb35b873091b86205f9439406cd6ea9673af910b35e46d0994eaa4f5e"
 POSITIONS = 16_384
 # Only these sources contain deliberately broken drafts. Other prior answers were correct at the time.
 BROKEN = ("local_repair", "local_reproduce")
-COUNTS = {
+DEVELOPER_COUNTS = {
     "setting": 224, "window": 224, "rerun": 224,
     "boundary": 384, "threshold": 384, "pages": 192, "quota": 192,
     "move": 768, "rename": 768, "restore": 768, "checks": 960, "timing": 1152,
+}
+COUNTS = {
+    **DEVELOPER_COUNTS,
     "chat": 192, "tools": 128, "math": 96, "code": 128,
+    # Append families to preserve the seed ranges and examples in the first release.
+    "basic": 256, "broad": 320, "contract": 192, "warehouse": 288,
+    "grounded": 320, "arithmetic": 192, "word": 128, "python": 128,
 }
 
 
@@ -82,25 +95,53 @@ def _reserved() -> set[tuple[str, str]]:
     return seen
 
 
-def _make(family: str, seed: int) -> Task:
+def _general_practice(family: str, seed: int, tok: Tokenizer) -> Task:
+    """Sample fresh training problems with the original V5 generators."""
+    if family == "warehouse":
+        world = make_tool_world(seed, turns=4 + seed % 3)
+        return replace(world.to_task(), reference_conversation=make_tool_world_reference_conversation(world))
+    if family == "grounded":
+        variants: tuple[GroundedVariant, ...] = ("normal", "swapped", "missing", "reordered")
+        variant = variants[seed % len(variants)]
+        return make_grounded(seed, tok, budget=256, variant=variant, train_easy=bool((seed // 4) % 2))
+    if family == "arithmetic":
+        return make_math(seed, level=1 + seed % 3)
+    if family == "word":
+        return make_word_problem(seed, split="train", difficulty="c3")
+    if family == "basic":
+        return make_code(seed)
+    if family == "contract":
+        styles: tuple[ContractCodeStyle, ...] = ("prose", "docstring", "examples")
+        return make_contract_code(seed, style=styles[seed % len(styles)])
+    raise ValueError(f"Unknown family {family}")
+
+
+def _make(family: str, seed: int, tok: Tokenizer) -> Task:
     if family == "chat":
         return make_compositional_chat(seed)
-    if family == "tools":
+    if family in {"tools", "python"}:
         return make_python_tool_task(seed, include_debug_turn=False)
-    if family == "code":
+    if family in {"code", "broad"}:
         return make_broad_code(seed)
     if family == "math":
         return make_word_problem(seed, split="train", difficulty="c2")
-    return developer_practice(seed, family)
+    if family in DEVELOPER_COUNTS:
+        return developer_practice(seed, family)
+    return _general_practice(family, seed, tok)
 
 
 def check_fixture(t: Task) -> None:
     """Execute only trusted synthetic reference functions and mutations in the isolated test backend."""
     cases = cast("list[dict[str, JsonValue]]", t.private_key["cases"])
-    for key in ("golden_solution", "wrong_mutation"):
+    # Contract tasks have executable examples but no paired mutant.
+    negative = (
+        f"def {t.private_key['function_name']}(*args): return None"
+        if t.private_key.get("code_kind") == "contract" else t.private_key["wrong_mutation"]
+    )
+    for key, solution in (("golden_solution", t.private_key["golden_solution"]), ("wrong_mutation", negative)):
         active = cases[:1] if key == "wrong_mutation" and "developer_kind" in t.private_key else cases
         job = SandboxJob(
-            code=str(t.private_key[key]), function_name=str(t.private_key["function_name"]),
+            code=str(solution), function_name=str(t.private_key["function_name"]),
             case_args=tuple(tuple(cast("list[JsonValue]", c["args"])) for c in active),
             expected_outputs=tuple(c["expected"] for c in active),
         )
@@ -117,7 +158,7 @@ def _examples(tok: Tokenizer, firewall: BenchmarkFirewall, excluded: frozenset[s
     for index, (family, target) in enumerate(COUNTS.items()):
         accepted = 0
         for i in range(50_000):
-            task = _make(family, 24_000_000 + 100_000 * index + i)
+            task = _make(family, 24_000_000 + 100_000 * index + i, tok)
             conv = task.reference_conversation
             if conv is None or conv.turns[:len(task.prompt_turns)] != task.prompt_turns:
                 raise ValueError(f"No aligned demonstration for {task.task_id}")
@@ -157,6 +198,8 @@ def _examples(tok: Tokenizer, firewall: BenchmarkFirewall, excluded: frozenset[s
 def _row(task: Task) -> PostTrainRow:
     code = task.domain == "code"
     kind = task.private_key.get("developer_kind", task.domain)
+    if task.domain == "tools" and "required_transitions" not in task.private_key:
+        kind = "python_tool"
     return PostTrainRow(
         task.task_id, task.group_id, task.domain, f"local_{kind}", task.reference_conversation,
         code_lang="python" if code else "",

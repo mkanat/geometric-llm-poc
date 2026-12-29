@@ -139,9 +139,9 @@ def test_checked_in_campaigns_agree_with_their_data_recipes() -> None:
 
 def test_maintenance_sft_pins_the_checked_single_pass() -> None:
     run = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_maintenance.json"))
-    assert run.spec.release_manifest_sha256 == "3ddd4c75cde2ea5d6166b1678cd5e9cd5e3c05f581fc2016cda2d58cf6f50111"
+    assert run.spec.release_manifest_sha256 == "8304f2f060527944455f66e7543d8a100c1b80c4c7ee90501c43a3e34c5b909d"
     assert run.spec.parent_sha256 == load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_rl.json")).spec.parent_sha256
-    assert (run.spec.sft_scored_tokens, run.spec.sft_batch_positions, run.spec.world_size) == (114_183, 16_384, 1)
+    assert (run.spec.sft_scored_tokens, run.spec.sft_batch_positions, run.spec.world_size) == (391_144, 16_384, 1)
     assert run.spec.stage == "sft"
     assert run.spec.eval_after == "off"
     assert run.data_config.domain_shares == run.data_config.local_shares

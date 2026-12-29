@@ -14,6 +14,7 @@ import json
 import math
 import operator
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 import torch.distributed as dist
 
-from aro.data.scaling_corpus import sha256_file
+from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.nn_utils import (
     backward_loss,
     build_adamw_groups,
@@ -33,6 +34,9 @@ from aro.train.distributed import (
     allreduce_sum_tensor_,
     barrier,
 )
+from aro.train.posttrain_calibration import TRIAL_STEPS, UpdateParity
+from aro.train.posttrain_config import sft_execution_policy
+from aro.train.posttrain_execution import check_sft_execution, microbatch_rows
 from aro.train.posttrain_losses import (
     PairLossConfig,
     PairScores,
@@ -42,6 +46,14 @@ from aro.train.posttrain_losses import (
     pair_loss,
     selected_policy_loss,
 )
+from aro.train.posttrain_observability import (
+    DomainLoss,
+    SftJournal,
+    UpdateSample,
+    quarter_steps,
+    validate_sft_boundary,
+)
+from aro.train.posttrain_probes import ProbeSeries
 from aro.train.posttrain_state import (
     BoundarySnapshot,
     capture_local_rng_state,
@@ -58,7 +70,9 @@ if TYPE_CHECKING:
 
     from aro.models.aro_lm import AROLanguageModel
     from aro.train.distributed import DistributedContext
+    from aro.train.posttrain_calibration import SftCalibration
     from aro.train.posttrain_losses import LossTerms
+    from aro.train.posttrain_probes import ProbePanel
 
 _RADIAL_PARAM_SUFFIXES: tuple[str, ...] = (".beta_raw", ".log_gamma_time", ".time_ruler_tau_raw")
 _EMBEDDING_PARAM_NAMES: frozenset[str] = frozenset({"token_emb"})
@@ -303,22 +317,32 @@ def _overflow_safe_grad_norm(grads: Sequence[Tensor]) -> tuple[float, bool]:
     """Compute overflow-safe aggregate L2 norm in FP64; reject nonfinite or FP32-overflowing norms."""
     if not grads:
         return 0.0, True
-    max_abs = 0.0
-    for g in grads:
-        if not bool(torch.isfinite(g).all().item()):
-            return float("inf"), False
-        max_abs = max(max_abs, float(g.detach().abs().max().item()))
-    if max_abs <= 0.0:
-        return 0.0, True
-    inv_scale = 1.0 / max_abs
-    sum_sq = sum(
-        float(((g.detach().to(torch.float64) * inv_scale) ** 2).sum().item())
-        for g in grads
-    )
-    norm = max_abs * math.sqrt(sum_sq)
-    if norm > float(torch.finfo(torch.float32).max):
+    # Squaring any FP32 gradient in FP64 is safe. Synchronize once per update.
+    per_tensor = torch._foreach_norm(list(grads), 2, dtype=torch.float64)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+    norm = float(torch.stack(per_tensor).square().sum().sqrt().item())
+    if not math.isfinite(norm) or norm > float(torch.finfo(torch.float32).max):
         return float("inf"), False
     return norm, True
+
+
+@torch.no_grad()
+def _invalid_optimizer_state(
+    params: Sequence[torch.nn.Parameter], opt: torch.optim.Optimizer, dev: torch.device
+) -> Tensor:
+    """Include Adam moments and counters. A finite loss cannot certify the last update."""
+    tensors: list[Tensor] = list(params)
+    counters: list[Tensor] = []
+    for param in params:
+        state = cast("dict[str, object]", opt.state.get(param, {}))
+        for value in state.values():
+            if isinstance(value, torch.Tensor) and value.is_floating_point():
+                (tensors if value.device == dev else counters).append(value)
+    invalid = torch.zeros((), device=dev, dtype=torch.bool)
+    for group in (tensors, counters):
+        if group:
+            norms = torch._foreach_norm(group, 2, dtype=torch.float64)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            invalid |= (~torch.isfinite(torch.stack(norms)).all()).to(dev)
+    return invalid
 
 
 def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
@@ -331,6 +355,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     *,
     grad_clip: float = 1.0,
     params: Sequence[torch.nn.Parameter] | None = None,
+    sample: UpdateSample | None = None,
 ) -> StepResult:
     """Accumulate local numerators, all-reduce sums globally, divide by global denominator, clip, step.
 
@@ -481,13 +506,26 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             stepped=False, skipped_reason="nonfinite", loss=0.0, global_count=global_cnt, grad_norm=0.0, metrics={}
         )
 
-    # Clip cleanly using overflow-safe FP64 factor BEFORE calling opt.step()!
+    if sample is not None:
+        sample.capture()
+    clip_coef = 1.0
     if grads and grad_clip > 0.0 and grad_norm > grad_clip:
         clip_coef = grad_clip / (grad_norm + 1e-12)
         with torch.no_grad():
             _ = torch._foreach_mul_(grads, clip_coef)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
 
+    global_metrics["clip_coefficient"] = clip_coef
+    global_metrics["post_clip_grad_norm"] = grad_norm * clip_coef
     _ = opt.step()
+    if bool(allreduce_any_bool_(_invalid_optimizer_state(active_params, opt, dev), ctx).item()):
+        # Discard this process state. Only a previously durable boundary may be resumed.
+        opt.zero_grad(set_to_none=True)
+        return StepResult(
+            stepped=False, skipped_reason="nonfinite", loss=0.0, global_count=global_cnt,
+            grad_norm=grad_norm, metrics={"invalid_post_step": 1.0},
+        )
+    if sample is not None:
+        global_metrics.update(sample.finish(opt, clip_coef))
     return StepResult(
         stepped=True,
         skipped_reason=None,
@@ -496,6 +534,36 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         grad_norm=grad_norm,
         metrics=global_metrics,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SftContinuation:
+    """Bind a single transition from the retired CD2 runtime to an authenticated optimizer snapshot."""
+
+    lineage_sha256: str
+    pointer_sha256: str
+    step: int
+    scored_tokens: int
+
+    def check_source(self, cfg: StageRunConfig, resume: Path | None, probe: ProbePanel | None) -> None:
+        """Refuse implicit precision changes or a new schedule masquerading as a resume."""
+        if resume is None or probe is None or not cfg.track_sft or cfg.stage != "sft":
+            raise ValueError("SFT transition requires a verified optimizer checkpoint and probe")
+        if not self.pointer_sha256 or cfg.resume_pointer_sha256 != self.pointer_sha256:
+            raise ValueError("SFT transition pointer mismatch")
+        if not cfg.lineage_sha256 or not self.lineage_sha256 or cfg.lineage_sha256 == self.lineage_sha256:
+            raise ValueError("SFT transition requires distinct source and target lineages")
+        if cfg.execution_policy != sft_execution_policy("off") or not 0 < self.step < cfg.total_steps or self.scored_tokens <= 0:
+            raise ValueError("Invalid SFT execution transition")
+
+    def check_cursor(self, snapshot: BoundarySnapshot) -> None:
+        """Require the pinned cursor and the old CD2 execution policy."""
+        if (
+            snapshot.step != self.step or snapshot.scored_tokens != self.scored_tokens
+            or snapshot.consumed_tokens != self.step * 65_536
+            or snapshot.sft_execution != "reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2"
+        ):
+            raise ValueError("Mismatched source for SFT execution transition")
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,6 +591,10 @@ class StageRunConfig:
     stop_deadline_unix: float | None = None
     checkpoint_interval_s: float = 600.0
     hourly_usd_rate: float = 0.0
+    track_sft: bool = False
+    continuation: SftContinuation | None = None
+    execution_policy: str = ""
+    resume_pointer_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,7 +616,52 @@ class StageRunResult:
     recommended_lr_scale: float = 1.0
 
 
-def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
+def _calibrate_sft_update(  # noqa: PLR0913
+    model: AROLanguageModel, opt: torch.optim.Optimizer, reducer: CoalescedGradAllReducer,
+    ctx: DistributedContext, mbs: Sequence[object], *, cfg: StageRunConfig, trial: SftCalibration,
+) -> None:
+    """Check the selected-action update with a rewindable control on the exact starting Adam state."""
+    dev = model.token_emb.device
+    started = time.perf_counter()
+    params = [p for p in model.parameters() if p.requires_grad]
+    parity = UpdateParity(params, opt, resume_step=trial.start_step)
+    scores: list[Tensor] = []
+
+    def _terms(mb: object) -> LossTerms:
+        x, y, mask, _ = cast("tuple[Tensor, Tensor, Tensor, Tensor]", mb)
+        lp = model.forward_action_log_probs(x.to(dev), y.to(dev), mask.to(dev), chunk_size=cfg.chunk_size)
+        scores.append(lp.detach())
+        return masked_nll(lp)
+
+    # A precision transition has archived reference updates on the same batches.
+    # Replay its compiled control from the saved moments, including the first compilation in startup.
+    resume_control = cfg.continuation is not None
+    with nullcontext() if resume_control else model.eager_mode():
+        ref = step_update(model, opt, reducer, ctx, mbs, _terms, grad_clip=cfg.grad_clip, params=params)
+    if not ref.stepped:
+        raise ValueError("SFT calibration control failed")
+    if resume_control:
+        torch.cuda.synchronize(dev)
+        started = time.perf_counter()
+    parity.eager_logp.extend(scores)
+    scores.clear()
+    parity.finish_eager(clip=ref.metrics["clip_coefficient"])
+    torch.cuda.synchronize(dev)
+    trial.excluded_s += time.perf_counter() - started
+    # Compilation belongs to startup. The trial rewinds this uninstrumented update before timing training.
+    started = time.perf_counter()
+    updated = step_update(model, opt, reducer, ctx, mbs, _terms, grad_clip=cfg.grad_clip, params=params)
+    torch.cuda.synchronize(dev)
+    if not resume_control:
+        started = time.perf_counter()
+    if not updated.stepped or updated.global_count != ref.global_count or updated.global_count <= 0:
+        raise ValueError("Compiled SFT calibration failed")
+    trial.errors, trial.expected = parity.compare(scores, clip=updated.metrics["clip_coefficient"])
+    torch.cuda.synchronize(dev)
+    trial.excluded_s += time.perf_counter() - started
+
+
+def run_stage(  # noqa: PLR0913
     model: AROLanguageModel,
     cfg: StageRunConfig,
     ctx: DistributedContext,
@@ -554,9 +671,62 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
     resume_from: Path | None = None,
     ref_cache: ReferenceScoreCache | None = None,
     runs_root: Path | None = None,
+    probe_panel: ProbePanel | None = None,
+    trial: SftCalibration | None = None,
 ) -> StageRunResult:
     """Run resumable SFT or Preference stage with WSD LR, global-denominator steps, and boundary saves."""
+    recorder: SftJournal | None = None
+    if cfg.track_sft and ctx.is_primary:
+        lineage = {
+            "input": cfg.input_sha256, "parent": cfg.parent_sha256, "tokenizer": cfg.tokenizer_sha256,
+            "corpus": cfg.corpus_sha256, "lineage": cfg.lineage_sha256, "execution": cfg.execution_policy,
+            "probe": probe_panel.digest() if probe_panel is not None else "",
+        }
+        recorder = SftJournal(attempt_dir, lineage, cfg.total_steps, 0, {}, "")
+    try:
+        return _run_stage(
+            model, cfg, ctx, batch_fn, attempt_dir=attempt_dir, resume_from=resume_from, ref_cache=ref_cache,
+            runs_root=runs_root, probe_panel=probe_panel, recorder=recorder, trial=trial,
+        )
+    except Exception as exc:
+        if recorder is not None:
+            recorder.failure = type(exc).__name__
+            recorder.persist("failed")
+        raise
+
+
+def _run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    model: AROLanguageModel,
+    cfg: StageRunConfig,
+    ctx: DistributedContext,
+    batch_fn: Callable[[int, int], Sequence[object]],
+    *,
+    attempt_dir: Path,
+    resume_from: Path | None,
+    ref_cache: ReferenceScoreCache | None,
+    runs_root: Path | None,
+    probe_panel: ProbePanel | None,
+    recorder: SftJournal | None,
+    trial: SftCalibration | None,
+) -> StageRunResult:
     dev = module_device(model)
+    change = cfg.continuation
+    if change is not None:
+        change.check_source(cfg, resume_from, probe_panel)
+    if trial is not None:
+        if cfg.stage != "sft" or not cfg.track_sft or probe_panel is None or ctx.world_size != 4:
+            raise ValueError("Calibration requires the reviewed four-rank SFT recipe")
+        if (
+            trial.start_step != (change.step if change else 0) or (resume_from is not None) != (change is not None)
+            or cfg.segment_end_step != trial.start_step + TRIAL_STEPS or cfg.total_steps <= trial.start_step + TRIAL_STEPS
+        ):
+            raise ValueError("Calibration requires four disposable updates from the reviewed SFT origin")
+    probes: ProbeSeries | None = None
+    if probe_panel is not None:
+        if not cfg.track_sft or cfg.stage != "sft" or cfg.tokenizer_sha256 != probe_panel.tokenizer_sha256:
+            raise ValueError("SFT probe and stage identities disagree")
+        if recorder is not None:
+            probes = ProbeSeries(probe_panel, model, attempt_dir / "probes" / recorder.segment_id)
     params = [p for p in model.parameters() if p.requires_grad]
     reducer = CoalescedGradAllReducer(params, dev)
     opt = build_posttrain_optimizer(
@@ -572,14 +742,24 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
     start_step = 0
     consumed = 0
     scored = 0
+    counters: dict[str, float] = {}
+    skipped = 0
+    predecessor = ""
+    if cfg.resume_pointer_sha256 is not None and resume_from is None:
+        raise ValueError("Cannot start fresh with a settled SFT restart")
     if resume_from is not None:
+        if recorder is not None:
+            previous = validate_sft_boundary(resume_from)
+            if previous["scheduled_steps"] != cfg.total_steps:
+                raise ValueError("Cannot change the SFT schedule at a segment boundary")
         snap = resume_boundary(
             resume_from,
             model,
             opt,
             dev=dev,
             expected_stage=cfg.stage,
-            expected_lineage_sha256=cfg.lineage_sha256 or None,
+            expected_pointer_sha256=cfg.resume_pointer_sha256,
+            expected_lineage_sha256=change.lineage_sha256 if change else cfg.lineage_sha256 or None,
             expected_parent_sha256=cfg.parent_sha256 or None,
             expected_input_sha256=cfg.input_sha256 or None,
             expected_reference_sha256=(
@@ -587,18 +767,56 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
             ),
             rank=ctx.rank,
         )
+        if cfg.track_sft:
+            if (snap.executed_steps, snap.scheduled_steps, snap.data_cursor, snap.policy_version) != (snap.step,) * 4:
+                raise ValueError("SFT resume counters disagree with the committed cursor")
+            if snap.tokenizer_sha256 != cfg.tokenizer_sha256 or snap.corpus_sha256 != cfg.corpus_sha256:
+                raise ValueError("SFT resume assets differ")
+            expected_probe = probe_panel.digest() if probe_panel is not None else ""
+            if change is not None:
+                change.check_cursor(snap)
+            if (change is None and snap.sft_execution != cfg.execution_policy) or snap.sft_probe_sha256 != expected_probe:
+                raise ValueError("SFT resume execution or diagnostic panel differs")
+            counters = snap.sft_counters.copy()
+            predecessor = sha256_file(resume_from) if ctx.is_primary else ""
         start_step = snap.step
+        skipped = snap.scheduled_steps - snap.executed_steps
         consumed = snap.consumed_tokens
         scored = snap.scored_tokens
         prior_spend = snap.spend_usd
     else:
         prior_spend = 0.0
 
+    if start_step > cfg.total_steps:
+        raise ValueError("Stage resume cursor past the specified target")
+    attribution = DomainLoss()
+    attribution_seconds = 0.0
+    milestone_steps = quarter_steps(cfg.total_steps)
+    if recorder is not None:
+        recorder.start_step = start_step
+        recorder.cumulative = counters
+        recorder.predecessor = predecessor
+        recorder.validate(start_step, consumed, scored)
+        if probes is not None:
+            probes.begin_segment(model, start_step)
+            _ = atomic_write_json(probes.root / "panel.json", probes.panel.identity())
+            recorder.add_probe(probes.record(model, start_step))
+        recorder.persist("in_progress", checkpoint=predecessor)
+
     def _compute(mb: object) -> LossTerms:
+        nonlocal attribution_seconds
         if cfg.stage == "sft":
-            x, y, mask = cast("tuple[Tensor, Tensor, Tensor]", mb)
+            labels = None
+            if cfg.track_sft:
+                x, y, mask, labels = cast("tuple[Tensor, Tensor, Tensor, Tensor]", mb)
+            else:
+                x, y, mask = cast("tuple[Tensor, Tensor, Tensor]", mb)
             lp = model.forward_action_log_probs(x.to(dev), y.to(dev), mask.to(dev), chunk_size=cfg.chunk_size)
             terms = masked_nll(lp)
+            if labels is not None:
+                t_attr = time.perf_counter()
+                attribution.add(lp, labels)
+                attribution_seconds += time.perf_counter() - t_attr
             terms.metrics["consumed_tokens"] = float(x.numel())
             return terms
         x, y, c_mask, r_mask, pair_idxs = cast(
@@ -617,7 +835,6 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
         return terms
 
     losses: list[float] = []
-    skipped = 0
     stopped_reason: str | None = None
     last_boundary: Path | None = resume_from
     last_infer: Path | None = (
@@ -634,17 +851,101 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
     committed_step = start_step
     t_start = time.monotonic()
     last_save_t = t_start
+
+    def _save_committed(now_t: float) -> None:
+        nonlocal last_save_t, last_boundary, last_infer, last_infer_sha, last_saved_step
+        per_rank_rng = _gather_per_rank_rng(ctx, dev)
+        if ctx.is_primary:
+            spend_now = round(prior_spend + ((now_t - t_start) / 3600.0) * cfg.hourly_usd_rate, 6)
+            snap_out = BoundarySnapshot(
+                stage=cfg.stage,
+                step=committed_step,
+                policy_version=committed_step,
+                data_cursor=committed_step,
+                consumed_tokens=consumed,
+                scored_tokens=scored,
+                spend_usd=spend_now,
+                parent_sha256=cfg.parent_sha256,
+                input_sha256=cfg.input_sha256,
+                lineage_sha256=cfg.lineage_sha256,
+                reference_sha256=ref_sha,
+                tokenizer_sha256=cfg.tokenizer_sha256,
+                corpus_sha256=cfg.corpus_sha256,
+                scheduled_steps=committed_step,
+                executed_steps=committed_step - skipped,
+                sft_counters=counters.copy(),
+                sft_probe_sha256=probe_panel.digest() if probe_panel is not None else "",
+                sft_execution=cfg.execution_policy,
+                sft_segment_id=recorder.segment_id if recorder is not None else "",
+            )
+            if recorder is not None:
+                recorder.validate(committed_step, consumed, scored)
+                names = (f"resume_step_{committed_step:06d}.pt", f"checkpoint_step_{committed_step:06d}.pt")
+                if any((attempt_dir / name).exists() for name in names):
+                    raise ValueError("Refusing to overwrite a previous SFT boundary")
+            saved = save_boundary(
+                attempt_dir,
+                model,
+                opt,
+                snap_out,
+                per_rank_rng_states=per_rank_rng,
+                runs_root=runs_root,
+            )
+            last_boundary = saved.resume_path
+            last_infer = saved.infer_path
+            last_infer_sha = saved.infer_sha256
+            if recorder is not None:
+                recorder.persist(
+                    "complete" if committed_step == cfg.total_steps else "committed",
+                    checkpoint=saved.resume_sha256, inference=saved.infer_sha256,
+                )
+            last_save_t = now_t
+        barrier(ctx)
+        last_saved_step = committed_step
+
+    last_saved_step = start_step
+    if cfg.stage == "sft":
+        check_sft_execution(model, cfg.execution_policy)
     for step in range(start_step, end_step):
+        tick = time.perf_counter() if trial is not None else 0.0
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
         if bool(allreduce_any_bool_(torch.tensor(p0_pre_dl, device=dev, dtype=torch.bool), ctx).item()):
+            if committed_step != last_saved_step:
+                _save_committed(time.monotonic())
             stopped_reason = "wall_clock_deadline_reached"
             break
         lr_now = wsd_lr(step, sched)
         set_optimizer_lr(opt, lr_now)
         mbs = batch_fn(step, ctx.rank)
-        res = step_update(model, opt, reducer, ctx, mbs, _compute, grad_clip=cfg.grad_clip, params=params)
-        if res.skipped_reason == "nonfinite":
-            stopped_reason = "nonfinite_update_detected"
+        if cfg.stage == "sft" and dev.type == "cuda":
+            windows = [cast("tuple[Tensor, ...]", mb)[0] for mb in mbs]
+            rows = sum(w.size(0) for w in windows)
+            size = microbatch_rows(windows[0].size(1), rows, dev)
+            if any(w.size(0) != min(size, rows - i * size) for i, w in enumerate(windows)):
+                raise ValueError("Fragmented SFT microbatch would bypass Hopper batching")
+            if trial is not None and (len(windows) != 1 or windows[0].shape != (8, 2048)):
+                raise ValueError("CD2 requires one 8 by 2048 training batch per rank")
+        if trial is not None and step == start_step:
+            _calibrate_sft_update(model, opt, reducer, ctx, mbs, cfg=cfg, trial=trial)
+            if bool(allreduce_any_bool_(torch.tensor(
+                cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix, device=dev,
+            ), ctx).item()):
+                stopped_reason = "wall_clock_deadline_reached"
+                break
+            torch.cuda.synchronize(dev)
+            tick = time.perf_counter()
+            trial.startup_s = tick - trial.start - trial.excluded_s
+        sample_now = step in {0, sched.warmup_steps, sched.cooldown_start_step} or (step + 1) % 50 == 0 or step + 1 in milestone_steps
+        sample = UpdateSample(model) if recorder is not None and sample_now else None
+        attribution_seconds = 0.0
+        res = step_update(
+            model, opt, reducer, ctx, mbs, _compute, grad_clip=cfg.grad_clip, params=params, sample=sample,
+        )
+        if res.skipped_reason == "nonfinite" or (cfg.track_sft and not res.stepped):
+            stopped_reason = "nonfinite_update_detected" if res.skipped_reason == "nonfinite" else "empty_sft_update"
+            if recorder is not None:
+                recorder.failure = stopped_reason
+                recorder.persist(stopped_reason)
             if ctx.is_primary:
                 record_interval(
                     log_path,
@@ -655,16 +956,25 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
                         "loss": 0.0,
                         "grad_norm": 0.0,
                         "stepped": False,
-                        "skipped_reason": "nonfinite",
+                        "skipped_reason": res.skipped_reason,
                         "global_count": res.global_count,
                         "consumed_tokens": consumed,
                         "scored_tokens": scored,
-                        "metrics": {},
+                        "metrics": res.metrics,
                     },
                 )
             last_infer = None
             last_infer_sha = ""
             break
+        if cfg.track_sft:
+            t_attr = time.perf_counter()
+            res.metrics.update(attribution.reduce(ctx, count=res.global_count, loss=res.loss))
+            res.metrics["attribution_seconds"] = attribution_seconds + (time.perf_counter() - t_attr)
+            if recorder is not None:
+                phase = "warmup" if step < sched.warmup_steps else "stable"
+                if sched.cooldown_start_step is not None and step >= sched.cooldown_start_step:
+                    phase = "cooldown"
+                recorder.update(step + 1, res.metrics, phase, opt)
         committed_step = step + 1
         if res.stepped:
             losses.append(res.loss)
@@ -677,6 +987,7 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
                 log_path,
                 {
                     "stage": cfg.stage,
+                    "segment_id": recorder.segment_id if recorder is not None else "",
                     "step": step + 1,
                     "lr": lr_now,
                     "loss": res.loss,
@@ -689,8 +1000,21 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
                     "metrics": res.metrics,
                 },
             )
+        if trial is not None:
+            torch.cuda.synchronize(dev)
+            trial.step_s.append(time.perf_counter() - tick)
+            if step == start_step:
+                trial.check_trajectory(params, opt)
+                barrier(ctx)
+        measure = (
+            committed_step in milestone_steps or committed_step in {sched.warmup_steps, sched.cooldown_start_step}
+            or (trial is not None and committed_step == start_step + TRIAL_STEPS)
+        )
+        if probes is not None and recorder is not None and measure:
+            recorder.validate(committed_step, consumed, scored)
+            recorder.add_probe(probes.record(model, committed_step))
+            recorder.persist("measured")
         now_t = time.monotonic()
-        elapsed_s = now_t - t_start
         p0_deadline = (
             ctx.is_primary
             and cfg.stop_deadline_unix is not None
@@ -707,42 +1031,23 @@ def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
         deadline_hit, time_save_hit = cast("list[bool]", flags.tolist())  # pyright: ignore[reportUnknownMemberType]
         is_final = (step + 1) == end_step
         should_save = is_final or deadline_hit or time_save_hit or (cfg.save_every > 0 and (step + 1) % cfg.save_every == 0)
-        if should_save:
-            per_rank_rng = _gather_per_rank_rng(ctx, dev)
-            if ctx.is_primary:
-                spend_now = round(prior_spend + (elapsed_s / 3600.0) * cfg.hourly_usd_rate, 6)
-                snap_out = BoundarySnapshot(
-                    stage=cfg.stage,
-                    step=step + 1,
-                    policy_version=step + 1,
-                    data_cursor=step + 1,
-                    consumed_tokens=consumed,
-                    scored_tokens=scored,
-                    spend_usd=spend_now,
-                    parent_sha256=cfg.parent_sha256,
-                    input_sha256=cfg.input_sha256,
-                    lineage_sha256=cfg.lineage_sha256,
-                    reference_sha256=ref_sha,
-                    tokenizer_sha256=cfg.tokenizer_sha256,
-                    corpus_sha256=cfg.corpus_sha256,
+        if should_save or (cfg.track_sft and committed_step in milestone_steps):
+            started_save = time.perf_counter() if trial is not None else 0.0
+            _save_committed(now_t)
+            if trial is not None and committed_step == start_step + TRIAL_STEPS:
+                trial.boundary_s = time.perf_counter() - started_save
+                trial.reload(
+                    attempt_dir / f"resume_step_{committed_step:06d}.pt", model, opt,
+                    rank=ctx.rank, lineage=cfg.lineage_sha256, parent=cfg.parent_sha256, inputs=cfg.input_sha256,
                 )
-                saved = save_boundary(
-                    attempt_dir,
-                    model,
-                    opt,
-                    snap_out,
-                    per_rank_rng_states=per_rank_rng,
-                    runs_root=runs_root,
-                )
-                last_boundary = saved.resume_path
-                last_infer = saved.infer_path
-                last_infer_sha = saved.infer_sha256
-                last_save_t = now_t
-            barrier(ctx)
-        if deadline_hit:
+        if deadline_hit and committed_step < cfg.total_steps:
             stopped_reason = "wall_clock_deadline_reached"
             break
 
+    if recorder is not None:
+        recorder.validate(committed_step, consumed, scored)
+        if start_step == committed_step and start_step == cfg.total_steps:
+            recorder.persist("complete", checkpoint=predecessor, inference=sha256_file(last_infer) if last_infer else "")
     infer_sha = last_infer_sha or (
         sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
     )

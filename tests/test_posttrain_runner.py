@@ -16,6 +16,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
 from aro.train import posttrain_runner as posttrain_runner_mod
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
+from aro.train.posttrain_config import sft_execution_policy
 from aro.train.posttrain_losses import (
     LossTerms,
     PairLossConfig,
@@ -31,6 +32,7 @@ from aro.train.posttrain_runner import (
     OnlineRolloutMinibatch,
     ReferenceCacheHeader,
     ReferenceScoreCache,
+    SftContinuation,
     StageRunConfig,
     build_posttrain_optimizer,
     build_reference_score_cache,
@@ -41,7 +43,7 @@ from aro.train.posttrain_runner import (
     train_online,
     verify_reference_cache,
 )
-from aro.train.posttrain_state import resume_boundary
+from aro.train.posttrain_state import BoundarySnapshot, resume_boundary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -287,6 +289,53 @@ def test_resume_boundary_rejects_another_run_without_loading_it(tmp_path: Path) 
         resume(input_sha="wrong")
     torch.testing.assert_close([p.detach() for p in model.parameters()], before, rtol=0.0, atol=0.0)
     resume()
+
+
+def test_paid_resume_verifies_bytes_and_cursor_before_restoring_weights(tmp_path: Path) -> None:
+    directory = tmp_path / "first"
+    result = run_stage(
+        _tiny_model(41), StageRunConfig(stage="sft", total_steps=2, segment_end_step=1, peak_lr=0.002),
+        DistributedContext(), lambda _s, _r: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
+        attempt_dir=directory, runs_root=tmp_path,
+    )
+    assert result.last_boundary_path
+    path = Path(result.last_boundary_path)
+    pointer = directory / "latest_boundary.json"
+    sidecar = path.with_suffix(".meta.json")
+    key = sha256_file(pointer)
+    initial = _tiny_model(42)
+    before = [p.detach().clone() for p in initial.parameters()]
+    opt = build_posttrain_optimizer(initial, lr=0.002)
+
+    def restore(identity: str) -> None:
+        _ = resume_boundary(
+            path, initial, opt, dev=torch.device("cpu"), expected_stage="sft", expected_pointer_sha256=identity,
+        )
+
+    with pytest.raises(ValueError, match="pointer changed"):
+        restore("0" * 64)
+    raw = path.read_bytes()
+    _ = path.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="resume bytes"):
+        restore(key)
+    _ = path.write_bytes(raw)
+    record = _read_json(sidecar)
+    cast("dict[str, object]", record["snapshot"])["step"] = 2
+    _ = sidecar.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="checkpoint pair"):
+        restore(key)
+    original = pointer.read_bytes()
+    altered = {**_read_json(pointer), "snapshot": record["snapshot"]}
+    _ = pointer.write_text(json.dumps(altered))
+    with pytest.raises(ValueError, match="resume snapshot"):
+        restore(sha256_file(pointer))
+    torch.testing.assert_close([p.detach() for p in initial.parameters()], before, rtol=0.0, atol=0.0)
+    assert not opt.state
+    _ = pointer.write_bytes(original)
+    record["snapshot"] = _read_json(pointer)["snapshot"]
+    _ = sidecar.write_text(json.dumps(record))
+    restore(key)
+    assert opt.state
 
 
 def test_simpo_readout_matches_dense_values_loss_and_gradients() -> None:
@@ -1136,3 +1185,230 @@ def test_rl_resume_rejects_changed_recipe_before_collecting(tmp_path: Path) -> N
             DistributedContext(), collect, attempt_dir=tmp_path / "changed",
             resume_from=Path(first.last_boundary_path),
         )
+
+
+def test_sft_deadline_between_checks_saves_unsaved_progress(tmp_path: Path, clock: _FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline can expire after the step check but before the next batch."""
+    times = iter([0.0] * 6 + [1001.0])
+    monkeypatch.setattr(clock, "time", lambda: next(times))
+    res = run_stage(
+        _tiny_model(82),
+        StageRunConfig(
+            stage="sft", total_steps=4, peak_lr=1e-3, stop_deadline_unix=1000.0, checkpoint_interval_s=0.0, save_every=2
+        ),
+        DistributedContext(),
+        lambda _step, _rank: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
+        attempt_dir=tmp_path,
+    )
+    assert res.stopped_early_reason == "wall_clock_deadline_reached"
+    assert res.steps_completed == 3
+    snapshot = _saved_snapshot(res.last_boundary_path)
+    assert snapshot["data_cursor"] == snapshot["step"] == res.steps_completed
+    assert snapshot["scored_tokens"] == res.scored_tokens
+    assert snapshot["consumed_tokens"] == res.consumed_tokens
+
+
+@pytest.mark.parametrize("corrupt", ["weight", "exp_avg", "exp_avg_sq", "step"])
+def test_step_update_rejects_nonfinite_adamw_state(corrupt: str) -> None:
+    model = _tiny_model(61)
+    opt = build_posttrain_optimizer(model, lr=1e-2)
+
+    def inject(_opt: torch.optim.Optimizer, _args: object, _kwargs: object) -> None:
+        with torch.no_grad():
+            state = cast("dict[str, torch.Tensor]", opt.state[model.log_gamma])
+            target = model.log_gamma if corrupt == "weight" else state[corrupt]
+            _ = target.fill_(float("nan"))
+
+    _ = opt.register_step_post_hook(inject)
+    res = _update(model, opt, [0], lambda _: LossTerms(model.log_gamma * 2, torch.tensor(1.0), has_signal=True, metrics={}))
+    assert not res.stepped
+    assert res.skipped_reason == "nonfinite"
+    assert res.metrics["invalid_post_step"] == pytest.approx(1.0)
+
+
+def test_domain_counts_respect_shift_and_each_record_end() -> None:
+    from aro.train.posttrain_observability import DomainLoss, action_domains  # noqa: PLC0415
+
+    y = torch.tensor([[8, 11, 2, 0, 9, 2, 0, 7], [8, 12, 2, 0, 7, 7, 7, 7]])
+    mask = torch.tensor([[0, 1, 1, 0, 0, 1, 0, 0], [0, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.bool)
+    metadata: list[dict[str, object]] = [
+        {"domains": ["math", "code"], "record_scored_tokens": [2, 1], "scored_tokens": 3},
+        {"domains": ["chat"], "record_scored_tokens": [2], "scored_tokens": 2},
+    ]
+    labels = action_domains(y, mask, metadata)
+    assert torch.equal(labels, torch.tensor([2, 2, 1, 0, 0]))
+    meter = DomainLoss()
+    lp = -torch.arange(1, 6, dtype=torch.float32)
+    meter.add(lp[:3], labels[:3])
+    meter.add(lp[3:], labels[3:])
+    stats = meter.reduce(DistributedContext(), count=5, loss=3)
+    assert stats["math_tokens"] == 2
+    assert stats["math_nll_sum"] == 3
+    assert stats["code_tokens"] == 1
+    assert stats["code_nll_sum"] == 3
+    assert stats["chat_tokens"] == 2
+    assert stats["chat_nll_sum"] == 9
+    with pytest.raises(ValueError, match="labels"):
+        meter.add(lp, labels[1:])
+    meter.add(lp, labels)
+    with pytest.raises(ValueError, match="reconcile"):
+        _ = meter.reduce(DistributedContext(), count=5, loss=4)
+    with pytest.raises(ValueError, match="shape"):
+        _ = action_domains(y, mask, metadata[:1])
+    with pytest.raises(ValueError, match="record target"):
+        _ = action_domains(y, mask, [{**metadata[0], "record_scored_tokens": [1, 2]}, metadata[1]])
+    with pytest.raises(ValueError, match="window target"):
+        _ = action_domains(y, mask, [{**metadata[0], "scored_tokens": 4}, metadata[1]])
+    mask[(0, 3)] = True
+    with pytest.raises(ValueError, match="delimiter"):
+        _ = action_domains(y, mask, metadata)
+
+
+def test_sft_instrumented_resume_preserves_every_update(tmp_path: Path) -> None:  # noqa: PLR0914
+    from aro.train.posttrain_observability import quarter_steps  # noqa: PLC0415
+
+    assert quarter_steps(9) == (3, 5, 7, 9)
+    assert quarter_steps(2) == (1, 2)
+    cfg = StageRunConfig(stage="sft", total_steps=5, peak_lr=0.002, grad_clip=0.1)
+    domains = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2])
+    plain = _tiny_model()
+    batch = (_RL_IDS, _RL_TARGETS, _RL_MASK)
+    ref = run_stage(plain, cfg, DistributedContext(), lambda _s, _r: [batch], attempt_dir=tmp_path / "plain")
+    tracked = replace(cfg, track_sft=True)
+    model = _tiny_model()
+    setup = run_stage(
+        model, replace(tracked, segment_end_step=3), DistributedContext(), lambda _s, _r: [(*batch, domains)],
+        attempt_dir=tmp_path / "first",
+    )
+    assert setup.last_boundary_path
+    resume = Path(setup.last_boundary_path)
+    restored = _tiny_model(17)
+    end = run_stage(
+        restored, tracked, DistributedContext(), lambda _s, _r: [(*batch, domains)],
+        attempt_dir=tmp_path / "last", resume_from=resume,
+    )
+    assert setup.losses + end.losses == ref.losses
+    assert end.scored_tokens == ref.scored_tokens
+    for x, y in zip(restored.parameters(), plain.parameters(), strict=True):
+        assert torch.equal(x, y)
+    log = _read_json(tmp_path / "last" / "telemetry.json")
+    assert log["status"] == "complete"
+    assert log["predecessor"] == sha256_file(resume)
+    assert log["inference_sha256"] == end.final_infer_sha256
+    assert log["quarter_steps"] == [2, 3, 4, 5]
+    assert log["sampled_updates"] == [4, 5]
+    sums = cast("dict[str, float]", log["cumulative"])
+    assert sums["steps"] == 5
+    assert sums["positions"] == 50
+    assert sums["tokens"] == 40
+    assert sums["code_tokens"] == 15
+    assert sums["math_tokens"] == 15
+    assert sums["chat_tokens"] == 10
+    assert sums["survival_embedding"] == pytest.approx(1.0)
+    assert 0.99 < sums["survival_decay"] < 1.0
+    assert sum(sums[f"{d}_nll_sum"] for d in ("chat", "code", "math")) == pytest.approx(sum(ref.losses) * 8)
+    entries = [cast("dict[str, object]", json.loads(line)) for line in (tmp_path / "last" / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
+    metrics = cast("dict[str, float]", entries[-1]["metrics"])
+    for name in ("embedding", "backbone_attn", "backbone_ffn", "readout"):
+        assert metrics[f"{name}_grad_post"] == pytest.approx(metrics[f"{name}_grad_pre"] * metrics["clip_coefficient"])
+        assert metrics[f"{name}_delta_norm"] > 0.0
+    assert metrics["backbone_ffn_decay_norm"] > 0.0
+    with pytest.raises(ValueError, match="assets differ"):
+        _ = run_stage(
+            model, replace(tracked, tokenizer_sha256="other"), DistributedContext(), lambda _s, _r: [],
+            attempt_dir=tmp_path / "different", resume_from=resume,
+        )
+
+
+def test_empty_production_update_keeps_committed_cursor(tmp_path: Path) -> None:
+    cfg = StageRunConfig(stage="sft", total_steps=1, peak_lr=0.002, track_sft=True)
+    empty = (_RL_IDS, _RL_TARGETS, torch.zeros_like(_RL_MASK), torch.empty(0, dtype=torch.long))
+    res = run_stage(_tiny_model(), cfg, DistributedContext(), lambda _s, _r: [empty], attempt_dir=tmp_path)
+    assert res.steps_completed == 0
+    assert res.stopped_early_reason == "empty_sft_update"
+    assert _read_json(tmp_path / "telemetry.json")["status"] == "empty_sft_update"
+    assert not (tmp_path / "latest_boundary.json").exists()
+
+
+def test_sft_probe_series_follows_boundary_chain(tmp_path: Path) -> None:  # noqa: PLR0914
+    from aro.train.posttrain_observability import validate_sft_boundary  # noqa: PLC0415
+    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
+
+    panel = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9, 5, 7, 8, 9, 12), (1, 1, 1, 2, 3, 2, 1, 3), (1, 4, 7))
+    base = StageRunConfig(stage="sft", total_steps=5, peak_lr=0.002, tokenizer_sha256="tok")
+    batch = (_RL_IDS, _RL_TARGETS, _RL_MASK)
+    domains = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2])
+    expected = _tiny_model()
+    expected.cfg = replace(expected.cfg, readout_gap_version=2)
+    ref = run_stage(expected, base, DistributedContext(), lambda _s, _r: [batch], attempt_dir=tmp_path / "plain")
+    cfg = replace(base, track_sft=True, execution_policy="test")
+    directory = tmp_path / "instrumented"
+
+    def segment(model: AROLanguageModel, plan: StageRunConfig, source: Path | None = None) -> StageRunResult:
+        model.cfg = replace(model.cfg, readout_gap_version=2)
+        return run_stage(
+            model, plan, DistributedContext(), lambda _s, _r: [(*batch, domains)],
+            attempt_dir=directory, resume_from=source, probe_panel=panel,
+        )
+
+    first = segment(_tiny_model(), replace(cfg, segment_end_step=3))
+    assert first.last_boundary_path
+    resume = Path(first.last_boundary_path)
+    log1 = validate_sft_boundary(resume)
+    with pytest.raises(ValueError, match="completed schedule"):
+        _ = validate_sft_boundary(resume, final=True)
+    with pytest.raises(ValueError, match="resume execution"):
+        _ = segment(_tiny_model(), replace(cfg, execution_policy="changed"), resume)
+    assert _read_json(directory / "telemetry.json")["status"] == "failed"
+    restored = _tiny_model()
+    end = segment(restored, cfg, resume)
+    assert first.losses + end.losses == ref.losses
+    for x, y in zip(restored.parameters(), expected.parameters(), strict=True):
+        assert torch.equal(x, y)
+    assert end.last_boundary_path
+    boundary = Path(end.last_boundary_path)
+    log2 = validate_sft_boundary(boundary, final=True)
+    assert len(list(directory.glob("segment_*.json"))) == 3
+    assert log2["predecessor"] == log1["resume_sha256"]
+    assert log2["segment_id"] != log1["segment_id"]
+    assert [r["step"] for r in cast("list[dict[str, object]]", log1["probe_reports"])] == [0, 1, 2, 3]
+    assert [r["step"] for r in cast("list[dict[str, object]]", log2["probe_reports"])] == [3, 4, 5]
+    path = directory / "probes" / str(log2["segment_id"]) / "probe_000005.json"
+    _ = path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="report hash"):
+        _ = validate_sft_boundary(boundary, final=True)
+    with resume.open("ab") as fh:
+        _ = fh.write(b"modified")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _ = validate_sft_boundary(resume)
+
+
+def test_sft_continuation_only_accepts_pinned_source(tmp_path: Path) -> None:
+    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
+
+    panel = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9), (1, 1, 1), (1, 4, 7))
+    change = SftContinuation("a" * 64, "b" * 64, 3120, 80_384_029)
+    cfg = StageRunConfig(
+        stage="sft", total_steps=4260, peak_lr=3e-5, track_sft=True, execution_policy=sft_execution_policy("off"),
+        lineage_sha256="c" * 64, resume_pointer_sha256=change.pointer_sha256, continuation=change,
+    )
+    path = tmp_path / "resume_step_003120.pt"
+    change.check_source(cfg, path, panel)
+    with pytest.raises(ValueError, match="verified optimizer"):
+        change.check_source(cfg, None, panel)
+    with pytest.raises(ValueError, match="pointer mismatch"):
+        change.check_source(replace(cfg, resume_pointer_sha256="d" * 64), path, panel)
+    with pytest.raises(ValueError, match="distinct source"):
+        change.check_source(replace(cfg, lineage_sha256=change.lineage_sha256), path, panel)
+    source = BoundarySnapshot(
+        stage="sft", step=3120, policy_version=3120, data_cursor=3120, consumed_tokens=204_472_320,
+        scored_tokens=80_384_029, spend_usd=0.0, parent_sha256="parent", input_sha256="input",
+        lineage_sha256=change.lineage_sha256, sft_execution="reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2",
+    )
+    change.check_cursor(source)
+    for wrong in (
+        replace(source, step=3121), replace(source, consumed_tokens=0),
+        replace(source, scored_tokens=80_384_030), replace(source, sft_execution=cfg.execution_policy),
+    ):
+        with pytest.raises(ValueError, match="Mismatched source"):
+            change.check_cursor(wrong)

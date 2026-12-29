@@ -228,6 +228,24 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - V7 exposed nondeterministic admission from randomness and unordered inputs. Matching totals also hid substitutions. Compare ordered tokens, masks and schedules across independent builds. Policy v10 reproduced 100,676,324 scored positions over 4,093 scheduled updates. Its independent property checks passed on 503,119 rows.
 - Published V7 stopped before calibration. A random sample found 41 failures and one uncertain case in 250 demonstrations, plus six targeted failures. Policy v11 excluded all 47 known failures and retained the 220 passes in replay. No training gain was established. The original audits and replay commands are in Git at `ca19f9e`.
 
+## CD2 SFT v9 inventory and admissions (2026-12-27)
+
+- The [source inventory and first preview](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md) cap the proposed larger comparison at 23,068,672 scored tokens. Natural dialogue supply is binding. Keep the shorter 16,777,216-token recipe and hold both for review.
+- Two independent uncached passes on 107,667 transformed Python candidates agreed on all 107,362 resolved outcomes. Exclude 305 resource or unstable cases, including three differing outcomes. Preserve the v5 parent. No training, evaluation or scaling result follows from this check.
+- **Reject v9 preview 1.** Among 1,300 blind draws, 201 failed and 20 remain uncertain. The weighted estimates of 12.98–13.70% of rows and 14.63–16.01% of scored tokens exceed both limits. Python failed 31 of 100 despite executable checks. Replace ungrounded local updates, remove overlapping greetings, and require individual admission for Python and natural chat before a fresh sample. The [audit](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md) records the separate 44 targeted cases and sampling uncertainty.
+- Replaying the historical v8 manifest through the new loss attribution code counted 100,700,867 shifted targets across 131,872 complete windows and four simulated ranks. The 21 trailing windows stay outside the schedule. This is an offline accounting control.
+
+- The [natural dialogue census](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#natural-dialogue-after-individual-review) covered 12,041 conversations including the remaining WildChat rows in the pinned Tülu split. After exclusion, 7,708 supplied 1,703,851 scored tokens, including 150,163 in multi-turn exchanges. Keep only the 16,777,216-token arm in contention. Check actual packed exposure and blind sample quality before approval.
+
+- [Input reconciliation](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md#reconciliation-before-selection) reproduced 169,622 rendered review candidates and 105,196 records shared with preview 1. Preserve distinct source identifiers for judging 523 requests shared across rewrites and summaries, then deduplicate before training. The 10,366 future records and negative controls leave 1,701,791 dialogue tokens pending final exclusions. This is a feasibility check only.
+
+## CD2 SFT v9 readout qualification (2026-12-27, CPU)
+
+- The [frozen probe](../../configs/posttrain/SFT_V9_QUALIFICATION.md) failed the strict five-transform gate on the unmodified CD2 parent at 1.680e-4. Removing the analytically common squared norm before gap subtraction brought the maximum to 7.033e-6 in FP32. QR widening alone did not fix it.
+- On 192 positions, maximum probability error against FP64 fell from 2.099e-4 to 3.481e-6 on CD2 and from 2.001e-4 to 3.211e-6 on v5. Keep readout version 2 in matched campaign controls and preserve historical checkpoints. The pre-existing large final displacement warning remains. No training or GPU qualification follows from this result.
+
+- [Retention accounting](../../configs/posttrain/SFT_V9_QUALIFICATION.md#matched-retention-inputs) reproduced exact target counts and bytes on the B01 raw, long, LAMBADA and WikiText-103 panels. The per-document receipt replay used artificial losses only. No locked predictions or SFT updates were made.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)
@@ -283,9 +301,227 @@ Canonical, compact record of every validated architectural/training gain, deferr
 | `GPT-L` (`46.21M`, P3 fixed-LR `0.001`*) | DEV 2M / disjoint_128 | 3.7863 | 3.5007 | 33.14 | 1.4285 | 0.3875 | 85.16 *(collapses)* | `70,379` |
 | **ARO-WF P3 M-Width 12L (`21.84M`)** | DEV 2M / Step 2 DEV | 3.5911 | 3.4601 | 31.82 | 1.4119 | 0.1776 | 27.44 / 28.40 | `34,551` |
 
+## CD2 SFT v9 evaluation rehearsal (2026-12-27, CPU)
+
+- The [transfer protocol](../../configs/posttrain/SFT_V9_TRANSFER.md) replayed the B01 prefixes and 1,952 target and foil paths on 1,856 draft prompts. A recorded-response fixture passed the entire generation and transcript round trip for 1,760 greedy comparison and intervention paths and 480 separate readiness paths in 85 batches. The fixture supplied its own test and likelihood verdicts. These counts measure protocol coverage only.
+- Keep release review pending. The draft has no candidate outputs. The worker now records distinct attempt IDs, binds production resumes to settled attempts and rejects calibration checkpoints as ancestors. Targeted tests rejected substituted histories, invalid stops, mismatched sandbox votes, duplicate dispatches, modified settlements and changed training lineage.
+
+## CD2 SFT v9 screening and recovery (2026-12-27 to 2026-12-28)
+
+The [preview audits](../../configs/posttrain/SFT_V9_CORPUS_AUDIT.md) found that
+71 of 74 random failures had survived the previous preview without a formal
+decision. Both [reviewer calibration attempts](../../configs/posttrain/SFT_V9_DIAGNOSIS.md)
+failed. The independent diagnosis covered 1,000 approvals and 63,738 generated
+demonstrations. The 1,954 original wire exclusions and 350 diagnostic holds
+remained in force. The [recovery snapshots](../../configs/posttrain/sft_v9/README.md)
+preserve the reviewed inputs. Replay matched all 177,418 preview records.
+The inventory of 20,264 single-turn candidates was unreviewed supply.
+
+## CD2 SFT v9 private comparison, preview audit (2026-12-28 UTC)
+
+- The [private decision](../../configs/posttrain/SFT_V9_TRIAL.md) permits one two-pass comparison with v5 using the original gross limits. The stricter release evidence remains insufficient. Keep both failed reviewer qualifications, all 2,304 prior holds and the future data reservations.
+- In the 1,300-row stratified preview, 104 examples failed and 24 were uncertain. The weighted estimates ranged from 4.95% to 6.01% of rows and 5.47% to 7.59% of scored tokens, depending on how uncertainty is counted. A separate 32 targeted examples were reviewed. Two independent Sol medium votes per item and 77 Astra medium dispute checks preceded adjudication. Retire every adverse vote, even after a favorable ruling.
+- The sample contained zero adverse decisions in 320 generated examples, two uncertain in 100 imported math examples and eight failures plus two uncertain in 100 imported Python examples. A further 100 Python examples had seven failures plus three uncertain. Both the original and combined Python readings are at the 10% ceiling. Keep the original sample denominator. Withdraw related examples involving unbounded integer roots, case comparison and recursion, and admit no new Python reserve examples.
+- The revised preview excluded 1,525 rows and used 1,360 previously screened replacements with two additional independent passes each. All 63,738 generated examples passed template checks. Of 177,112 total examples, the first packing scheduled 16,784,704 scored positions in 790 complete updates. This stage measures the inputs only. No model comparison or promotion. Modal CPU spend stays at $1.384169.
+
+## CD2 SFT v9 private comparison, packed audit (2026-12-28 UTC)
+
+- The packed draw covered 1,300 scheduled records plus 28 separate diagnostics. Two Sol medium readers per record and an independent Astra medium check of all 90 disagreements preceded adjudication. The random sample had 118 failures and 26 uncertain decisions. The weighted ranges are 5.13–6.36% by row and 6.17–8.07% by scored position. The conservative 95% row interval extends to 11.45%. Only the private point-estimate test passed. Both 1,300-row samples reproduce from their specified seeds.
+- Counting uncertainty, the sample had 0/320 generated, 8/100 imported Python, 6/100 imported math and 34/100 WildChat defects. The dialogue risk remains substantial. Retire all 196 wires with any adverse vote, including favorable adjudications. An independent double read of all 289 rows outside the first schedule held back 18 more. Three generated holds require 25 additional withdrawals to rebuild a strict subset of the tested templates.
+- Also exclude 201 possible relatives of missed recursive depth and character-by-character lowercasing errors, including three already held. This leaves 25,778 scored positions of headroom above one pass using previously screened replacements. Recheck the packing, exact exposures and charged changes before admission. No training or promotion.
+
+## CD2 SFT v9 private comparison, corrected inputs (2026-12-28 UTC)
+
+- The first rebuild stopped before packing. With the broad Python filter the code share was below 29%. The filter also matched explicit size limits and calls on entire words. Two new blind Sol medium reviews of each of these 78 potential false positives agreed to pass 70, worth 7,620 tokens. Keep the other eight on hold, including a ballot later reported as a transcription error. Preserve all 196 packed and 18 tail holds. No new Python reserve rows.
+- The builder also charged absent optional packing headroom as a required domain allocation. For scored requests, check the mandatory total, actual mixture and independent source budgets. The one-point tolerance, complete update requirement and scheduled mixture test are unchanged. Preserve the failed first build and both builder hashes. The final preview has 4,872,282 code tokens out of 16,798,972 (29.003%). Actual scheduled shares remain to be checked separately.
+- All 177,100 token and mask identities matched the preview. The independent template census checked all 63,710 generated rows. All 1,715 replacements relative to the initial preview had two positive votes, no prior negative match or held-out identity and no property failure. Recovery coordinates cover all 113,390 imported rows from 13 sources. This remains a private experiment.
+
+## CD2 SFT v9 private comparison, final schedule (2026-12-28 UTC)
+
+- The [trial results](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md) record schedule `02e45223` and manifest `2eaee7c0`. Two builds matched on all substantive contents. Rebuilding the 17 inputs from a clean Git export with the original source files matched byte for byte. Preserve the source mirror and the [recovery instructions](../../configs/posttrain/sft_v9/README.md).
+- One pass schedules 176,870 examples, 188,185 actions and 16,777,414 scored tokens. A global batch permutation repeats them once. The two passes cover 1,580 steps and 33,554,828 scored tokens. Code is 29.004% and natural dialogue is 9.790%, including 161,633 scored positions in 691 multi-user-turn conversations per pass. No scheduled wires matched the prior exclusion list or held-out examples. Shared spans include common code helpers and tool schemas.
+- Against the original packed draw, 574 examples dropped out and 621 entered the prefix. Charging all entrants and giving no credit for drops yields 6.71% by row and 8.47% by scored token. Charging the cumulative preview changes yields 6.98% and 8.95%. Both pass only the private point-estimate rule. Keep the high WildChat error rate, failed reviewer challenge and interval uncertainty visible. Independent review and GPU measurements remain open. Campaign cost is still $1.384169.
+
+## CD2 SFT v9 matched checkpoint controls (2026-12-28 UTC)
+
+- The worker's lineage and release reader accepted cooled CD2, v4 and v5 against the final trial build on CPU. Each has 717,923,913 FP32 parameters and the same B01 corpus and tokenizer identities. The historical file named `sft04` failed the digest check before loading. The actual configured v4 control at step 2,791 was retrieved from `aro-runs` and matched `9232c813`.
+- [Numerical controls](../../configs/posttrain/SFT_V9_QUALIFICATION.md) on v4 reproduced the improvement from canceling the common offset. Maximum probability error against FP64 fell from 1.354e-4 to 3.601e-6. Five-transform maximum and incremental errors were both 3.695e-6 with no incremental top-choice changes. This diagnostic adds no score to model selection. No new Modal worker charge.
+
+## CD2 SFT v9 independent review (2026-12-28 UTC)
+
+- A fresh context-free Sol medium reviewer used the shared SFT review skill at `c42662f` and approved one private comparison, conditional on measured calibration and budget and evaluation checks. Scope covers release `a7444ec0`, runtime `0fccaf96` and controller `02c7c805`. No publication authority.
+- Independent checks reproduced both draws, all 2,600 sampled and 60 targeted decisions, replacement charges and all 177,100 wires. Four serving traces matched, including observations and final turns. The 154 local fixture passes were supplemented by the two distributed cases verified in the complete Bazel test record. No blockers remain on this revision. The next steps require real hardware qualification.
+
+## CD2 SFT v9 private volume verification (2026-12-28 UTC)
+
+- Approval `5accd8fe` passed host validation. The 27-file private build under `aro-runs/posttrain/data/pt_cd2_v9_trial_01` includes the review evidence and transfer protocol. [Trial publication](https://modal.com/apps/avatraxiom/main/ap-Km2p7yYqbtUljDgQ6ZINZ3) reproduced the release from the volume and verified CD2, v4, v5, B01 and both sets of public suites on CPU. Attempt `trial-publish01` returned in 55.36 seconds. Settlement verified an empty container list and charged $0.002610, bringing total campaign accounting to $1.386779. This step made no weight updates.
+
+## CD2 SFT v9 first inference calibration (2026-12-28 UTC)
+
+- [Trial inference calibration](https://modal.com/apps/avatraxiom/main/ap-2ahJZp9VQR8UORfC5Xknxy) passed on one 80 GB H100 in strict FP32. Maximum incremental error was 5.007e-6 with zero top-choice changes. Chain, short and sampled rates were 1,209, 1,141 and 1,117 positions/s at batch 32. Warm verifiers averaged 0.981 seconds. The worker exited, teardown returned an empty list, and the $0.224993 charge brought the campaign to $1.611772.
+- The independent pricing replay stopped SFT before the optimizer trial. The full $18.596427 assessment forecast requires $26.231044 with reserves against a $15 phase limit. Generation takes 11,030 of almost 14,183 forecast H100 seconds. Prioritize exact inference speed and preserve all evaluation workloads. No v9 weights exist.
+
+## CD2 decode diagnosis, replay (2026-12-28 UTC)
+
+- The [fixed-input diagnostic](https://modal.com/apps/avatraxiom/main/ap-ULZ128Xhn8h60hB3fc1SGR) used the cooled parent, strict FP32, a development probe and two forced EOD resets. At 32 rows and capacities 1,358 and 846, the compiled layer path rose from 1,110 and 1,129 to 2,386 and 2,785 positions/s under CUDA graph replay. Direct and captured calls at each shape agreed on all tested probabilities and top choices. Eager layers under capture were slower. Across capacities rounding differences reached 3.81e-6, with zero changed top choices. Avoid changing capacity within a trajectory.
+- Separate diagnostic receipts are ineligible for admission. No SFT performed. Empty container list and a $0.109513 charge bring campaign accounting to $1.721285. The first reviewed runtime is preserved at revision `3c8ec848ac0c`.
+
+## CD2 decode diagnosis, batch size (2026-12-28 UTC)
+
+- The [second fixed-input diagnostic](https://modal.com/apps/avatraxiom/main/ap-DqcxRupQNOZgMwhmIps0ns) compared 32, 64 and 96 rows at the same 334-token prefix. At capacity 1,358, captured rates were 2,420, 3,385 and 3,459 positions/s. The 96-row batch used 51.1 GiB for a 2.2% gain over 64 rows at 35.3 GiB. At 64 rows, capacity 846 reached 4,201 positions/s and 2,048 used 49.3 GiB. This is a fixed-prefix measurement, excluding prefill and sampling.
+- Compiled and captured steps at the same shape matched exactly on all recorded probabilities and choices. Across batch shapes and capacities the largest sampled probability difference was 6.68e-6 with zero changed top choices. Select 64 rows for full calibration, subject to renewed review and verification. Empty container list and a $0.121028 charge bring campaign accounting to $1.842313. No training or model scoring.
+
+## CD2 integrated decoder checks (2026-12-28 UTC)
+
+- [Development probe](https://modal.com/apps/avatraxiom/main/ap-dMqKjnFCEGXEHMo14dXAX0) with the revised worker `01a92b4f` matched direct compiled actions, log probabilities and stops on full and partial 64- and 17-row batches, both greedy and seeded. Greedy path checks exercised four replays per shape. Maximum errors against eager and full prefix were 2.861e-6 and 1.252e-6, with zero changed top choices.
+- At capacity 2,048, a 1,024-token prefix exercised six graph replays with forced inputs. A separate greedy comparison with a 2,032-token prefix matched exactly. It allocated 71.16 GiB and reserved 78.01 GiB on the 80 GB H100. That is a tight memory case. Both measurements used the cooled parent. Neither qualifies the paid evaluation. The container list was empty and $0.109658 brought campaign accounting to $1.951971.
+- Repeated CPU controls on CD2, v4 and v5 reproduced the earlier numerical results with the current files. All 255 repository tests and 188 coverage targets passed. An independent Sol medium protocol review reconciled all 864 input judgments, 1,952 reference and foil paths, 1,760 transfer and intervention paths and 480 readiness paths. Approved digest `105ed6fe` is conditional on formal calibration and per-checkpoint verification. The task roster is unchanged.
+
+## CD2 SFT v9 revised evaluation review (2026-12-28 UTC)
+
+- A fresh context-free Sol medium reviewer used the shared SFT review skill at `e3ef938`. The reviewer reconstructed the sampled identities and raw decisions, all replacement approvals, 4,409 exclusions, the 41,244 imported Python program hashes, every scheduled wire, the two-pass order and transfer scoring controls. All 110 selected tests passed.
+- Approval `bd416680` covers one private trial on unchanged release `a7444ec0`, revised runtime `01a92b4f` and controller `2e194cdb`. The source snapshot is at revision `597ec7ca89e9`. Preview Python remains at its limit. Preserve the risks in [the results](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md). The review requires fresh measured calibration before training and retains all evaluation and cost gates.
+
+## CD2 second private volume verification (2026-12-28 UTC)
+
+- The [CPU verification](https://modal.com/apps/avatraxiom/main/ap-eOtBQdiGvhrzrgTuOKftTA) checked all 27 files at the new approval-specific path and revalidated controls on the volume in 38.84 seconds. Attempt `trial-publish02` left no containers. The $0.001884 charge brings settled accounting to $1.953855. The first approval and its measurements remain separate.
+
+## CD2 measured evaluation fits the private comparison (2026-12-28 UTC)
+
+- [Trial evaluation calibration 2](https://modal.com/apps/avatraxiom/main/ap-PZcMoWIcmttXeTZzAiqRgL) passed at 64 rows on one 80 GB H100 in strict FP32. It exercised four exact replays, with maximum incremental error 6.884e-6 and zero changed top choices. Chain, single and sampled rates reached 3,094, 3,531 and 2,596 positions/s, including prefill, sampling and transfer. Warm sandbox calls averaged 1.145 seconds. The same development panel matched the earlier measurement.
+- Pricing the complete workload yields $10.357152 before reserves and $14.988200 across all pending dispatches including reserves. This meets the $15 limit with $0.0118 to spare above the reserves. The optimizer calibration is eligible. Attempt `trial-evalcal02` charged $0.222271, bringing the total to $2.176126. No containers remained.
+
+## CD2 four-rank SFT qualification (2026-12-28 UTC)
+
+- [Optimizer trial](https://modal.com/apps/avatraxiom/main/ap-lGmeWF3lcO3l6ICh9hhXaY) passed on four H100s in strict FP32. All ranks matched direct and captured gradients on consecutive masks. Across ranks the maximum action probability and log probability errors were 1.1504e-5 and 3.9459e-5. Relative gradient error was 4.635e-5 and relative update error 0.001325. The monitored step and reload checks matched exactly. Peak allocation and reservation reached 25.70 and 42.88 GiB.
+- Four disposable steps covered 83,987 scored tokens as predicted and 262,144 positions, with no clipping. Initial and final probe errors were 7.212e-6 and 6.676e-6. The inherited final displacement warning stayed near 7.16. Warm throughput was 4,273.49 positions/GPU/s. Attempt `trial-sftcal01` includes the allocation wait in a conservative $1.618024 charge, giving $3.794150 total. Teardown showed no containers.
+- Calibration `846057da` qualifies the 1,580-step schedule. Production forecast $32.165762 and training reservation $38.945167 give $57.727517 including earlier charges and the entire $14.988200 evaluation reserve. No calibration weight is eligible for reuse.
+
+## CD2 preemption and verified continuation (2026-12-28 UTC)
+
+- [First production worker](https://modal.com/apps/avatraxiom/main/ap-ZaOWpxDHEOO5IG1v2icbMn) committed step 395 of 1,580, with 8,374,300 scored positions. Its first four steps matched qualification exactly on the measured optimizer and loss fields. All eight intervals reconciled. Sim(N) maximum error at 395 was 1.836e-5. No gradients clipped. The initial final-layer displacement warning persisted.
+- Modal preempted the worker after update 464. The platform attempted to restart the same request despite application retries being disabled. The claim check refused the duplicate. Two independent streams of both saved files matched resume digest `98ac73d0` and inference digest `d1ae1139`. The 69 later updates, covering 1,459,911 scored tokens, are diagnostic only.
+- Modal reported $9.66255542 for one failed call on two containers. A one-time reconciliation of the pending reservation charged $10.515584, including the entire app lifetime, the replacement interval again, rounding, dispatch and CPU margins. The durable receipt `d2d4b825` preserves the original $38.945167 fallback. No containers remained. Total charges are $14.309734.
+- Separate context-free Sol medium reviews checked the SFT continuation and the accounting independently. Both approved conditional on durable recovery and spending checks. The signed controller accepted the verified step-395 pointer with a $29.473759 continuation and $14.988200 assessment reserve. This puts training at most at $39.989343 and the overall plan at $58.771693. Preserve the reviewed recipe and require a fresh replay check.
+
+## CD2 preemption replay (2026-12-28 UTC)
+
+- [Continuation](https://modal.com/apps/avatraxiom/main/ap-6OmeszIW9CqFTUrsZ8bKGw) restored step 395. All 69 replayed steps matched the discarded tail on every reported field except segment ID and timings. Their common digest is `e0e99c63`. Count these steps once in the trajectory. Both attempts consume budget.
+- The reloaded model matched both context reports and cumulative geometry exactly. Sim(N) rotation and joint errors varied within tolerance. Local CPU settings can change the seeded rotation matrix while leaving the reflection and shift untouched. The worker did not save the transform bytes, so the specific cause remains open. See [the replay](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md#replay-of-the-interrupted-updates).
+
+## CD2 first pass complete (2026-12-28 UTC)
+
+- Verified step 790, inference digest `885d1ea6` and resume digest `eb3be106`. The ledger of committed updates reconciles to 51,773,440 positions and 16,777,414 scored tokens exactly once. First-pass training NLL was 0.559374 with zero clipped steps. The Sim(N) maximum was 9.358e-6. The displacement warning persisted. This checkpoint precedes cooldown and is diagnostic only.
+- The first six reordered batches reproduced their expected scored counts by domain. Complete the fixed second pass before assessing transfer. No held-out scores have entered training.
+
+## CD2 v9 production SFT completed (2026-12-28 UTC)
+
+- The [continuation](https://modal.com/apps/avatraxiom/main/ap-6OmeszIW9CqFTUrsZ8bKGw) completed at step 1,580 with 33,554,828 scored tokens and 103,546,880 packed positions. Inference SHA-256 `2483b57da558a816e6e27fefb03db159d70379c3c51201ae23adb36fabf1bba8`. All four checkpoint metadata pairs, probes, 33 training intervals, 38 sampled diagnostics and individual step logs reconciled. No skipped or clipped steps. Peak pre-clip norm 0.79256. Final LR 3e-6.
+- Per-token training NLL fell from 0.559374 to 0.429157. All 790 matched batches improved. The final Sim(N) error was 7.838e-6. The inherited final-layer displacement warning persisted at 7.800. These training measurements do not establish generalization.
+- The continuation charged $25.105523, giving $35.621107 total SFT and $39.415257 across the campaign. The container list was empty. The measured reserve covers all remaining assessments. Only the last checkpoint is eligible to challenge v5 on development.
+
+## CD2 SFT finished with v5 retained (2026-12-28 UTC)
+
+- [Matched development evaluation](https://modal.com/apps/avatraxiom/main/ap-SAB125kez47ckVIhAxF5Z4) scored 1,152 cases per model. The final v9 core score was 58.16% versus 89.32% for v5, 9.03% for v4 and 0% for the cooled parent. The paired v9 minus v5 difference was −31.16 percentage points, with a 95% interval of −36.54 to −25.99. v9 lost 60 net tool cases, 26 answerable grounding cases and 25 math cases against v5. Both models completed 128 valid tool chains. v9 failed 62 final JSON checks.
+- The sole formal development failure was 115/128 narrow chat passes below 95%. Among those passes, 102 repeated one bullet. The [results and diagnostic](../../configs/posttrain/SFT_V9_TRIAL_RESULTS.md#development-decision) preserve the original scores. No selection, transfer, locked panel, public confirmation, preference training or RL followed. Keep configured v5 `f448f966` as the research parent. Neither this comparison nor earlier v5 results qualify a public release.
+- Four checkpoint probes each passed four exact decoder replays. The roster, 40 retention cells, 512 raw windows, long-context checks and promotion decision reproduced locally. Attempt `trial-dev01` settled at $1.664334. Total campaign charges are $41.079591 and teardown was empty. No further SFT work is pending.
+
+## CD2 v10 full-scale SFT corpus frozen (2026-12-28 UTC)
+
+- The [v10 plan and blind comparison](../../configs/posttrain/SFT_V10.md) reopen SFT at the requested full scale after the v9 result. Sixteen Sol readers flagged 36/256 v10 proposals and 85/256 v5 examples drawn by scored token. Uniform-row flags were 6/64 and 19/64. Controls recovered 31/32 observed defects and accepted 29/32 passes. These are pre-cut judgments. Python edge cases, reduced language coverage and the larger generated share remain risks.
+- The final selection removes six independently identified rows from the first reviewed pack with no additions or changed examples. Manifest `459dd8b6` has 1,128,534 conversations, 109,730,015 scored tokens and 279,183,360 packed positions in 4,260 updates. All 136,320 windows reconciled to the selection, masks and schedule. The expanded holdout check found zero exclusions and recovered 30 historical controls.
+- The first launch plan missed the 1,800-second segment rule. The revised controller uses restartable calls, 120-step checkpoints and a 540-second timer. Its budget covers 20% overhead on future work. The next gates are final independent review, private volume verification and four disposable numerical qualification updates. Only the final cooled v10 model challenges v5 on the frozen development panel.
+
+## CD2 v10 private data verified (2026-12-28 UTC)
+
+- Two independent Sol reviews checked the corrected plan `a8497456`, the six exclusions, training and evaluation runtime identities, restart checks and spending limits. Both cleared CPU publication and disposable qualification. All 29 local fixture tests passed. Revision `9457a7511abf` preserves the exact launch code, plan and aggregate evidence.
+- [Private CPU verification](https://modal.com/apps/avatraxiom/main/ap-P5IQiyFtgAjQIhietKERTu) reconciled all eight files, parent, tokenizer and probe in `aro-runs`. Publication digest `a17fb382`. The first teardown check raced container shutdown. A second settlement found no containers and charged $0.032860 against the controller budget. No optimizer changes occurred in this step.
+
+## CD2 v10 GPU qualification passed (2026-12-28 UTC)
+
+- A clean export of the recovery branch and an independent download of the private release reproduced all eight input hashes and exact mask counts for every update.
+- [Disposable calibration](https://modal.com/apps/avatraxiom/main/ap-OqVwUnT3YghY759WMgQGvT) consumed 262,144 positions and 96,478 targets over four updates. All four H100 ranks passed strict FP32 checks, graph replay, diagnostic equivalence and optimizer reload. The maximum Sim(N) error was 8.494e-6. No clipping or skipped updates. Peak reserved GPU memory was 41.59 GiB. The inherited final-layer displacement warning persisted.
+- Qualification `8eccc447` measured 3.813–3.874 seconds per warm update, 109.58 seconds of startup, 32.03 seconds per checkpoint, 3.76 seconds for warm reload and 7.67 seconds for checkpoint readback. Teardown was empty. The controller charged $1.402553. The first production quote projects $107.857961 including prior charges and reserves $132.307357 with headroom. It prices 15 calls. The [first production dispatch](https://modal.com/apps/avatraxiom/main/ap-zbuTDECYoG6fCtpRghM6i4) starts fresh and must reproduce the qualifying updates.
+
+## CD2 v10 production and first restore (2026-12-28 UTC)
+
+- The [first segment](https://modal.com/apps/avatraxiom/main/ap-zbuTDECYoG6fCtpRghM6i4) reproduced the four qualification updates and committed steps 1–303. Its 7,745,318 scored tokens matched the pack. All updates ran, zero clips, maximum gradient norm 0.952 and maximum Sim(N) error 8.062e-6. The only probe warning was final displacement, present at step 0.
+- The first teardown read again preceded shutdown. A fresh read found zero containers and verified the checkpoint pair, with no replay needed. The controller charged $7.172433 for the segment, $8.607846 cumulatively with publication and calibration. The [next segment](https://modal.com/apps/avatraxiom/main/ap-f7Yet7KzQa5gY2d7sk2QKa) resumes from optimizer state `05b7f70b`. The same controller reconciles each subsequent teardown before resuming.
+
+### CD2 v10 production milestones
+
+Each row uses the committed step and its fixed probe. Every restart through the first quarter preserved the global optimizer clock and exact supervision schedule. Evaluate only the cooled endpoint.
+
+| Step | Scored tokens | Packed positions | LR | Sim(N) error | Modal segment |
+|---:|---:|---:|---:|---:|---|
+| 1,065 | 27,378,231 | 69,795,840 | 3e-5 | 8.762e-6 | [04](https://modal.com/apps/avatraxiom/main/ap-Wy1EByEIhhieH94NWBKEoF) |
+| 2,130 | 54,921,760 | 139,591,680 | 3e-5 | 1.335e-5 | [08](https://modal.com/apps/avatraxiom/main/ap-kgphtif5GzLMi3GVVkgPtp) |
+
+## CD2 v10 stopped by user for cost (2026-12-28 22:42 UTC)
+
+**Stopped. Do not resume without a new user instruction.** The [last app](https://modal.com/apps/avatraxiom/main/ap-Ehz9yO8Olm1RFbpH0yweMX) is stopped and Modal reported zero live containers. The bill for all 13 v10 apps, including publication and calibration, showed $74.94 at 22:43 UTC. The conservative elapsed-time bound was $79.05. No development assessment ran. V5 remains the preference parent.
+
+The last committed volume pointer identifies step 3,120 of 4,260 with 80,384,029 scored tokens and 204,472,320 packed positions. In `aro-runs/posttrain/aro717-cd2-v10/attempts/v10-train11` the inference digest starts `4ac731fc` and the optimizer digest starts `cee2efde`. This is a partial, uncooled checkpoint. The stopped attempt has a local reservation pending full checkpoint verification. No compute remains active. The last fully reconciled segment ended at step 2,934.
+
+The original v5 calibration and ledger in `aro-runs/posttrain/aro717_v5_c8_cd2_pt_v5_sft` show 32,912 packed positions/s per H100 in calibration and $14.98 for SFT. Its four H100s averaged about 22,236 positions/s each over the run. At `e5fe593` the v5 worker enabled selective BF16 and fused Hopper kernels even with FP8 off. The v10 strict FP32 path also reduced microbatches from 16,384 to 2,048 positions. It measured 4,267 positions/s per H100 in calibration and 3,469 over ten full app lifetimes. This 6.4× overall difference includes checkpointing and restarts. Compare actual incumbent runtime and cost before spending on further trials.
+
+## CD2 v10 authenticated continuation (2026-12-28 UTC)
+
+The stopped app settled after streaming both checkpoint hashes. All 3,120 committed updates reconciled, with zero clips and no skips. The 14 further logs covering 353,440 targets were outside the saved state. Replay their inputs starting at step 3,121. The user subsequently authorized the optimized continuation only after a cheap throughput check. This supersedes the stop for that path alone.
+
+The original input, order, masks, schedule and AdamW state are pinned. The shared worker now always selects the compiled Hopper path for CUDA SFT, with selective BF16, fused attention and geometry, FP32 masters, and readout only at supervised positions. Disabling FP8 leaves those optimizations active. The retired graph code is removed. Its telemetry validator remains for old checkpoints. Reference diagnostics and scoring still use strict FP32.
+
+[CPU verification](https://modal.com/apps/avatraxiom/main/ap-TwdSxYUImMxL5R4D5BunkQ) under continuation plan `e67663eb` matched all eight files and the same 136,320 windows. Empty teardown, $0.020023 conservative charge. Budget $2 including the four-update pilot and CPU check, then at most $8 additional training. Require at least 25,000 warm packed positions per H100 per second, a verified reload, a match to the four discarded batch counts and a check against their FP32 losses and gradient norms. Production restarts from the original saved state.
+
+### First Hopper pilot stopped on repeated gradients
+
+[First four-rank attempt](https://modal.com/apps/avatraxiom/main/ap-yPhpT98VEgilDSOxqzdpgP) restored step 3,120 and passed its first reference probe. The difference between two compiled BF16 control gradients on the same batch was 0.012235 in relative L2 on all ranks, above the inherited 0.001 tolerance. This measurement compares cold versus repeated execution, before testing any FP32-to-BF16 difference. No production update. Empty teardown. Provider $0.70712847, conservative controller bound $1.033936. Preserve separately from the CPU verification and any further qualification. A local image setup error in a subsequent diagnostic allocated zero containers.
+
+### V10 kernel correction and cheap checkpoint pilot (2026-12-28 UTC)
+
+The [single-H100 replay](https://modal.com/apps/avatraxiom/main/ap-ujVFBzFab9YisdLV6t7o8B) found varying gradients even on warm BF16 repetitions with identical scores. [Tracing](https://modal.com/apps/avatraxiom/main/ap-Uzh37sov76Ej8WllL6xlRS) isolated the scalar query gradient in the fused attention backward pass. Its inputs, key gradient and value gradient were repeatable. A [packed integer test](https://modal.com/apps/avatraxiom/main/ap-0IPpTj6EEFWDyguy6CrSiD) gave incorrect answers for exactly representable products with multiple Triton pipeline stages. Limit this query gradient to one stage. The test covers 2,048 positions and head widths 96 and 128. We have no evidence here establishing what happened in earlier V5 environments.
+
+The [fixed pilot](https://modal.com/apps/avatraxiom/main/ap-uYtF7v5ul1BFxx4ZkyGLO8) matched the exact integer reference 24 times. Five repetitions of the first local update from step 3,120, including one with telemetry, matched scores, gradients, parameters, AdamW states and RNG exactly. Three ordinary warm updates ran at 37,381–37,896 packed positions/s per H100. Four global batches processed serially on that GPU covered 94,968 targets. Maximum absolute loss difference from the earlier FP32 logs was 0.000135 and maximum relative gradient norm difference was 0.902%. Saving and reloading the disposable step 3,124 matched exactly. All pilot containers stopped.
+
+The fixed runtime and replay digest are pinned by continuation plan `b14f5aa7`. The quote includes extra time for communication, probes and durable saves. Start production from the original 3,120 boundary, with no pilot state carried over. Before update 3,125 require the four actual distributed updates to match supervision, loss and gradient norm checks, with at least 25,000 warm positions/s per H100 including communication and logging.
+
+### V10 distributed continuation (2026-12-28 23:27 UTC)
+
+[CPU verification](https://modal.com/apps/avatraxiom/main/ap-Qa7GryzT9cadofYl9858Gb) matched eight release files, all 109,730,015 targets, the base checkpoint, tokenizer and probe. No remaining containers. The [four-H100 run](https://modal.com/apps/avatraxiom/main/ap-CxTGQ5KohAtYmeIeGsfSyi) resumed the original step 3,120. Three warm updates with the actual data loader, all-reduce, optimizer and telemetry took 1.419 seconds. Throughput reached 34,645 packed positions/s per H100, versus 4,267 for strict V10 and 32,912 for V5 in calibration. The first four counts matched exactly. Relative to the four FP32 logs, maximum absolute loss change was 0.000135 and maximum relative gradient norm change was 0.4001%. Training forecast $4.84, reservation $6.424960, timeout 1,223 seconds.
+
+### V10 SFT complete (2026-12-28 23:38 UTC)
+
+The continuation committed steps 3,121–4,260 in one 811-second app. All 14 updates beyond the stopped boundary used the same 353,440 targets and learning rates on restart. They count once in the trajectory. No skipped updates or clips. The final LR was 3e-6. All 4,260 steps, 109,730,015 scored tokens, 279,183,360 input positions, 112 intervals, 92 sampled diagnostics and 18 probes reconcile. Maximum Sim(N) error was 1.529e-5. The warning for large final displacement persisted. Training NLL was 0.363598 overall. This does not determine development performance.
+
+End-to-end throughput was 23,031 packed positions and 9,046 scored tokens per H100 per second including startup, probes and saves. The original path averaged 3,457 positions/s per H100 over 11 apps, including the interrupted one. The continuation used selective BF16 and fused kernels on all four H100s. The post-stop pilot and verification apps metered $1.19. Remaining training metered $4.00 at the first follow-up, conservatively $4.33. No live training containers.
+
+The private volume `aro-runs` holds the final inference and optimizer files under `posttrain/aro717-cd2-v10-hopper2/attempts/v10-fasttrain01/`. The SHA-256 digests begin `cf949f0c3df795fd` and `998b3c2c5a3ce045`. Use the [full record](../../configs/posttrain/SFT_V10.md) for the matched development decision. Scoring V10 once can reuse the verified archived controls from the earlier four-model job.
+
+### V10 matched development decision (2026-12-28 23:46 UTC)
+
+The [one-checkpoint development evaluation](https://modal.com/apps/avatraxiom/main/ap-jyn09JsrOJEgUbh6A40gyz) on the unchanged 1,152 cases verified the archived controls. **V10 improved the primary score from 89.32% to 93.23% and missed the required chat threshold.** The gain was 3.91 points with a paired 95% interval of +1.56 to +6.25. Math improved from 89 to 102 passes, tools from 126 to 128 and grounding stayed perfect. Broad chat improved from 107 to 117 and Python tool from 124 to 128. Broad code fell from 123 to 116. Retention qualified. See the [full comparison and checks](../../configs/posttrain/SFT_V10.md#development-decision).
+
+All 128 status notes used the correct heading and one bullet where two were required. They are variants of a single template. Rescoring all 256 chat transcripts matched the formal verdicts. V10 passed 51/62 broader bullet tasks, compared with 53/62 for v5. Preserve the fixed result. V5 remains configured for preference training. No locked evaluation, release, preference training or RL followed.
+
+The 23:49 UTC provider update included trailing costs and supersedes the initial training estimate. Before the stop $74.94, transition checks $1.19, remaining training $4.09, development $0.51 including 386 finished verifier sandboxes. Total $80.73, of which $5.79 followed the stop. Conservative bounds were $85.91 total and $6.86 after the stop. The final Modal container list was empty. Revision `4dffa26f6b3a` reproduced the 4,260-step audit, verified inference reload and training cost reconciliation. The matched scoring evidence is preserved separately on `24fbe850560b`.
+
+### SFT evaluation audit (2026-12-29)
+
+The [chat diagnosis](../../configs/posttrain/SFT_V10_CHAT_DIAGNOSIS.md) found the one-bullet failure on all 128 cases at step 3,120 before the precision change. On 64 post hoc wording variants V5 passed 39 and V10 passed 18. The original gate stands.
+
+The [revised panel](../../configs/posttrain/SFT_CAPABILITY_EVAL.md) pairs chat, evidence and ranking cases and broadens math, Python and tool coverage. All 1,024 development reference answers passed and all 1,024 negative controls failed. The two SFT releases had zero exact user-turn matches. See the subsequent development and public comparisons below.
+
+### Matched capabilities_v2 development comparison (2026-12-29 01:45 UTC)
+
+The [development assessment](https://modal.com/apps/avatraxiom/main/ap-oBeZUJYycKcCuHBAYV2Amh) verified 1,152 cases per checkpoint. V10 scored 14.06% versus 8.85% for V5 on the primary metric. The paired gain was 5.21 points with a 95% interval from +2.60 to +7.81. The [full breakdown](../../configs/posttrain/SFT_CAPABILITY_RESULTS.md) shows gains in warehouse tools and broad Python, with lower ranking and Python tool results. Neither solved any of the 95 new math or 96 answerable grounding prompts. Both reproduced the earlier verdicts on all 33 unchanged math prompts. No promotion or locked evaluation followed.
+
+The provider reported about $0.98 for this comparison. All 767 verifier sandboxes finished and the active container list was empty. The private attempt names are `cap2-v5-d01` and `cap2-v10-d01`. Replay scripts and aggregate receipts are under `tmp/sft10/dev2/`.
+
+The [base comparison](../../configs/posttrain/SFT_CAPABILITY_RESULTS.md#comparison-with-the-pretrained-checkpoint) found 0/33 familiar math passes before SFT versus 22 and 25 afterward. The local CPU base ranked 65/128 correctly versus 74 and 67. V5's aggregate ranking advantage came from format switching. These controls show task-specific SFT effects and leave the pretraining ceiling unresolved. No additional Modal spend or model selection change.
+
 ## Public SFT evaluation automation
 
-The [offline preflight](https://modal.com/apps/avatraxiom/main/ap-wEDWEHaBPZTRN7sdoBYlK1) verified 13 existing suites, 80 MT-Bench conversations, reference answers and two frozen chat controls. The [smoke test](https://modal.com/apps/avatraxiom/main/ap-qaunviWwhyFMuF5C92GCq5) ran two examples per suite on V10 in 34.01 seconds of H100 worker time and generated both turns for each control on L4. See the [public SFT runner](../../configs/posttrain/SFT_PUBLIC_EVAL.md) and completed comparison below.
+The [offline preflight](https://modal.com/apps/avatraxiom/main/ap-wEDWEHaBPZTRN7sdoBYlK1) verified 13 existing suites, 80 MT-Bench conversations, reference answers and two frozen chat controls. The [smoke test](https://modal.com/apps/avatraxiom/main/ap-qaunviWwhyFMuF5C92GCq5) ran two examples per suite on V10 in 34.01 seconds of H100 worker time and generated both turns for each control on L4. This validates wiring only. See the [public SFT runner](../../configs/posttrain/SFT_PUBLIC_EVAL.md) and completed comparison below.
 
 ## V5 and V10 full public comparison
 

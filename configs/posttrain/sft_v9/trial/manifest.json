@@ -1,0 +1,66 @@
+{
+  "config_sha256": "114a32b6dc3bc3a8f2e1eb114f149b3202195a92adcce87d6a49395637b97494",
+  "order_sha256": "cccc504f9bb14f08bbc7557aa222e9f61f0ba8b238341a3671df9bc287d003d8",
+  "ordered_sha256": "0a4fd002325b2934dc4d2d6e2c92813e6604f51152d65ec5c19ae05b0e57e7e5",
+  "parent_sha256": "fd126d730b0536fedaa351b9bddf27085c9435f3f3490dfafd187748262e2b5d",
+  "preview_rows": 177100,
+  "preview_scored": 16798972,
+  "preview_sha256": "fead15435da79323240d042f252cc2fd044f3dfcb791f1691c2b226d300a3406",
+  "slots_sha256": "feb6877435a5dae186323e270a09e9b98f561f443249bfb51776cc87cf331f56",
+  "sources": {
+    "helpsteer2": {
+      "rows": 1006,
+      "sha256": "0adc534e30af0473e8e0f73894b7917c712db49c204b3a7eb3f8c663e7c1aa84"
+    },
+    "hotpotqa": {
+      "rows": 6964,
+      "sha256": "eab8fa9cc3cf93301baa4d9546b87800adcc153e5e34f846d3ea54ad9aec7f9e"
+    },
+    "no_robots": {
+      "rows": 3613,
+      "sha256": "c77333c26a773bcfcc5818235be81d0adb41b18c200dca08af85bb2b4370f7a2"
+    },
+    "opencodeinstruct": {
+      "rows": 41244,
+      "sha256": "aa7601831b19ca8170b45576941e90900a1972b27762144eb0d951d2a4ccd898"
+    },
+    "openmathinstruct2": {
+      "rows": 13608,
+      "sha256": "179a42908ab45a62f5bdd91dc4a2ddabc60dac4464df8601f471b6807e12312d"
+    },
+    "smoltalk2_hermes": {
+      "rows": 198,
+      "sha256": "2b80183fbff475da757651341bb265973a842ad0979f05490bb0ab98a3dd23e2"
+    },
+    "smoltalk2_openhermes": {
+      "rows": 474,
+      "sha256": "88b5249995a4005a195b28f885148d52f094b7ce8fd9b97570d6f8836855630b"
+    },
+    "smoltalk2_rewrite": {
+      "rows": 11289,
+      "sha256": "9d53fa273c251ba46be80d641c2e0575d5a3bc32d918533eb4551054049f28df"
+    },
+    "smoltalk2_summarize": {
+      "rows": 14660,
+      "sha256": "165bf1905b6b8e97cff5b9ca339a28a0b9206a00949746818283ef1a7208eaef"
+    },
+    "squad_evidence": {
+      "rows": 15170,
+      "sha256": "ee16587677b29a45f12dbdefc7c695c880e4dad7fa23d03383c2041577ae6cce"
+    },
+    "synth_apigen": {
+      "rows": 2810,
+      "sha256": "b32d966e8793f48def4fd7309f7a90a0622efad202e0ce2f948c2adf9deeba67"
+    },
+    "tulu3_oasst1": {
+      "rows": 363,
+      "sha256": "e064125463071bec33e5c9f75fe8acab12220a231178b21bfdc81dd85c2cb978"
+    },
+    "tulu3_wildchat": {
+      "rows": 1991,
+      "sha256": "b2916bce617e96ff501b7f39118b84112666c2d3e684ea19452f6736ad77f55c"
+    }
+  },
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "wire_sha256": "385a3d28fd0216a3053e3531132e3c4c6853d71566f3232d59862e6a1fb08c51"
+}

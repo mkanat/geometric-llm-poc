@@ -14,11 +14,19 @@ changes. Preserve the original run records.
 | What improved on development tasks? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the promotion criteria. |
 | How do I trace the implementation? | Follow the [review walkthrough](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) with the actual run configuration and receipts. |
 
-For development work, check that the checkout contains
-`src/aro/data/posttrain_eval_tasks.py` with `PANEL_VERSION = "capabilities_v2"`
-and the matching worker. The local reports are `SFT_CAPABILITY_EVAL.md` and
-`SFT_CAPABILITY_RESULTS.md` in this directory. If unavailable, record that
-gap. The original panel cannot reproduce those results.
+See the [revised panel](SFT_CAPABILITY_EVAL.md) and [paired results](SFT_CAPABILITY_RESULTS.md).
+The [task builder](../../src/aro/data/posttrain_eval_tasks.py) identifies this panel as `capabilities_v2`.
+
+## Replay a historical run
+
+Run `git fetch origin tag aro-sft-replay-v1` once. The tag retains the
+original source revisions and compact receipts outside the active tree.
+Use a full fetch for a shallow clone. Follow the [V9 reconstruction](sft_v9/README.md)
+or [V10 recovery](SFT_V10.md#independent-review-and-recovery) instructions.
+For the revised comparison, export the tag with `git archive aro-sft-replay-v1`
+and read `tmp/sft10/dev2/README.md` in the export. Use the original private
+artifacts where indicated. Git excludes weights, raw training data and private
+evaluation transcripts.
 
 ## Historical evidence
 

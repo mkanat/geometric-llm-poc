@@ -1,0 +1,5318 @@
+{
+  "audit_sha256": "6ec41f2b9e79578adf58f3cd68a8c2b5b7d35e675ea00bf802561a3928e69bc1",
+  "audits": [
+    {
+      "assessed": 1344,
+      "audit_id": "1dd7635e20e4ab9a09b2c9bfe03cf35d456542b2713f38b609f9d4a255b09e4e",
+      "bootstrap": {
+        "audit": "1dd7635e20e4ab9a09b2c9bfe03cf35d456542b2713f38b609f9d4a255b09e4e",
+        "count": 10000,
+        "rows": {
+          "estimate": [
+            0.12977333524982232,
+            0.13703958348305903
+          ],
+          "percentile_95": [
+            [
+              0.1056099555614115,
+              0.15521943898777438
+            ],
+            [
+              0.1126235965710818,
+              0.16273541771474653
+            ]
+          ]
+        },
+        "scored_tokens": {
+          "estimate": [
+            0.14630692040568355,
+            0.16006579788708
+          ],
+          "percentile_95": [
+            [
+              0.11685230916120923,
+              0.1762007894076025
+            ],
+            [
+              0.13007715639571474,
+              0.18995694718420877
+            ]
+          ]
+        },
+        "seed": 421275,
+        "sha": "89a7900d80e60c197d0d3b1891343c40bb49912b951ad93c5774101b1656386a"
+      },
+      "case": "r01",
+      "held": 1695,
+      "limits": {
+        "extra_per_source": {
+          "helpsteer2": 80,
+          "hotpotqa": 80,
+          "local_if": 80,
+          "no_robots": 80,
+          "opencodeinstruct": 80,
+          "openmathinstruct2": 80,
+          "smoltalk2_rewrite": 80,
+          "smoltalk2_summarize": 80,
+          "squad_evidence": 80,
+          "tulu3_wildchat": 80
+        },
+        "max_row_rate": 0.1,
+        "max_token_share": 0.12,
+        "source_limits": {
+          "local_*": {
+            "max_sample_rate": 0.01
+          },
+          "opencodeinstruct": {
+            "max_sample_rate": 0.1
+          },
+          "openmathinstruct2": {
+            "max_sample_rate": 0.12
+          }
+        }
+      },
+      "ordered_sha256": "eeb1e197d45c860de750018868d5ac2e8cc3d51126f7302f20acc639a813d84f",
+      "results": {
+        "estimate_for_readable_train_rows": {
+          "confidence_95": [
+            0.07811257119474313,
+            0.18870034753813822
+          ],
+          "defect_rate": null,
+          "population_rows": 250458,
+          "unresolved_range": [
+            0.12977333524982232,
+            0.13703958348305903
+          ]
+        },
+        "estimated_token_share_on_failed_rows": {
+          "scored_tokens": [
+            0.14630692040568355,
+            0.16006579788708
+          ],
+          "stepped_tokens": null
+        },
+        "limits": {
+          "local_*/sample": {
+            "limit": 0.01,
+            "range": [
+              0.03125,
+              0.034375
+            ],
+            "status": "exceeded"
+          },
+          "opencodeinstruct/sample": {
+            "limit": 0.1,
+            "range": [
+              0.31,
+              0.32
+            ],
+            "status": "exceeded"
+          },
+          "openmathinstruct2/sample": {
+            "limit": 0.12,
+            "range": [
+              0.05,
+              0.05
+            ],
+            "status": "within"
+          },
+          "rows": {
+            "limit": 0.1,
+            "range": [
+              0.12977333524982232,
+              0.13703958348305903
+            ],
+            "status": "exceeded"
+          },
+          "scored_tokens": {
+            "limit": 0.12,
+            "range": [
+              0.14630692040568355,
+              0.16006579788708
+            ],
+            "status": "exceeded"
+          }
+        },
+        "sample": {
+          "categories": {
+            "fail": {
+              "action_status": 1,
+              "case_equivalence": 1,
+              "contradicts_source": 1,
+              "degenerate_overlap": 1,
+              "duplicate_users": 1,
+              "empty_replacement": 1,
+              "entity_mismatch": 1,
+              "exact_title": 1,
+              "false_attribution": 1,
+              "false_immunity": 1,
+              "false_travel_rule": 1,
+              "forbidden_builtin": 1,
+              "format_violation": 3,
+              "framework_confusion": 1,
+              "ignored_constraint": 1,
+              "impossible_count": 2,
+              "incomplete_answer": 2,
+              "incomplete_item": 1,
+              "inconsistent_example": 8,
+              "inconsistent_rules": 1,
+              "incorrect_input_validation": 1,
+              "instruction_mismatch": 1,
+              "instruction_violation": 2,
+              "invalid_inference": 1,
+              "invalid_json": 1,
+              "invalid_model": 1,
+              "invalid_tool_argument": 1,
+              "invented_detail": 5,
+              "invented_experience": 1,
+              "invented_forecast": 1,
+              "invented_medication": 1,
+              "invented_personal_context": 1,
+              "invented_service": 1,
+              "key_omission": 4,
+              "literal_suffix": 1,
+              "misattribution": 2,
+              "misread_meeting": 1,
+              "misread_qualification": 1,
+              "missing_answer": 2,
+              "missing_attribution": 1,
+              "missing_category": 1,
+              "missing_causal_analysis": 1,
+              "missing_event": 2,
+              "missing_io": 1,
+              "missing_parameter": 1,
+              "missing_pin_check": 1,
+              "missing_qualifier": 2,
+              "missing_source": 4,
+              "missing_style_details": 1,
+              "nested_list_contract": 1,
+              "nested_type": 1,
+              "obsolete_service": 2,
+              "order_and_name": 1,
+              "overbroad_denial": 1,
+              "overbroad_guarantee": 1,
+              "overbroad_health_claim": 1,
+              "overstated_evidence": 1,
+              "ownership_confusion": 1,
+              "partial_mutation": 1,
+              "persona_violation": 1,
+              "quiz_constraints": 1,
+              "reversed_condition": 1,
+              "rewrite_fidelity": 6,
+              "rewrite_omission": 1,
+              "role_reversal": 1,
+              "scope_shift": 1,
+              "sentinel_collision": 1,
+              "speaker_role_merge": 2,
+              "task_omission": 1,
+              "temporal_mismatch": 1,
+              "text_reconstruction": 2,
+              "tie_break": 1,
+              "tool_schema": 1,
+              "trailing_newline": 1,
+              "two_item_format": 1,
+              "unchecked_suffix": 1,
+              "unicode_palindrome": 1,
+              "uninitialized_pointer": 1,
+              "unresolved_template": 1,
+              "unsupported_agenda": 1,
+              "unsupported_answer": 2,
+              "unsupported_assumption": 1,
+              "unsupported_bridge": 2,
+              "unsupported_claim": 2,
+              "unsupported_claims": 1,
+              "unsupported_commitment": 2,
+              "unsupported_completion": 3,
+              "unsupported_confirmation": 1,
+              "unsupported_presupposition": 1,
+              "unsupported_print_claim": 1,
+              "unsupported_product_claim": 2,
+              "unsupported_project_status": 1,
+              "unsupported_safety_claim": 1,
+              "unsupported_sale": 1,
+              "unsupported_status": 7,
+              "unsupported_usage": 1,
+              "verse_constraints": 1,
+              "word_initial": 1,
+              "wrong_allegory": 1,
+              "wrong_anatomy": 2,
+              "wrong_animal_behavior": 1,
+              "wrong_api": 4,
+              "wrong_attribution": 1,
+              "wrong_book_summary": 1,
+              "wrong_bound": 1,
+              "wrong_circuit_model": 1,
+              "wrong_climate": 1,
+              "wrong_count": 1,
+              "wrong_date": 1,
+              "wrong_dates": 2,
+              "wrong_decade": 1,
+              "wrong_eligibility": 1,
+              "wrong_explanation": 1,
+              "wrong_format_rule": 1,
+              "wrong_history": 2,
+              "wrong_husbandry": 1,
+              "wrong_identity": 1,
+              "wrong_inference": 1,
+              "wrong_loss": 1,
+              "wrong_membership": 1,
+              "wrong_name": 1,
+              "wrong_numeric_domain": 1,
+              "wrong_physics": 2,
+              "wrong_platform_controls": 1,
+              "wrong_procedure": 1,
+              "wrong_ratio": 1,
+              "wrong_rationale": 1,
+              "wrong_reasoning": 2,
+              "wrong_reference": 1,
+              "wrong_rule": 1,
+              "wrong_safety_criterion": 1,
+              "wrong_safety_mechanism": 1,
+              "wrong_score_table": 1,
+              "wrong_soundtrack": 1,
+              "wrong_step": 1,
+              "wrong_tax_rule": 1,
+              "wrong_taxonomy": 1,
+              "wrong_technical_requirement": 1,
+              "wrong_title": 1,
+              "wrong_tool_result": 2,
+              "wrong_training_split": 1,
+              "wrong_translation": 1,
+              "wrong_trivia": 1,
+              "wrong_type": 1,
+              "zero_case": 1
+            },
+            "uncertain": {
+              "ambiguous_material": 1,
+              "ambiguous_status": 1,
+              "conflicting_type": 1,
+              "unsupported_inference": 1,
+              "unsupported_mechanism": 1,
+              "unsupported_premise": 1,
+              "unsupported_service_claim": 1,
+              "unsupported_sleep_claim": 1,
+              "unverified_attribution": 2,
+              "unverified_early_conditions": 1,
+              "unverified_handles": 1,
+              "unverified_local_details": 1,
+              "unverified_local_services": 1,
+              "unverified_plot": 1,
+              "unverified_policy": 1,
+              "unverified_rate": 1,
+              "unverified_specs": 1,
+              "unverified_statistics": 1,
+              "unverified_trend": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 201,
+                "known_sum": 36346
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 1079,
+                "known_sum": 119223
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "uncertain": {
+              "scored_tokens": {
+                "known_rows": 20,
+                "known_sum": 4139
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 201,
+          "pass": 1079,
+          "pending": 0,
+          "selected": 1300,
+          "uncertain": 20
+        },
+        "strata": [
+          {
+            "categories": {
+              "fail": {
+                "contradicts_source": 1,
+                "exact_title": 1,
+                "false_immunity": 1,
+                "false_travel_rule": 1,
+                "incomplete_item": 1,
+                "instruction_violation": 1,
+                "invented_experience": 1,
+                "invented_medication": 1,
+                "literal_suffix": 1,
+                "missing_answer": 2,
+                "missing_event": 2,
+                "missing_source": 1,
+                "order_and_name": 1,
+                "persona_violation": 1,
+                "quiz_constraints": 1,
+                "rewrite_fidelity": 1,
+                "speaker_role_merge": 1,
+                "uninitialized_pointer": 1,
+                "unsupported_project_status": 1,
+                "wrong_anatomy": 2,
+                "wrong_attribution": 1,
+                "wrong_climate": 1,
+                "wrong_dates": 2,
+                "wrong_decade": 1,
+                "wrong_history": 2,
+                "wrong_husbandry": 1,
+                "wrong_name": 1,
+                "wrong_physics": 1,
+                "wrong_procedure": 1,
+                "wrong_safety_criterion": 1,
+                "wrong_tax_rule": 1,
+                "wrong_taxonomy": 1,
+                "wrong_title": 1,
+                "wrong_training_split": 1,
+                "wrong_trivia": 1
+              },
+              "uncertain": {
+                "unverified_local_details": 1,
+                "unverified_local_services": 1,
+                "unverified_policy": 1,
+                "unverified_rate": 1,
+                "unverified_specs": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 40,
+                  "known_sum": 6803
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 55,
+                  "known_sum": 8743
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 5,
+                  "known_sum": 1273
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 40,
+            "pass": 55,
+            "pending": 0,
+            "rows": 5301,
+            "scored_tokens": {
+              "known_rows": 5301,
+              "known_sum": 901223
+            },
+            "selected": 100,
+            "source": "no_robots",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 5
+          },
+          {
+            "categories": {
+              "fail": {
+                "false_attribution": 1,
+                "format_violation": 1,
+                "framework_confusion": 1,
+                "ignored_constraint": 1,
+                "inconsistent_rules": 1,
+                "invalid_inference": 1,
+                "invalid_model": 1,
+                "invented_personal_context": 1,
+                "misread_meeting": 1,
+                "missing_attribution": 1,
+                "missing_causal_analysis": 1,
+                "missing_pin_check": 1,
+                "missing_style_details": 1,
+                "obsolete_service": 1,
+                "overbroad_denial": 1,
+                "ownership_confusion": 1,
+                "rewrite_fidelity": 2,
+                "unsupported_safety_claim": 1,
+                "unsupported_status": 1,
+                "wrong_allegory": 1,
+                "wrong_animal_behavior": 1,
+                "wrong_api": 3,
+                "wrong_book_summary": 1,
+                "wrong_circuit_model": 1,
+                "wrong_eligibility": 1,
+                "wrong_explanation": 1,
+                "wrong_format_rule": 1,
+                "wrong_loss": 1,
+                "wrong_membership": 1,
+                "wrong_rationale": 1,
+                "wrong_rule": 1,
+                "wrong_safety_mechanism": 1,
+                "wrong_score_table": 1,
+                "wrong_technical_requirement": 1
+              },
+              "uncertain": {
+                "unsupported_mechanism": 1,
+                "unsupported_service_claim": 1,
+                "unverified_attribution": 2,
+                "unverified_early_conditions": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 37,
+                  "known_sum": 11157
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 58,
+                  "known_sum": 15576
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 5,
+                  "known_sum": 1335
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 37,
+            "pass": 58,
+            "pending": 0,
+            "rows": 1945,
+            "scored_tokens": {
+              "known_rows": 1945,
+              "known_sum": 508459
+            },
+            "selected": 100,
+            "source": "helpsteer2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 5
+          },
+          {
+            "categories": {
+              "fail": {
+                "invented_forecast": 1,
+                "invented_service": 1,
+                "obsolete_service": 1
+              },
+              "uncertain": {
+                "unverified_statistics": 1,
+                "unverified_trend": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 266
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 15,
+                  "known_sum": 1672
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 224
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 3,
+            "pass": 15,
+            "pending": 0,
+            "rows": 1378,
+            "scored_tokens": {
+              "known_rows": 1378,
+              "known_sum": 150264
+            },
+            "selected": 20,
+            "source": "smoltalk2_everyday",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 2
+          },
+          {
+            "categories": {
+              "fail": {
+                "format_violation": 2,
+                "instruction_violation": 1,
+                "misread_qualification": 1,
+                "missing_source": 1,
+                "overbroad_guarantee": 1,
+                "overbroad_health_claim": 1,
+                "reversed_condition": 1,
+                "rewrite_fidelity": 3,
+                "rewrite_omission": 1,
+                "role_reversal": 1,
+                "speaker_role_merge": 1,
+                "unresolved_template": 1,
+                "unsupported_assumption": 1,
+                "unsupported_claims": 1,
+                "unsupported_print_claim": 1,
+                "unsupported_product_claim": 2,
+                "unsupported_usage": 1,
+                "verse_constraints": 1,
+                "wrong_api": 1,
+                "wrong_bound": 1,
+                "wrong_count": 1,
+                "wrong_identity": 1,
+                "wrong_inference": 1,
+                "wrong_physics": 1,
+                "wrong_platform_controls": 1,
+                "wrong_ratio": 1,
+                "wrong_reference": 1,
+                "wrong_soundtrack": 1,
+                "wrong_translation": 1
+              },
+              "uncertain": {
+                "unsupported_inference": 1,
+                "unsupported_sleep_claim": 1,
+                "unverified_plot": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 33,
+                  "known_sum": 10804
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 64,
+                  "known_sum": 18599
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 654
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 33,
+            "pass": 64,
+            "pending": 0,
+            "rows": 1874,
+            "scored_tokens": {
+              "known_rows": 1874,
+              "known_sum": 589556
+            },
+            "selected": 100,
+            "source": "tulu3_wildchat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 3
+          },
+          {
+            "categories": {
+              "fail": {
+                "task_omission": 1,
+                "text_reconstruction": 2,
+                "unsupported_claim": 1,
+                "word_initial": 1,
+                "wrong_date": 1,
+                "wrong_reasoning": 2
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 8,
+                  "known_sum": 1230
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 12,
+                  "known_sum": 2842
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 8,
+            "pass": 12,
+            "pending": 0,
+            "rows": 764,
+            "scored_tokens": {
+              "known_rows": 764,
+              "known_sum": 161975
+            },
+            "selected": 20,
+            "source": "smoltalk2_openhermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "key_omission": 3,
+                "misattribution": 1,
+                "overstated_evidence": 1,
+                "unsupported_claim": 1,
+                "unsupported_presupposition": 1
+              },
+              "uncertain": {
+                "ambiguous_material": 1,
+                "unverified_handles": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 7,
+                  "known_sum": 731
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 91,
+                  "known_sum": 10663
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 359
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 7,
+            "pass": 91,
+            "pending": 0,
+            "rows": 15540,
+            "scored_tokens": {
+              "known_rows": 15540,
+              "known_sum": 1848457
+            },
+            "selected": 100,
+            "source": "smoltalk2_rewrite",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 2
+          },
+          {
+            "categories": {
+              "fail": {
+                "action_status": 1,
+                "invented_detail": 5,
+                "key_omission": 1,
+                "misattribution": 1,
+                "scope_shift": 1,
+                "unsupported_agenda": 1,
+                "unsupported_commitment": 2,
+                "unsupported_confirmation": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 13,
+                  "known_sum": 302
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 87,
+                  "known_sum": 2031
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 13,
+            "pass": 87,
+            "pending": 0,
+            "rows": 20284,
+            "scored_tokens": {
+              "known_rows": 20284,
+              "known_sum": 462116
+            },
+            "selected": 100,
+            "source": "smoltalk2_summarize",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "entity_mismatch": 1,
+                "missing_qualifier": 2,
+                "temporal_mismatch": 1,
+                "unsupported_answer": 2
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 6,
+                  "known_sum": 222
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 94,
+                  "known_sum": 4210
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 6,
+            "pass": 94,
+            "pending": 0,
+            "rows": 21050,
+            "scored_tokens": {
+              "known_rows": 21050,
+              "known_sum": 924250
+            },
+            "selected": 100,
+            "source": "squad_evidence",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "case_equivalence": 1,
+                "degenerate_overlap": 1,
+                "duplicate_users": 1,
+                "empty_replacement": 1,
+                "forbidden_builtin": 1,
+                "inconsistent_example": 8,
+                "incorrect_input_validation": 1,
+                "invalid_json": 1,
+                "missing_category": 1,
+                "missing_io": 1,
+                "missing_source": 2,
+                "nested_list_contract": 1,
+                "nested_type": 1,
+                "partial_mutation": 1,
+                "sentinel_collision": 1,
+                "tie_break": 1,
+                "trailing_newline": 1,
+                "two_item_format": 1,
+                "unchecked_suffix": 1,
+                "unicode_palindrome": 1,
+                "wrong_numeric_domain": 1,
+                "wrong_type": 1,
+                "zero_case": 1
+              },
+              "uncertain": {
+                "conflicting_type": 1
+              }
+            },
+            "domain": "code",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 31,
+                  "known_sum": 3150
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 68,
+                  "known_sum": 5939
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 188
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 31,
+            "pass": 68,
+            "pending": 0,
+            "rows": 63215,
+            "scored_tokens": {
+              "known_rows": 63215,
+              "known_sum": 6007226
+            },
+            "selected": 100,
+            "source": "opencodeinstruct",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {
+              "fail": {
+                "impossible_count": 2,
+                "missing_parameter": 1,
+                "unsupported_sale": 1,
+                "wrong_step": 1
+              }
+            },
+            "domain": "math",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 5,
+                  "known_sum": 684
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 95,
+                  "known_sum": 11583
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 5,
+            "pass": 95,
+            "pending": 0,
+            "rows": 18367,
+            "scored_tokens": {
+              "known_rows": 18367,
+              "known_sum": 2310484
+            },
+            "selected": 100,
+            "source": "openmathinstruct2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "wrong_tool_result": 2
+              }
+            },
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 249
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 18,
+                  "known_sum": 1925
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 2,
+            "pass": 18,
+            "pending": 0,
+            "rows": 449,
+            "scored_tokens": {
+              "known_rows": 449,
+              "known_sum": 57763
+            },
+            "selected": 20,
+            "source": "smoltalk2_hermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "invalid_tool_argument": 1,
+                "tool_schema": 1
+              }
+            },
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 103
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 18,
+                  "known_sum": 878
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 2,
+            "pass": 18,
+            "pending": 0,
+            "rows": 3573,
+            "scored_tokens": {
+              "known_rows": 3573,
+              "known_sum": 173298
+            },
+            "selected": 20,
+            "source": "synth_apigen",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "incomplete_answer": 2,
+                "unsupported_bridge": 2
+              },
+              "uncertain": {
+                "unsupported_premise": 1
+              }
+            },
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 4,
+                  "known_sum": 131
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 95,
+                  "known_sum": 2658
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 29
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 4,
+            "pass": 95,
+            "pending": 0,
+            "rows": 9652,
+            "scored_tokens": {
+              "known_rows": 9652,
+              "known_sum": 277267
+            },
+            "selected": 100,
+            "source": "hotpotqa",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1824
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 4156,
+            "scored_tokens": {
+              "known_rows": 4156,
+              "known_sum": 415613
+            },
+            "selected": 20,
+            "source": "local_code_contract",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 728
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 2561,
+            "scored_tokens": {
+              "known_rows": 2561,
+              "known_sum": 92323
+            },
+            "selected": 20,
+            "source": "local_code",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1718
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 4591,
+            "scored_tokens": {
+              "known_rows": 4591,
+              "known_sum": 416335
+            },
+            "selected": 20,
+            "source": "local_code_broad",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 100,
+                  "known_sum": 8273
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 100,
+            "pending": 0,
+            "rows": 13908,
+            "scored_tokens": {
+              "known_rows": 13908,
+              "known_sum": 1155237
+            },
+            "selected": 100,
+            "source": "local_if",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 784
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 11464,
+            "scored_tokens": {
+              "known_rows": 11464,
+              "known_sum": 462093
+            },
+            "selected": 20,
+            "source": "local_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "instruction_mismatch": 1,
+                "unsupported_completion": 3,
+                "unsupported_status": 6
+              },
+              "uncertain": {
+                "ambiguous_status": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 10,
+                  "known_sum": 514
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 9,
+                  "known_sum": 516
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 77
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 10,
+            "pass": 9,
+            "pending": 0,
+            "rows": 4482,
+            "scored_tokens": {
+              "known_rows": 4482,
+              "known_sum": 231095
+            },
+            "selected": 20,
+            "source": "local_format_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2907
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 11593,
+            "scored_tokens": {
+              "known_rows": 11593,
+              "known_sum": 1617214
+            },
+            "selected": 20,
+            "source": "local_math_word",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2808
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 10732,
+            "scored_tokens": {
+              "known_rows": 10732,
+              "known_sum": 1617559
+            },
+            "selected": 20,
+            "source": "local_math",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1357
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 11987,
+            "scored_tokens": {
+              "known_rows": 11987,
+              "known_sum": 924162
+            },
+            "selected": 20,
+            "source": "local_math_prim",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 5683
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 2397,
+            "scored_tokens": {
+              "known_rows": 2397,
+              "known_sum": 693433
+            },
+            "selected": 20,
+            "source": "local_tools",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2566
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 2160,
+            "scored_tokens": {
+              "known_rows": 2160,
+              "known_sum": 231007
+            },
+            "selected": 20,
+            "source": "local_python_tool",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2740
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 7035,
+            "scored_tokens": {
+              "known_rows": 7035,
+              "known_sum": 878077
+            },
+            "selected": 20,
+            "source": "local_grounded",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          }
+        ],
+        "targeted_only": {
+          "categories": {
+            "fail": {
+              "changed_commitment": 2,
+              "emoji_requirement": 1,
+              "excess_quote": 1,
+              "incomplete_definition": 1,
+              "invented_arguments": 1,
+              "literal_corruption": 1,
+              "meaning_shift": 1,
+              "missing_stdio": 1,
+              "missing_validation": 1,
+              "omitted_request": 1,
+              "overclaim": 1,
+              "recursion_limit": 1,
+              "wrong_extrema": 1,
+              "wrong_task": 1
+            },
+            "uncertain": {
+              "ambiguous_referent": 1,
+              "integer_contract": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 15,
+                "known_sum": 1665
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 27,
+                "known_sum": 2894
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "uncertain": {
+              "scored_tokens": {
+                "known_rows": 2,
+                "known_sum": 102
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 15,
+          "pass": 27,
+          "pending": 0,
+          "selected": 44,
+          "uncertain": 2
+        }
+      },
+      "review_sha256": [
+        "89a7900d80e60c197d0d3b1891343c40bb49912b951ad93c5774101b1656386a",
+        "008581740c57fb1992257ed27e6b077a8b4cdba3c1dd180549defbbc1e9e0d32"
+      ],
+      "rows": 2764,
+      "seed": 421275,
+      "stage": "pre",
+      "train_sha256": "a6838fa8b553c0716c5f6c79b6a903da228430a507e724ed7aa9b06a6166fef8",
+      "votes_sha256": "d277ace27f2750e4252f8de3191480c2dfb77ed5c46bd89b30c760c1fb5753e3"
+    },
+    {
+      "assessed": 1310,
+      "audit_id": "ee07d4a968a5471cdb7cfa40106bd4752d699d99dae00764d8f8675bef64ff95",
+      "bootstrap": {
+        "audit": "ee07d4a968a5471cdb7cfa40106bd4752d699d99dae00764d8f8675bef64ff95",
+        "count": 10000,
+        "rows": {
+          "estimate": [
+            0.030158441382884052,
+            0.03361215937637292
+          ],
+          "percentile_95": [
+            [
+              0.019759642788748578,
+              0.04194004939676245
+            ],
+            [
+              0.02246150488335155,
+              0.046546725563528624
+            ]
+          ]
+        },
+        "scored_tokens": {
+          "estimate": [
+            0.04109756306002116,
+            0.04721523920469134
+          ],
+          "percentile_95": [
+            [
+              0.025535844669802285,
+              0.06016724211257881
+            ],
+            [
+              0.030254270349717043,
+              0.06740835814552727
+            ]
+          ]
+        },
+        "seed": 431275,
+        "sha": "5343e52177d52282541dd03742e025d61faacbb1ecab5df358e09304c01ad133"
+      },
+      "case": "r02",
+      "held": 122,
+      "limits": {
+        "extra_per_source": {
+          "helpsteer2": 80,
+          "hotpotqa": 80,
+          "local_if": 80,
+          "no_robots": 80,
+          "opencodeinstruct": 80,
+          "openmathinstruct2": 80,
+          "smoltalk2_rewrite": 80,
+          "smoltalk2_summarize": 80,
+          "squad_evidence": 80,
+          "tulu3_wildchat": 80
+        },
+        "max_row_rate": 0.1,
+        "max_token_share": 0.12,
+        "source_limits": {
+          "local_*": {
+            "max_sample_rate": 0.01
+          },
+          "opencodeinstruct": {
+            "max_sample_rate": 0.1
+          },
+          "openmathinstruct2": {
+            "max_sample_rate": 0.12
+          }
+        }
+      },
+      "ordered_sha256": "4394e08e30edc77828d49cd4a27e5d15bb270115c7fb2eb13351e5f7fe76c2dc",
+      "results": {
+        "estimate_for_readable_train_rows": {
+          "confidence_95": [
+            0.0004055378445663561,
+            0.08498235416915943
+          ],
+          "defect_rate": null,
+          "population_rows": 177542,
+          "unresolved_range": [
+            0.030158441382884052,
+            0.03361215937637292
+          ]
+        },
+        "estimated_token_share_on_failed_rows": {
+          "scored_tokens": [
+            0.04109756306002116,
+            0.04721523920469134
+          ],
+          "stepped_tokens": null
+        },
+        "limits": {
+          "local_*/sample": {
+            "limit": 0.01,
+            "range": [
+              0.00625,
+              0.00625
+            ],
+            "status": "within"
+          },
+          "opencodeinstruct/sample": {
+            "limit": 0.1,
+            "range": [
+              0.03,
+              0.04
+            ],
+            "status": "within"
+          },
+          "openmathinstruct2/sample": {
+            "limit": 0.12,
+            "range": [
+              0.0,
+              0.0
+            ],
+            "status": "within"
+          },
+          "rows": {
+            "limit": 0.1,
+            "range": [
+              0.030158441382884052,
+              0.03361215937637292
+            ],
+            "status": "within"
+          },
+          "scored_tokens": {
+            "limit": 0.12,
+            "range": [
+              0.04109756306002116,
+              0.04721523920469134
+            ],
+            "status": "within"
+          }
+        },
+        "sample": {
+          "categories": {
+            "fail": {
+              "broken_interface": 1,
+              "changed_causality": 1,
+              "changed_instruction": 1,
+              "duplicate_type": 1,
+              "factual_drift": 1,
+              "factual_error": 3,
+              "faulty_rationale": 1,
+              "focus_brevity": 1,
+              "genre_mismatch": 1,
+              "header_fact": 1,
+              "incomplete_adaptation": 1,
+              "incomplete_answer": 1,
+              "incomplete_correction": 1,
+              "incomplete_request": 1,
+              "inconsistent_selection": 1,
+              "invented_detail": 1,
+              "invented_details": 1,
+              "invented_experience": 1,
+              "key_omission": 3,
+              "license_scope": 1,
+              "meaning_change": 1,
+              "meaning_drift": 1,
+              "meaning_shift": 2,
+              "missed_constraint": 1,
+              "missing_examples": 2,
+              "missing_title": 1,
+              "modality_shift": 2,
+              "omitted_scope": 1,
+              "omitted_time_window": 1,
+              "optimizer_conflation": 1,
+              "plot_continuity": 1,
+              "program_eligibility": 1,
+              "scheduling_detail": 1,
+              "source_attribution": 2,
+              "source_distortion": 1,
+              "source_fidelity": 1,
+              "speaker_role_merge": 1,
+              "substantive_omission": 5,
+              "task_relevance": 1,
+              "think_block_missing": 1,
+              "trigger_behavior": 1,
+              "unhandled_input": 1,
+              "unicode_case": 1,
+              "unmet_instruction": 1,
+              "unmet_style": 1,
+              "unsafe_instruction": 1,
+              "unsupported_addition": 1,
+              "unsupported_attribution": 1,
+              "unsupported_claim": 1,
+              "unsupported_premise": 1,
+              "unsupported_question": 1,
+              "unsupported_reassurance": 1,
+              "wording_fidelity": 1,
+              "wrong_attribution": 1,
+              "wrong_claim": 1,
+              "wrong_evidence": 1,
+              "wrong_framework_behavior": 1,
+              "wrong_magnitude": 1,
+              "wrong_taxonomy": 1,
+              "wrong_time": 1
+            },
+            "uncertain": {
+              "ambiguous_intent": 1,
+              "conflated_traditions": 1,
+              "empty_domain": 1,
+              "scope_overstatement": 1,
+              "unsupported_claim": 1,
+              "unsupported_comparison": 1,
+              "unsupported_grammar": 1,
+              "unsupported_motive": 1,
+              "unsupported_patronage": 1,
+              "unverified_scope": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 72,
+                "known_sum": 15164
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 1198,
+                "known_sum": 138414
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "uncertain": {
+              "scored_tokens": {
+                "known_rows": 10,
+                "known_sum": 2096
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 72,
+          "pass": 1198,
+          "pending": 0,
+          "selected": 1280,
+          "uncertain": 10
+        },
+        "strata": [
+          {
+            "categories": {
+              "fail": {
+                "changed_instruction": 1,
+                "factual_error": 1,
+                "genre_mismatch": 1,
+                "incomplete_correction": 1,
+                "invented_detail": 1,
+                "invented_details": 1,
+                "key_omission": 1,
+                "meaning_drift": 1,
+                "source_fidelity": 1,
+                "substantive_omission": 1,
+                "unsafe_instruction": 1,
+                "unsupported_addition": 1,
+                "unsupported_attribution": 1,
+                "unsupported_reassurance": 1
+              },
+              "uncertain": {
+                "unsupported_motive": 1,
+                "unverified_scope": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 14,
+                  "known_sum": 2993
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 84,
+                  "known_sum": 12396
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 230
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 14,
+            "pass": 84,
+            "pending": 0,
+            "rows": 3742,
+            "scored_tokens": {
+              "known_rows": 3742,
+              "known_sum": 622128
+            },
+            "selected": 100,
+            "source": "no_robots",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 2
+          },
+          {
+            "categories": {
+              "fail": {
+                "duplicate_type": 1,
+                "factual_error": 2,
+                "faulty_rationale": 1,
+                "incomplete_adaptation": 1,
+                "invented_experience": 1,
+                "key_omission": 1,
+                "missed_constraint": 1,
+                "optimizer_conflation": 1,
+                "plot_continuity": 1,
+                "program_eligibility": 1,
+                "substantive_omission": 1,
+                "task_relevance": 1,
+                "wrong_framework_behavior": 1,
+                "wrong_taxonomy": 1
+              },
+              "uncertain": {
+                "scope_overstatement": 1,
+                "unsupported_claim": 1,
+                "unsupported_comparison": 1,
+                "unsupported_patronage": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 15,
+                  "known_sum": 4206
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 81,
+                  "known_sum": 19439
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 4,
+                  "known_sum": 798
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 15,
+            "pass": 81,
+            "pending": 0,
+            "rows": 1155,
+            "scored_tokens": {
+              "known_rows": 1155,
+              "known_sum": 294286
+            },
+            "selected": 100,
+            "source": "helpsteer2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 4
+          },
+          {
+            "categories": {
+              "fail": {
+                "header_fact": 1,
+                "incomplete_request": 1,
+                "inconsistent_selection": 1,
+                "license_scope": 1,
+                "meaning_change": 1,
+                "meaning_shift": 1,
+                "missing_examples": 2,
+                "missing_title": 1,
+                "speaker_role_merge": 1,
+                "substantive_omission": 2,
+                "trigger_behavior": 1,
+                "unmet_instruction": 1,
+                "unmet_style": 1,
+                "unsupported_claim": 1,
+                "unsupported_question": 1,
+                "wording_fidelity": 1
+              },
+              "uncertain": {
+                "ambiguous_intent": 1,
+                "conflated_traditions": 1,
+                "unsupported_grammar": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 18,
+                  "known_sum": 5872
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 79,
+                  "known_sum": 24569
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 939
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 18,
+            "pass": 79,
+            "pending": 0,
+            "rows": 2155,
+            "scored_tokens": {
+              "known_rows": 2155,
+              "known_sum": 656024
+            },
+            "selected": 100,
+            "source": "tulu3_wildchat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 3
+          },
+          {
+            "categories": {
+              "fail": {
+                "source_attribution": 1,
+                "source_distortion": 1,
+                "wrong_claim": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 460
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 17,
+                  "known_sum": 3696
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 3,
+            "pass": 17,
+            "pending": 0,
+            "rows": 541,
+            "scored_tokens": {
+              "known_rows": 541,
+              "known_sum": 109361
+            },
+            "selected": 20,
+            "source": "smoltalk2_openhermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "changed_causality": 1,
+                "factual_drift": 1,
+                "meaning_shift": 1,
+                "source_attribution": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 4,
+                  "known_sum": 626
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 96,
+                  "known_sum": 12940
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 4,
+            "pass": 96,
+            "pending": 0,
+            "rows": 10802,
+            "scored_tokens": {
+              "known_rows": 10802,
+              "known_sum": 1345132
+            },
+            "selected": 100,
+            "source": "smoltalk2_rewrite",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "focus_brevity": 1,
+                "key_omission": 1,
+                "modality_shift": 2,
+                "omitted_scope": 1,
+                "omitted_time_window": 1,
+                "scheduling_detail": 1,
+                "substantive_omission": 1,
+                "wrong_attribution": 1,
+                "wrong_time": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 10,
+                  "known_sum": 263
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 90,
+                  "known_sum": 2075
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 10,
+            "pass": 90,
+            "pending": 0,
+            "rows": 14729,
+            "scored_tokens": {
+              "known_rows": 14729,
+              "known_sum": 336265
+            },
+            "selected": 100,
+            "source": "smoltalk2_summarize",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "incomplete_answer": 1,
+                "unsupported_premise": 1,
+                "wrong_evidence": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 154
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 97,
+                  "known_sum": 4495
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 3,
+            "pass": 97,
+            "pending": 0,
+            "rows": 15162,
+            "scored_tokens": {
+              "known_rows": 15162,
+              "known_sum": 672536
+            },
+            "selected": 100,
+            "source": "squad_evidence",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "broken_interface": 1,
+                "unicode_case": 1,
+                "wrong_magnitude": 1
+              },
+              "uncertain": {
+                "empty_domain": 1
+              }
+            },
+            "domain": "code",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 421
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 96,
+                  "known_sum": 8198
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 129
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 3,
+            "pass": 96,
+            "pending": 0,
+            "rows": 42749,
+            "scored_tokens": {
+              "known_rows": 42749,
+              "known_sum": 4371638
+            },
+            "selected": 100,
+            "source": "opencodeinstruct",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 100,
+                  "known_sum": 12975
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 100,
+            "pending": 0,
+            "rows": 12536,
+            "scored_tokens": {
+              "known_rows": 12536,
+              "known_sum": 1681424
+            },
+            "selected": 100,
+            "source": "openmathinstruct2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2447
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 263,
+            "scored_tokens": {
+              "known_rows": 263,
+              "known_sum": 33663
+            },
+            "selected": 20,
+            "source": "smoltalk2_hermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 997
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 2643,
+            "scored_tokens": {
+              "known_rows": 2643,
+              "known_sum": 134527
+            },
+            "selected": 20,
+            "source": "synth_apigen",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 100,
+                  "known_sum": 2892
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 100,
+            "pending": 0,
+            "rows": 6967,
+            "scored_tokens": {
+              "known_rows": 6967,
+              "known_sum": 201767
+            },
+            "selected": 100,
+            "source": "hotpotqa",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "unhandled_input": 1
+              }
+            },
+            "domain": "code",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 66
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 19,
+                  "known_sum": 2032
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 1,
+            "pass": 19,
+            "pending": 0,
+            "rows": 3006,
+            "scored_tokens": {
+              "known_rows": 3006,
+              "known_sum": 302260
+            },
+            "selected": 20,
+            "source": "local_code_contract",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 735
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1862,
+            "scored_tokens": {
+              "known_rows": 1862,
+              "known_sum": 67131
+            },
+            "selected": 20,
+            "source": "local_code",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1504
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 3344,
+            "scored_tokens": {
+              "known_rows": 3344,
+              "known_sum": 303145
+            },
+            "selected": 20,
+            "source": "local_code_broad",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 100,
+                  "known_sum": 8248
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 100,
+            "pending": 0,
+            "rows": 10122,
+            "scored_tokens": {
+              "known_rows": 10122,
+              "known_sum": 840659
+            },
+            "selected": 100,
+            "source": "local_if",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 721
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8357,
+            "scored_tokens": {
+              "known_rows": 8357,
+              "known_sum": 336268
+            },
+            "selected": 20,
+            "source": "local_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 915
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 3848,
+            "scored_tokens": {
+              "known_rows": 3848,
+              "known_sum": 168155
+            },
+            "selected": 20,
+            "source": "local_format_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2501
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8475,
+            "scored_tokens": {
+              "known_rows": 8475,
+              "known_sum": 1176674
+            },
+            "selected": 20,
+            "source": "local_math_word",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "think_block_missing": 1
+              }
+            },
+            "domain": "math",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 103
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 19,
+                  "known_sum": 2638
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 1,
+            "pass": 19,
+            "pending": 0,
+            "rows": 7912,
+            "scored_tokens": {
+              "known_rows": 7912,
+              "known_sum": 1177302
+            },
+            "selected": 20,
+            "source": "local_math",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1349
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8737,
+            "scored_tokens": {
+              "known_rows": 8737,
+              "known_sum": 672412
+            },
+            "selected": 20,
+            "source": "local_math_prim",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 5548
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1745,
+            "scored_tokens": {
+              "known_rows": 1745,
+              "known_sum": 504503
+            },
+            "selected": 20,
+            "source": "local_tools",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2379
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1573,
+            "scored_tokens": {
+              "known_rows": 1573,
+              "known_sum": 168135
+            },
+            "selected": 20,
+            "source": "local_python_tool",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2725
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 5117,
+            "scored_tokens": {
+              "known_rows": 5117,
+              "known_sum": 638935
+            },
+            "selected": 20,
+            "source": "local_grounded",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          }
+        ],
+        "targeted_only": {
+          "categories": {
+            "fail": {
+              "broken_interface": 2,
+              "changed_claim": 1,
+              "changed_scope": 1,
+              "unicode_case": 1,
+              "wrong_attribution": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 6,
+                "known_sum": 1329
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 24,
+                "known_sum": 2838
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 6,
+          "pass": 24,
+          "pending": 0,
+          "selected": 30,
+          "uncertain": 0
+        }
+      },
+      "review_sha256": [
+        "5343e52177d52282541dd03742e025d61faacbb1ecab5df358e09304c01ad133",
+        "96e2b9306f66df34b070fde61fbb4ae68ae049c5022eaf451d52ae8878d2dad5"
+      ],
+      "rows": 1310,
+      "seed": 431275,
+      "stage": "pre",
+      "train_sha256": "adeceae72934380b5327cde477971304925680ee4c0b11b05daffe330ab0f3d8",
+      "votes_sha256": "bef29df61dbf2c7c18294f0a8dd854a9bd49a58dfed87ab75ef2ed06b1d8af4e"
+    },
+    {
+      "assessed": 1333,
+      "audit_id": "9e78f10f9fdb14be7338339d5eeddebe1d6f173987080be18aff39277c031d0e",
+      "bootstrap": {
+        "audit": "9e78f10f9fdb14be7338339d5eeddebe1d6f173987080be18aff39277c031d0e",
+        "count": 10000,
+        "rows": {
+          "estimate": [
+            0.035107824459750414,
+            0.04311157830659797
+          ],
+          "percentile_95": [
+            [
+              0.022442944064300127,
+              0.04918136265767846
+            ],
+            [
+              0.029494675004790943,
+              0.05858268044955978
+            ]
+          ]
+        },
+        "scored_tokens": {
+          "estimate": [
+            0.04663958768029317,
+            0.05800781261256335
+          ],
+          "percentile_95": [
+            [
+              0.029640407072326548,
+              0.06647067248853397
+            ],
+            [
+              0.03975436581675637,
+              0.07903603634111504
+            ]
+          ]
+        },
+        "seed": 441275,
+        "sha": "6b169a6bc3727717cf225ea444a493cced92d955e8cfd1943276623b589f5b72"
+      },
+      "case": "r03",
+      "held": 137,
+      "limits": {
+        "extra_per_source": {
+          "helpsteer2": 80,
+          "hotpotqa": 80,
+          "local_if": 80,
+          "no_robots": 80,
+          "opencodeinstruct": 80,
+          "openmathinstruct2": 80,
+          "smoltalk2_rewrite": 80,
+          "smoltalk2_summarize": 80,
+          "squad_evidence": 80,
+          "tulu3_wildchat": 80
+        },
+        "max_row_rate": 0.1,
+        "max_token_share": 0.12,
+        "source_limits": {
+          "local_*": {
+            "max_sample_rate": 0.01
+          },
+          "opencodeinstruct": {
+            "max_sample_rate": 0.1
+          },
+          "openmathinstruct2": {
+            "max_sample_rate": 0.12
+          }
+        }
+      },
+      "ordered_sha256": "27fe0d9ef5653a82c291787f95e4101ef934df8dc1a03a2f2a5b5725ef103e3a",
+      "results": {
+        "estimate_for_readable_train_rows": {
+          "confidence_95": [
+            0.00041709409417308276,
+            0.09448038295161378
+          ],
+          "defect_rate": null,
+          "population_rows": 177418,
+          "unresolved_range": [
+            0.03510782445975042,
+            0.04311157830659797
+          ]
+        },
+        "estimated_token_share_on_failed_rows": {
+          "scored_tokens": [
+            0.04663958768029317,
+            0.05800781261256335
+          ],
+          "stepped_tokens": null
+        },
+        "limits": {
+          "local_*/sample": {
+            "limit": 0.01,
+            "range": [
+              0.00625,
+              0.0125
+            ],
+            "status": "unresolved"
+          },
+          "opencodeinstruct/sample": {
+            "limit": 0.1,
+            "range": [
+              0.05,
+              0.06
+            ],
+            "status": "within"
+          },
+          "openmathinstruct2/sample": {
+            "limit": 0.12,
+            "range": [
+              0.01,
+              0.02
+            ],
+            "status": "within"
+          },
+          "rows": {
+            "limit": 0.1,
+            "range": [
+              0.03510782445975042,
+              0.04311157830659797
+            ],
+            "status": "within"
+          },
+          "scored_tokens": {
+            "limit": 0.12,
+            "range": [
+              0.04663958768029317,
+              0.05800781261256335
+            ],
+            "status": "within"
+          }
+        },
+        "sample": {
+          "categories": {
+            "fail": {
+              "added_answer": 1,
+              "broken_interface": 2,
+              "category_error": 1,
+              "category_mismatch": 1,
+              "changed_action": 1,
+              "changed_commitment": 1,
+              "evidence_strength": 1,
+              "extraction_format": 1,
+              "fabricated_evidence": 1,
+              "factual_error": 5,
+              "faulty_procedure": 1,
+              "fidelity": 1,
+              "format_instruction": 1,
+              "incomplete_extraction": 1,
+              "incorrect_reasoning": 1,
+              "invented_experience": 1,
+              "invented_qualifications": 1,
+              "lost_timing": 1,
+              "material_omission": 1,
+              "meaning_change": 1,
+              "meaning_omission": 1,
+              "meaning_shift": 1,
+              "misleading_advice": 1,
+              "misleading_distinction": 1,
+              "misleading_purpose": 1,
+              "mismatched_recommendations": 1,
+              "missing_check": 1,
+              "missing_design": 1,
+              "missing_examples": 3,
+              "missing_input": 1,
+              "missing_invitee": 1,
+              "missing_main_point": 1,
+              "modality": 1,
+              "modality_change": 1,
+              "omitted_detail": 1,
+              "recursion_limit": 2,
+              "rewrite_fidelity": 1,
+              "rhyme_scheme": 1,
+              "scope_shift": 2,
+              "source_fidelity": 2,
+              "status_shift": 1,
+              "style_mismatch": 1,
+              "substantive_omission": 8,
+              "tone_mismatch": 1,
+              "translation_fidelity": 1,
+              "unbounded_recursion": 1,
+              "unmet_instruction": 1,
+              "unsupported_claim": 1,
+              "unsupported_detail": 1,
+              "unsupported_generalization": 1,
+              "unsupported_personal_claim": 1,
+              "unsupported_status": 1,
+              "wrong_payment_guidance": 1,
+              "wrong_reasoning": 1,
+              "wrong_rule": 1,
+              "wrong_security_advice": 1,
+              "wrong_step": 1
+            },
+            "uncertain": {
+              "ambiguous_gap": 1,
+              "ambiguous_notation": 1,
+              "ambiguous_premise": 1,
+              "distinctness": 1,
+              "draft_history": 1,
+              "evidence_gap": 1,
+              "historical_priority": 1,
+              "interval_semantics": 1,
+              "learning_effect": 1,
+              "model_capability": 1,
+              "procedural_detail": 1,
+              "product_scope": 1,
+              "uncertain_attribution": 1,
+              "uncertain_date": 1,
+              "unsupported_book_details": 1,
+              "unverified_cause": 1,
+              "unverified_claim": 1,
+              "unverified_fact": 1,
+              "unverified_personal_claim": 1,
+              "unverified_statistics": 1,
+              "unverified_timeline": 1,
+              "unverified_usage": 1,
+              "usage_assumption": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 74,
+                "known_sum": 14459
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 1203,
+                "known_sum": 145539
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "uncertain": {
+              "scored_tokens": {
+                "known_rows": 23,
+                "known_sum": 3830
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 74,
+          "pass": 1203,
+          "pending": 0,
+          "selected": 1300,
+          "uncertain": 23
+        },
+        "strata": [
+          {
+            "categories": {
+              "fail": {
+                "category_mismatch": 1,
+                "meaning_shift": 1,
+                "missing_design": 1,
+                "modality_change": 1,
+                "rhyme_scheme": 1,
+                "scope_shift": 1,
+                "source_fidelity": 1,
+                "substantive_omission": 1,
+                "tone_mismatch": 1,
+                "unmet_instruction": 1,
+                "unsupported_personal_claim": 1
+              },
+              "uncertain": {
+                "draft_history": 1,
+                "historical_priority": 1,
+                "unverified_cause": 1,
+                "unverified_timeline": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 11,
+                  "known_sum": 1508
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 85,
+                  "known_sum": 13795
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 4,
+                  "known_sum": 522
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 11,
+            "pass": 85,
+            "pending": 0,
+            "rows": 3651,
+            "scored_tokens": {
+              "known_rows": 3651,
+              "known_sum": 605421
+            },
+            "selected": 100,
+            "source": "no_robots",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 4
+          },
+          {
+            "categories": {
+              "fail": {
+                "category_error": 1,
+                "factual_error": 1,
+                "misleading_advice": 1,
+                "misleading_distinction": 1,
+                "misleading_purpose": 1,
+                "scope_shift": 1,
+                "source_fidelity": 1,
+                "status_shift": 1,
+                "style_mismatch": 1,
+                "substantive_omission": 4,
+                "unsupported_claim": 1,
+                "wrong_payment_guidance": 1,
+                "wrong_security_advice": 1
+              },
+              "uncertain": {
+                "uncertain_date": 1,
+                "unverified_claim": 1,
+                "unverified_personal_claim": 1,
+                "unverified_statistics": 1,
+                "unverified_usage": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 16,
+                  "known_sum": 4512
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 79,
+                  "known_sum": 20105
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 5,
+                  "known_sum": 627
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 16,
+            "pass": 79,
+            "pending": 0,
+            "rows": 1050,
+            "scored_tokens": {
+              "known_rows": 1050,
+              "known_sum": 269282
+            },
+            "selected": 100,
+            "source": "helpsteer2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 5
+          },
+          {
+            "categories": {
+              "fail": {
+                "added_answer": 1,
+                "fabricated_evidence": 1,
+                "factual_error": 2,
+                "format_instruction": 1,
+                "invented_experience": 1,
+                "invented_qualifications": 1,
+                "meaning_omission": 1,
+                "mismatched_recommendations": 1,
+                "missing_examples": 3,
+                "missing_input": 1,
+                "omitted_detail": 1,
+                "substantive_omission": 1,
+                "translation_fidelity": 1,
+                "unsupported_status": 1
+              },
+              "uncertain": {
+                "ambiguous_notation": 1,
+                "learning_effect": 1,
+                "model_capability": 1,
+                "procedural_detail": 1,
+                "product_scope": 1,
+                "unverified_fact": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 17,
+                  "known_sum": 4808
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 77,
+                  "known_sum": 21921
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 6,
+                  "known_sum": 1449
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 17,
+            "pass": 77,
+            "pending": 0,
+            "rows": 2012,
+            "scored_tokens": {
+              "known_rows": 2012,
+              "known_sum": 613793
+            },
+            "selected": 100,
+            "source": "tulu3_wildchat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 6
+          },
+          {
+            "categories": {
+              "fail": {
+                "factual_error": 1,
+                "faulty_procedure": 1,
+                "wrong_reasoning": 1,
+                "wrong_rule": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 4,
+                  "known_sum": 671
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 16,
+                  "known_sum": 4388
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 4,
+            "pass": 16,
+            "pending": 0,
+            "rows": 496,
+            "scored_tokens": {
+              "known_rows": 496,
+              "known_sum": 100884
+            },
+            "selected": 20,
+            "source": "smoltalk2_openhermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "factual_error": 1
+              },
+              "uncertain": {
+                "uncertain_attribution": 1,
+                "unsupported_book_details": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 330
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 17,
+                  "known_sum": 5014
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 539
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 1,
+            "pass": 17,
+            "pending": 0,
+            "rows": 348,
+            "scored_tokens": {
+              "known_rows": 348,
+              "known_sum": 92496
+            },
+            "selected": 20,
+            "source": "tulu3_oasst1",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 2
+          },
+          {
+            "categories": {
+              "fail": {
+                "changed_action": 1,
+                "changed_commitment": 1,
+                "evidence_strength": 1,
+                "meaning_change": 1,
+                "rewrite_fidelity": 1,
+                "unsupported_detail": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 6,
+                  "known_sum": 1125
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 94,
+                  "known_sum": 12487
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 6,
+            "pass": 94,
+            "pending": 0,
+            "rows": 10830,
+            "scored_tokens": {
+              "known_rows": 10830,
+              "known_sum": 1345170
+            },
+            "selected": 100,
+            "source": "smoltalk2_rewrite",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "fidelity": 1,
+                "lost_timing": 1,
+                "material_omission": 1,
+                "missing_invitee": 1,
+                "missing_main_point": 1,
+                "modality": 1,
+                "substantive_omission": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 7,
+                  "known_sum": 163
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 93,
+                  "known_sum": 2079
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 7,
+            "pass": 93,
+            "pending": 0,
+            "rows": 14725,
+            "scored_tokens": {
+              "known_rows": 14725,
+              "known_sum": 336278
+            },
+            "selected": 100,
+            "source": "smoltalk2_summarize",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "extraction_format": 1,
+                "incomplete_extraction": 1,
+                "substantive_omission": 1
+              },
+              "uncertain": {
+                "ambiguous_premise": 1
+              }
+            },
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 3,
+                  "known_sum": 175
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 96,
+                  "known_sum": 4289
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 51
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 3,
+            "pass": 96,
+            "pending": 0,
+            "rows": 15167,
+            "scored_tokens": {
+              "known_rows": 15167,
+              "known_sum": 672567
+            },
+            "selected": 100,
+            "source": "squad_evidence",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {
+              "fail": {
+                "broken_interface": 2,
+                "recursion_limit": 2,
+                "unbounded_recursion": 1
+              },
+              "uncertain": {
+                "distinctness": 1
+              }
+            },
+            "domain": "code",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 5,
+                  "known_sum": 592
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 94,
+                  "known_sum": 9552
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 123
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 5,
+            "pass": 94,
+            "pending": 0,
+            "rows": 42704,
+            "scored_tokens": {
+              "known_rows": 42704,
+              "known_sum": 4371562
+            },
+            "selected": 100,
+            "source": "opencodeinstruct",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {
+              "fail": {
+                "incorrect_reasoning": 1
+              },
+              "uncertain": {
+                "usage_assumption": 1
+              }
+            },
+            "domain": "math",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 103
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 98,
+                  "known_sum": 13454
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 137
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 1,
+            "pass": 98,
+            "pending": 0,
+            "rows": 12540,
+            "scored_tokens": {
+              "known_rows": 12540,
+              "known_sum": 1681390
+            },
+            "selected": 100,
+            "source": "openmathinstruct2",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {
+              "fail": {
+                "unsupported_generalization": 1
+              }
+            },
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 147
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 19,
+                  "known_sum": 2612
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 1,
+            "pass": 19,
+            "pending": 0,
+            "rows": 263,
+            "scored_tokens": {
+              "known_rows": 263,
+              "known_sum": 33663
+            },
+            "selected": 20,
+            "source": "smoltalk2_hermes",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 984
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 2644,
+            "scored_tokens": {
+              "known_rows": 2644,
+              "known_sum": 134542
+            },
+            "selected": 20,
+            "source": "synth_apigen",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "uncertain": {
+                "evidence_gap": 1
+              }
+            },
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 99,
+                  "known_sum": 2780
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 1,
+                  "known_sum": 28
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 99,
+            "pending": 0,
+            "rows": 6974,
+            "scored_tokens": {
+              "known_rows": 6974,
+              "known_sum": 201764
+            },
+            "selected": 100,
+            "source": "hotpotqa",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 1
+          },
+          {
+            "categories": {
+              "uncertain": {
+                "ambiguous_gap": 1,
+                "interval_semantics": 1
+              }
+            },
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 18,
+                  "known_sum": 1991
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "uncertain": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 354
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 18,
+            "pending": 0,
+            "rows": 2921,
+            "scored_tokens": {
+              "known_rows": 2921,
+              "known_sum": 302425
+            },
+            "selected": 20,
+            "source": "local_code_contract",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 2
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 715
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1862,
+            "scored_tokens": {
+              "known_rows": 1862,
+              "known_sum": 67131
+            },
+            "selected": 20,
+            "source": "local_code",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "code",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1758
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 3344,
+            "scored_tokens": {
+              "known_rows": 3344,
+              "known_sum": 303145
+            },
+            "selected": 20,
+            "source": "local_code_broad",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 100,
+                  "known_sum": 8266
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 100,
+            "pending": 0,
+            "rows": 10122,
+            "scored_tokens": {
+              "known_rows": 10122,
+              "known_sum": 840659
+            },
+            "selected": 100,
+            "source": "local_if",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 775
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8357,
+            "scored_tokens": {
+              "known_rows": 8357,
+              "known_sum": 336268
+            },
+            "selected": 20,
+            "source": "local_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "chat",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 830
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 3848,
+            "scored_tokens": {
+              "known_rows": 3848,
+              "known_sum": 168155
+            },
+            "selected": 20,
+            "source": "local_format_chat",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2919
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8475,
+            "scored_tokens": {
+              "known_rows": 8475,
+              "known_sum": 1176674
+            },
+            "selected": 20,
+            "source": "local_math_word",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {
+              "fail": {
+                "missing_check": 1,
+                "wrong_step": 1
+              }
+            },
+            "domain": "math",
+            "exposure_by_verdict": {
+              "fail": {
+                "scored_tokens": {
+                  "known_rows": 2,
+                  "known_sum": 325
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              },
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 18,
+                  "known_sum": 2690
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 2,
+            "pass": 18,
+            "pending": 0,
+            "rows": 7912,
+            "scored_tokens": {
+              "known_rows": 7912,
+              "known_sum": 1177291
+            },
+            "selected": 20,
+            "source": "local_math",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "math",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 1371
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 8738,
+            "scored_tokens": {
+              "known_rows": 8738,
+              "known_sum": 672480
+            },
+            "selected": 20,
+            "source": "local_math_prim",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 5838
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1745,
+            "scored_tokens": {
+              "known_rows": 1745,
+              "known_sum": 504503
+            },
+            "selected": 20,
+            "source": "local_tools",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "tools",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2551
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 1573,
+            "scored_tokens": {
+              "known_rows": 1573,
+              "known_sum": 168135
+            },
+            "selected": 20,
+            "source": "local_python_tool",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          },
+          {
+            "categories": {},
+            "domain": "grounded",
+            "exposure_by_verdict": {
+              "pass": {
+                "scored_tokens": {
+                  "known_rows": 20,
+                  "known_sum": 2375
+                },
+                "stepped_tokens": {
+                  "known_rows": 0,
+                  "known_sum": 0
+                }
+              }
+            },
+            "fail": 0,
+            "pass": 20,
+            "pending": 0,
+            "rows": 5117,
+            "scored_tokens": {
+              "known_rows": 5117,
+              "known_sum": 638933
+            },
+            "selected": 20,
+            "source": "local_grounded",
+            "stepped_tokens": {
+              "known_rows": 0,
+              "known_sum": 0
+            },
+            "stratum": null,
+            "uncertain": 0
+          }
+        ],
+        "targeted_only": {
+          "categories": {
+            "fail": {
+              "hardcoded_dimensions": 1,
+              "missing_io": 2,
+              "missing_unreviewed_products": 1,
+              "omitted_collaboration_scope": 1,
+              "unsupported_cause": 1
+            },
+            "uncertain": {
+              "case_ambiguity": 1,
+              "evaluation_order": 1
+            }
+          },
+          "exposure_by_verdict": {
+            "fail": {
+              "scored_tokens": {
+                "known_rows": 6,
+                "known_sum": 978
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "pass": {
+              "scored_tokens": {
+                "known_rows": 25,
+                "known_sum": 3180
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            },
+            "uncertain": {
+              "scored_tokens": {
+                "known_rows": 2,
+                "known_sum": 216
+              },
+              "stepped_tokens": {
+                "known_rows": 0,
+                "known_sum": 0
+              }
+            }
+          },
+          "fail": 6,
+          "pass": 25,
+          "pending": 0,
+          "selected": 33,
+          "uncertain": 2
+        }
+      },
+      "review_sha256": [
+        "6b169a6bc3727717cf225ea444a493cced92d955e8cfd1943276623b589f5b72",
+        "56f315e62fb282cb5796950d9c06d9b829c01f1e22d0e7d893e98c11e5aace49"
+      ],
+      "rows": 1333,
+      "seed": 441275,
+      "stage": "pre",
+      "train_sha256": "e32823dafe9c130f5863383ef4844693b18ec86283ee2a6ef2b38b18f27ca2f3",
+      "votes_sha256": "af51afd5e5f16db9c44f5f0716c20d19f1cf2db30c2f2accbe7abb7305778655"
+    }
+  ],
+  "batch_seed": 42,
+  "case": "r03",
+  "config_sha256": "e4eab4eadecb5bdd410905c173ea4044def6dcaf8116804d7db1ad297a879be9",
+  "frozen_controls_sha256": "9989c892133a6b7a4d41a29ddf02cc67287d58b2b9e6693d169146db5ad7ecd1",
+  "hold_keys": 31473,
+  "holds_sha256": "7e6befc96394c57b71be4b285e1d78f09d766bf4292acba8567ddfe80f7debe6",
+  "order_sha256": "c473685e54f26382fb3c51324d5b944967143d83d93a927954eec19a0c0791f3",
+  "outside_screen_future_partition": [
+    {
+      "family": "4b2291f20e7a14232099495142d592c64c3f61f7c14bcc37b1a46042af4eb88c",
+      "offset": 407,
+      "prompt": "3cdb28fea268f4c1d5049b94bf3dc020bab4db84c477220b87c55c67f63b1c34",
+      "scored": 84,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "621ea419457e13c4101c1e726fbbff1ffae61254380fc6da76fb19f422d8f20f",
+      "offset": 749,
+      "prompt": "75363959e01c8a61c09095ebf2d82d5eeaff19d1a32247b83784ccfd710113c9",
+      "scored": 123,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "fa5f5204070f098ee3547379efbc2a760a290d54981a56dbce7a58c9fab7df88",
+      "offset": 910,
+      "prompt": "9c811ed634f17baeea964aa6ac49d560b14ce3b96c539ef0e2512bf806e28582",
+      "scored": 425,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "adde7a6c4e911728d78db000e61885b1a65fa8ca9eeaf78a6ac42d85909892bb",
+      "offset": 1072,
+      "prompt": "38d6a5cae557b95972da9454f4cadcebaa4187cec5aeeb38a9f30128ff7f7bd0",
+      "scored": 82,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "0953541feeef13e0b5cc90ad048ab1db28189fa52f875c690b8a64362b7bd02e",
+      "offset": 1329,
+      "prompt": "afb764be399ec4ce3feeda47a807d75d7c797afffdf69a8bd4592c916756a0a4",
+      "scored": 363,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "95344df71d627e310c18a38c630a087ba60e6d79f9bc8e30f5cbb8e2dc150116",
+      "offset": 1345,
+      "prompt": "25f49ce4a840e1575e4b80e6f41f2fc6e41e837d22f64b32a4b01d8bf6c3e476",
+      "scored": 270,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "75af03057a0a67a984262f5621e528430d0bcd4f1f81100d58988bf7f8680b06",
+      "offset": 1487,
+      "prompt": "b445fb33a630e272cb90f366e89766a3dddc31fe88cebbad74a5a57378c48b36",
+      "scored": 439,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "8f7b7232df1a74a4383cb2315fa98ad894ce75f3e718ea893fab32ab0626ca20",
+      "offset": 1687,
+      "prompt": "b7e07bcc71d5fe1d0acdeafc0c8a657f294d70dd9c1cd0c623ed19830290219a",
+      "scored": 139,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "55fd275a6a3699f61607f2bd4866b913a2f2dff7f7bda1c0204169c37c8994f4",
+      "offset": 1818,
+      "prompt": "b74881fa221e57890b88e22136cf843f7a2dca12f37efe08ea625d385fbae68a",
+      "scored": 122,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "af85951a3fd3b2f0ba53172fd157861198cda6d2a20db1e7651f622c0bce9bad",
+      "offset": 1956,
+      "prompt": "7f8a07bee44a2bdc272a897cae29f9b492ca3726d1cf581728d6885e24783148",
+      "scored": 411,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "d4714d5ce44c96359a2d008d7cf4938745331038d4cc0f45d6946b85046eb052",
+      "offset": 2098,
+      "prompt": "a005536a4d7673a7ef60183852cc88913c9b499e8d32744cc0270bc6fba7f40b",
+      "scored": 103,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "a089e23601f2b27047110989a442011368beb8e8c0630ec8c511fd86be8bf0e7",
+      "offset": 2288,
+      "prompt": "f67309dbf31782bfa75b775780bef48e3228d3654e32a34e8455704d7c27aeb6",
+      "scored": 495,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "0afe07696169bfbeae77824272a72684b66b584edb71aa806c795953ce8648da",
+      "offset": 2342,
+      "prompt": "5e5fe17c5020d016a70ff03dd4270c46eed63f3addad7177943f5fb9efd0c708",
+      "scored": 123,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "1dbfcdb25222e0406ab7eb55d0a4b4b39e8f6781ec0901cbbc2dc9f87db03b8a",
+      "offset": 2452,
+      "prompt": "1dbfcdb25222e0406ab7eb55d0a4b4b39e8f6781ec0901cbbc2dc9f87db03b8a",
+      "scored": 357,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "3494bd9c091235fa357c07faad166d02eef498f6a95ebd19afb6b0a7a665de1b",
+      "offset": 2848,
+      "prompt": "2950d0e5068f89b7735d00f0f497bb1f168edac28a661984ed2259b5d03346a3",
+      "scored": 76,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "2d0ded4304bd2afb34d49ec4d6c281161c9df598ee5be8b8b84d55e72c721eea",
+      "offset": 3002,
+      "prompt": "45ad30258d18cb20e7f944c6ea2cd6607276b7e12a9d52d8be6f79b52d798f28",
+      "scored": 141,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "34fecdf703b8ad2f876693094dc38585462cdd57a5310c704947c644582fe084",
+      "offset": 3077,
+      "prompt": "7210d7522c7bc97276cafff17dec0e8ade28ab617ee352a19cbcb80555573f4c",
+      "scored": 297,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "b7f1088140135be3365700b3dc907ad893b446be8112dea0f34998d8c7656ce1",
+      "offset": 3254,
+      "prompt": "87696f8fd6a64b79df20e8c400fd6e8d467eedecf9d669ca06a1fa152420ebb2",
+      "scored": 489,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "41903a424c3229587c5fe7ec1e57bc9b0ba8af993eb1394ec6e728011643517f",
+      "offset": 3431,
+      "prompt": "73f4e2aea1aa71db73225c78073bce40ddd024ffe5c3a6ad41ba64427f71a571",
+      "scored": 427,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "3795c78768d3cbcd4429d13678b3f108a76bc79ad371e54b33e2d793ed33661a",
+      "offset": 4169,
+      "prompt": "1919abbfe1c023b5ab56b407314bd83894f9b1b67e770aad44f799fca6fcbf67",
+      "scored": 502,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "841f20f3e458a848d392a5213bac9bcd102af9866ce6cb6f37c2650d061a6556",
+      "offset": 4286,
+      "prompt": "54261107dc1b7f81c4fa6d5422812021599509de9288cbb5bae3aeb9b9b91354",
+      "scored": 96,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "590fdcaf8b1fcfc8598ae313a33ebb7bd95be7611f386fad830e06ebe8a41a64",
+      "offset": 4375,
+      "prompt": "af9b08fd04ceb1f4887357c8c48fbc2a51b6f5919f305f39a172ac2736206738",
+      "scored": 156,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "5dc086f25f330949db359420942827afbc6a80fba818e32461e21ec573296592",
+      "offset": 4532,
+      "prompt": "136bf8cb81555e5d5f7ff5fa98f43a79b31cd7aa64f42a9f44b3f8c100573971",
+      "scored": 99,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "8f5e1ba0ea67890d44626d94e4aa978c7eaf776bb13897a832f807f8decb9d90",
+      "offset": 4543,
+      "prompt": "fac0e03f171ba32d308e4419aa8a5e7990bf91b3564650752bea945c1d03af87",
+      "scored": 242,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "d33359454aa15a45abf080ee5b9ff3cbdfc60d65dccea346243c450cc7ef8995",
+      "offset": 5863,
+      "prompt": "e277ce219f03d70b9ce03186b3200884cb32710e01a398bdac3ea838d4effe32",
+      "scored": 333,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "813d699f07720a6546621ab488a2024e4c096f41d55ba2f07d7c1bc6b2363559",
+      "offset": 6048,
+      "prompt": "7635ac81d4a530d71cff191bdcc557ba240c2fb7bd88a1807393b019b02fa1b5",
+      "scored": 470,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "3fa5f05315fbaa19e51ddaee8a30cd537cf9ca38ac616b2304153aaf809795ff",
+      "offset": 6239,
+      "prompt": "65e63f66853ef87959b7c4e5e361b4993df96330173202daba9b28cd9f4bf216",
+      "scored": 63,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "7b04fae50c20fe3b6d418934362945bc0da9754720a665bb194874aab4c3aa93",
+      "offset": 6288,
+      "prompt": "dc08a79011019c2f730bb1b9dbf7eccc14de358424aa835966c6885c90594f62",
+      "scored": 184,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "3322d6eb0ace25745a50615edbcf10cb425c4961d4598111203d35d33eca07e0",
+      "offset": 6631,
+      "prompt": "d13f29f60caf07defa54d86383d4c58b86e0127529a5efaf6e1d8fe23318e1d3",
+      "scored": 93,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "f4f32bf979f63e1279fe7e88be0b1443316db56b6e2c276d9c8e1ad2f07d5557",
+      "offset": 6816,
+      "prompt": "c886a05f4af9bdbe1758380e397b5a876c1e4a7f0f3cb05b2bcde9bbf23e28c5",
+      "scored": 299,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    },
+    {
+      "family": "9c69d299b280aa405f83e33c272337ee909d02f349c9d65782a53e0c7584e77e",
+      "offset": 6837,
+      "prompt": "b63ef8f7e9765a1e29692792e4726520c8cca089d41da5a505363d9fd653fb75",
+      "scored": 257,
+      "shard": 41,
+      "source": "tulu3_oasst1"
+    }
+  ],
+  "preview_rows": 177418,
+  "preview_scored": 16814611,
+  "preview_sha256": "e32823dafe9c130f5863383ef4844693b18ec86283ee2a6ef2b38b18f27ca2f3",
+  "reserve_only_shards": [
+    {
+      "path": "SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "3a9b259b3a3f4b399a571e8760cc1ed0b668a73920b2f2bda6722a11195c9e58",
+      "size": 899491
+    }
+  ],
+  "reserve_sha256": "b9035d663ee31dd4fbff9104ddad2f96d600751fca68551f5c6b393c757c94c4",
+  "reserved": 10366,
+  "reserved_rendered_sha256": "9f420aff08541bf993d6e530efea0080ebd74b53a29ad565fbda21e68f5fd88a",
+  "schema": 2,
+  "screen_sha256": "a270c29e3b0aedf6578910f22deb978d997cbd467e2adff302314c4e05ac818f",
+  "screened": 161109,
+  "shards": [
+    {
+      "path": "data/train-00011-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "266733a7eca8c245defc555b21345de524c5a294c557f50919c4e2f0183167d1",
+      "size": 154017621
+    },
+    {
+      "path": "data/train-00016-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "74b6ec1be10956f97fd19e9066d6740557f85176e023d8578e4b67a25b36d96a",
+      "size": 139989167
+    },
+    {
+      "path": "data/train-00014-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a2500ad51a54d0e62a96655a7dd468ff52f288ea3a02c7b380ded207d868a776",
+      "size": 154560043
+    },
+    {
+      "path": "data/train-00005-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c60c3fd7160709a0ac6a3e23ff9d1fe8ff3d8810b1fea12d61741ca6710bd3bd",
+      "size": 117103252
+    },
+    {
+      "path": "data/train-00010-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c887eb84ebc90ff8b16db7f896d5b3386e4f315fea1ee7c97feece19da288ac7",
+      "size": 132511783
+    },
+    {
+      "path": "data/train-00007-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2839de0d6c4d1691710dbc63f43cd816e7c02a943f8e2c07087bbf5fa26172ce",
+      "size": 113867035
+    },
+    {
+      "path": "data/train-00025-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "e24337755630b41911f8303882c52aa46dfec3a499616110d38e5b34825d7a37",
+      "size": 145021888
+    },
+    {
+      "path": "data/train-00017-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7bf03f8606c18a93ca5e07b6af252e30de46b5609b2aa60133d8fe78c4c30154",
+      "size": 154488894
+    },
+    {
+      "path": "data/train-00024-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "5a7d6cee09d56a30fdb6629d6e2ef4ad5f24d2e19c07c8ecb4d8e9e1df106c0a",
+      "size": 150058021
+    },
+    {
+      "path": "data/train-00027-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7f8987c9f00ff21c87bf50503c82152f2fd17684f7a42fd83632373ae395c691",
+      "size": 145240836
+    },
+    {
+      "path": "data/train-00029-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "e50ae799468e3b41cb180155f70ce21ad6fcbdd6081c67cd1f97cc1aaf2bfa1a",
+      "size": 146291069
+    },
+    {
+      "path": "data/train-00003-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "19aed4cc15ea04b3e9d842cb5bed9222fd4b0b84d59a206d4768642a27a82046",
+      "size": 118088378
+    },
+    {
+      "path": "data/train-00002-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "3fe342d7fb8616f4619a1f9183b71b42d9da3f5e68b9d1ca6d3afd6dbaee5037",
+      "size": 115849397
+    },
+    {
+      "path": "data/train-00015-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "7c610eec02f39206a87aa9a897f0b9b5764816d57b9c0a0cba3ab970127162c2",
+      "size": 149728149
+    },
+    {
+      "path": "data/train-00028-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a454c4dbaaada41a018398c3b831bf5395b4e29a20f6c966cce4134258eb310c",
+      "size": 153829646
+    },
+    {
+      "path": "data/train-00001-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2e822b1c8503683ab58aafe9eccbc546925f87bec45ced9b6040a43275e1d1d0",
+      "size": 117050851
+    },
+    {
+      "path": "data/train-00022-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "b455bbb48193d0d05c59d1389c32e1d944ac454624f6716111968f1690c0886e",
+      "size": 145842408
+    },
+    {
+      "path": "data/train-00019-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "a524fd4e65679b2f63c72cf34d34d0b9fde602cb91e47f30aa4cce20440d2120",
+      "size": 138179442
+    },
+    {
+      "path": "data/train-00004-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "f25821f82620fa5687d914e20c5ced9639618597f8312b2839ab9fabc1ff6916",
+      "size": 118220482
+    },
+    {
+      "path": "data/train-00013-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "2dc8c89d6577b336fb0393436bd0b7706d2a7c1c1ab3a96358d36fa2c7afc83c",
+      "size": 147068255
+    },
+    {
+      "path": "data/train-00000-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "342757e0c6b706c8f68cf0a867ead5c417d0273726453dbcfc934f5c3c6ca891",
+      "size": 133476478
+    },
+    {
+      "path": "data/train-00021-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "87834c5f7e71d161a2c8478add66ee72682791d5741a21bdf67031244f823d5f",
+      "size": 149873743
+    },
+    {
+      "path": "data/train-00012-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "652d565412829057df94cfefe419a009b2b9fff468e7aeafcfadc31573d4985a",
+      "size": 141178042
+    },
+    {
+      "path": "data/train-00009-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c68c0fd487bdbfffef143ce898cc4af4f1dcae411099917d61484e7e47d331b7",
+      "size": 127106336
+    },
+    {
+      "path": "data/train-00018-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "4fb17d9a99408916ab6acd1d8ad63d7d1c918e4881c715bb6e16f1e1c95d6d04",
+      "size": 131210694
+    },
+    {
+      "path": "data/train-00031-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "af0e8dbea0889b57651e9f7ac15e74ceee39cb8c33cbcaacfd443443ba26993c",
+      "size": 151902635
+    },
+    {
+      "path": "data/train-00008-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "068b8d894e8a4c4ac98c50eb47677fa457a316481ca9e9fb35957c8a065cd0e3",
+      "size": 121029590
+    },
+    {
+      "path": "data/train-00006-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "0d75dcebe8848f719c1feee7ec73752359a2e22a97596f86928462ea4cf75210",
+      "size": 120968358
+    },
+    {
+      "path": "data/train-00026-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "d4be4c94965f09ede41a91154240bf495a0508247bbc57b9186a072858de3e1b",
+      "size": 149860137
+    },
+    {
+      "path": "data/train-00030-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "1905b83021f20f14acd93a294a363c79e2e8ba67fd619401cafebfb30c03019d",
+      "size": 144841412
+    },
+    {
+      "path": "data/train-00023-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "5ce7d1297f3e970b94209e2c7c997336cb39a6599fc14c7dda4d38f2fc14aa50",
+      "size": 154577297
+    },
+    {
+      "path": "data/train-00020-of-00050.parquet",
+      "repo": "nvidia/OpenCodeInstruct",
+      "revision": "8f3ba5bafe4d6e8db46082cf7ae6741bc370604d",
+      "sha256": "c00b39b733ea7ae0141b7402b5e4c78645ceb72fe5479a5e669df20e0d74f992",
+      "size": 153999706
+    },
+    {
+      "path": "train.jsonl.gz",
+      "repo": "nvidia/HelpSteer2",
+      "revision": "990b2711a36180dd19d9c94b8627844866f8982a",
+      "sha256": "c0d7e91d738d42e8a08070db26c4c09a9c7631308e1f0fd380ff43d130c9f713",
+      "size": 11315813
+    },
+    {
+      "path": "distractor/train-00000-of-00002.parquet",
+      "repo": "hotpotqa/hotpot_qa",
+      "revision": "1908d6afbbead072334abe2965f91bd2709910ab",
+      "sha256": "76d3bb3048a7cc73c1958107c0c5872a00d7e7d00c105b81e92f6769e7822e68",
+      "size": 165624177
+    },
+    {
+      "path": "distractor/train-00001-of-00002.parquet",
+      "repo": "hotpotqa/hotpot_qa",
+      "revision": "1908d6afbbead072334abe2965f91bd2709910ab",
+      "sha256": "713661628434fbb19fff7392e2e321e4ed107e3c7c7784d0690946e5f722763f",
+      "size": 166162479
+    },
+    {
+      "path": "data/train_2M-00005-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "cbec946a2d112ea588404a14d86417dd064deacb487021bb1e11774209b9d962",
+      "size": 217354904
+    },
+    {
+      "path": "data/train_2M-00000-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "0e5070d547da061cfbfffe9ef519c3cf2eb3c21de788cccea26a38b2bdbb667d",
+      "size": 217111239
+    },
+    {
+      "path": "data/train_2M-00001-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "f535f58681886c75776ef5686f93bcee9d719df494569a3b9ce1ae71b05f9b55",
+      "size": 217005501
+    },
+    {
+      "path": "data/train_2M-00002-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "3b9e9306db9e765dd7391b8dd8fbc79a2c5cf4c1fc9fcd1e6c764a8c2426a921",
+      "size": 216866168
+    },
+    {
+      "path": "data/train_2M-00004-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "478feb390152e7cfc67f28d4c373d84988c6bac500d3aeb97af944f72b1cf9ab",
+      "size": 217194214
+    },
+    {
+      "path": "data/train_2M-00003-of-00006.parquet",
+      "repo": "nvidia/OpenMathInstruct-2",
+      "revision": "469216e3f46f4dacf476b382e192485ea51a143e",
+      "sha256": "0b758d1e798f428121822837cf37d96ccbf704c4f8ea1fa80a49b54d3bb5d838",
+      "size": 217202298
+    },
+    {
+      "path": "data/train-00000-of-00006.parquet",
+      "repo": "allenai/tulu-3-sft-mixture",
+      "revision": "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+      "sha256": "41d4524345443ccca4202df2f01d84d84371afcde36f637178e0e2bcd14f79c7",
+      "size": 361046463
+    },
+    {
+      "path": "SFT/smoltalk_smollm3_smol_rewrite_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "1110d0987dc8a957c5dfcd0081fe6592fc7ed58c77458225823f30321f1fc5dd",
+      "size": 38520379
+    },
+    {
+      "path": "SFT/hermes_function_calling_v1_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "3b4ffeafc6fbed9075243421634f6c51aef5c714a64a0a1402df24d362afa943",
+      "size": 10817864
+    },
+    {
+      "path": "SFT/OpenHermes_2.5_no_think-00001-of-00002.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "413ebcdb80f5cee9ec88e058ef6b01162e9295cac4c1fd8aa2bacf033fdf7569",
+      "size": 159235494
+    },
+    {
+      "path": "SFT/OpenHermes_2.5_no_think-00000-of-00002.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "361dc3999f56e91339902d46635c809e2f5896b527cb8a1b0ab173b1caaf1e61",
+      "size": 163905551
+    },
+    {
+      "path": "SFT/smoltalk_smollm3_smol_summarize_no_think-00000-of-00001.parquet",
+      "repo": "HuggingFaceTB/smoltalk2",
+      "revision": "fc6cc2103c066455aade5d7fbb346039ae36ca5e",
+      "sha256": "0c93495be662ae510d9291e12d4fd53399720bbd1f0bcbfd5b399db3f64dc8f2",
+      "size": 117437641
+    },
+    {
+      "path": "plain_text/train-00000-of-00001.parquet",
+      "repo": "rajpurkar/squad",
+      "revision": "7b6d24c440a36b6815f21b70d25016731768db1f",
+      "sha256": "ea7f52bac024f6b1bdc7aaa2a4ee302cba8c2fdc8d4a235cf18a9a5196b6175b",
+      "size": 14458314
+    },
+    {
+      "path": "data/train-00000-of-00001.parquet",
+      "repo": "argilla/Synth-APIGen-v0.1",
+      "revision": "20107f6709aabd18c7f7b4afc96fe7bfe848b5bb",
+      "sha256": "c09cec09e20f5a90a82358c38cbffd9b5b50ab43d3f2c58f678881167b233f96",
+      "size": 29656761
+    },
+    {
+      "path": "data/train-00001-of-00006.parquet",
+      "repo": "allenai/tulu-3-sft-mixture",
+      "revision": "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+      "sha256": "c612164eabfacb99e37de582bf91712f878602755cf87daaa514bdeebec71f56",
+      "size": 477019443
+    }
+  ],
+  "shuffle_buffer": 2048,
+  "source_review": "7dd336b5c07f5857053aacf3f4924a13a4d0869309d51e8da9f5f2c26ed9cf9b",
+  "sources": {
+    "helpsteer2": {
+      "license": "NVIDIA HelpSteer2. CC-BY-4.0",
+      "rows": 1143,
+      "sha256": "bddc4f46b3097526355df2279e23ac4e3abe075c7a556b85c916421bf9fc3266"
+    },
+    "hotpotqa": {
+      "license": "CC-BY-SA-4.0",
+      "rows": 8565,
+      "sha256": "33cc0bd13da1a7d9a8f47efe07ca77db0085262de59bafe9eabd1d0ba19d1987"
+    },
+    "no_robots": {
+      "license": "HuggingFaceH4/no_robots via Tulu 3. CC-BY-NC-4.0",
+      "rows": 3760,
+      "sha256": "885e275e3714691fffa663ba214e5a0bd6f5a0f80e3859a97478844e40831b5a"
+    },
+    "opencodeinstruct": {
+      "license": "CC-BY-4.0",
+      "rows": 44137,
+      "sha256": "9e45a0f0669671cad76b6de18669a6a0f3ff0537d22d56a06b770e2a2945d27e"
+    },
+    "openmathinstruct2": {
+      "license": "CC-BY-4.0",
+      "rows": 14943,
+      "sha256": "77dc09298aba65c57c6e0dcf92acaf2bc925da6981f2d6cdcb9150cefecc2497"
+    },
+    "smoltalk2_hermes": {
+      "license": "Apache-2.0",
+      "rows": 326,
+      "sha256": "6934d0abff46e9fa4677628ee3537b345542aea73eb003455696e7472d10cfc8"
+    },
+    "smoltalk2_openhermes": {
+      "license": "OpenHermes 2.5 via SmolTalk2. Apache-2.0",
+      "rows": 553,
+      "sha256": "f71df93f9a5ff57d02ad3ae4188a46aca7b6e9052f488edf2821f8e1821375e7"
+    },
+    "smoltalk2_rewrite": {
+      "license": "Apache-2.0",
+      "rows": 11815,
+      "sha256": "59f030a36c80005d25e30d6d3994584887525dc4d26baba3fb79c0266f71e14f"
+    },
+    "smoltalk2_summarize": {
+      "license": "Apache-2.0",
+      "rows": 15555,
+      "sha256": "2c26b446c2585b5a26836fae4a8d034a3867633b23a890526d0c301a0b40c1bc"
+    },
+    "squad_evidence": {
+      "license": "SQuAD 1.1, Rajpurkar et al. Adapted extraction and quotation prompts. CC-BY-SA-4.0",
+      "rows": 15380,
+      "sha256": "30f80fa4ccef19ba08e5694300d84096fd031f9dfecbe3631bed6b4f3101fb11"
+    },
+    "synth_apigen": {
+      "license": "Apache-2.0",
+      "rows": 3742,
+      "sha256": "9562cc9db01a227c01198bc86f71212415a27df21c693d78a16a16928e6a0c34"
+    },
+    "tulu3_oasst1": {
+      "license": "OpenAssistant OASST1 via Tulu 3. Preserve upstream terms and attribution.",
+      "rows": 403,
+      "sha256": "7123a235f0518cab959e1774d87183b860c1bd1f46de9c84b4378c87f2ee0c2b"
+    },
+    "tulu3_wildchat": {
+      "license": "WildChat via Tulu 3. Preserve upstream terms and attribution.",
+      "rows": 2153,
+      "sha256": "a2b61b81ce5985d221340b26f90e33d3911fdb43f3924e8e24245eeec5a7d93c"
+    }
+  },
+  "stage": "preview",
+  "status": "hold",
+  "test_additions": [
+    [
+      "assert is_prime(1) is False",
+      "assert is_prime(2) is True",
+      "assert is_prime(49) is False",
+      "assert is_prime(121) is False",
+      "assert is_prime(127) is True",
+      "assert is_prime(143) is False",
+      "assert is_prime(169) is False",
+      "assert is_prime(97) is True"
+    ],
+    [
+      "assert factorial(1) == 1",
+      "assert factorial(4) == 24",
+      "assert factorial(7) == 5040",
+      "assert factorial(10) == 3628800"
+    ],
+    [
+      "assert check_prime(1) is False",
+      "assert check_prime(2) is True",
+      "assert check_prime(49) is False",
+      "assert check_prime(121) is False",
+      "assert check_prime(127) is True",
+      "assert check_prime(143) is False",
+      "assert check_prime(169) is False",
+      "assert check_prime(97) is True"
+    ],
+    [
+      "assert max_profit([3, 2, 8, 1, 4]) == 6",
+      "assert max_profit([5, 2, 1, 1]) == 0",
+      "assert max_profit([8, 1, 3, 1, 3, 4]) == 3"
+    ],
+    [
+      "assert calculate_factorial(1) == 1",
+      "assert calculate_factorial(4) == 24",
+      "assert calculate_factorial(7) == 5040",
+      "assert calculate_factorial(10) == 3628800"
+    ],
+    [
+      "assert reverse_string('abcde') == 'edcba'",
+      "assert reverse_string('aaba') == 'abaa'",
+      "assert reverse_string('babcdabab') == 'babadcbab'"
+    ],
+    [
+      "assert sort_list([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert sort_list([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert sort_list([1]) == [1]"
+    ],
+    [
+      "assert compute_factorial(1) == 1",
+      "assert compute_factorial(4) == 24",
+      "assert compute_factorial(7) == 5040",
+      "assert compute_factorial(10) == 3628800"
+    ],
+    [
+      "assert is_leap_year(1900) is False",
+      "assert is_leap_year(2000) is True",
+      "assert is_leap_year(2024) is True",
+      "assert is_leap_year(2023) is False",
+      "assert is_leap_year(2100) is False",
+      "assert is_leap_year(2400) is True"
+    ],
+    [
+      "assert maxProfit([3, 2, 8, 1, 4]) == 6",
+      "assert maxProfit([5, 2, 1, 1]) == 0",
+      "assert maxProfit([8, 1, 3, 1, 3, 4]) == 3"
+    ],
+    [
+      "assert is_prime_number(1) is False",
+      "assert is_prime_number(2) is True",
+      "assert is_prime_number(49) is False",
+      "assert is_prime_number(121) is False",
+      "assert is_prime_number(127) is True",
+      "assert is_prime_number(143) is False",
+      "assert is_prime_number(169) is False",
+      "assert is_prime_number(97) is True"
+    ],
+    [
+      "assert merge_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert merge_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert merge_sort([1]) == [1]"
+    ],
+    [
+      "assert quicksort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert quicksort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert quicksort([1]) == [1]"
+    ],
+    [
+      "assert find_gcd(49, 77) == 7",
+      "assert find_gcd(11, 22) == 11",
+      "assert find_gcd(19, 31) == 1",
+      "assert find_gcd(12, 12) == 12"
+    ],
+    [
+      "assert gcd(49, 77) == 7",
+      "assert gcd(11, 22) == 11",
+      "assert gcd(19, 31) == 1",
+      "assert gcd(12, 12) == 12"
+    ],
+    [
+      "assert find_factorial(1) == 1",
+      "assert find_factorial(4) == 24",
+      "assert find_factorial(7) == 5040",
+      "assert find_factorial(10) == 3628800"
+    ],
+    [
+      "assert bubble_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert bubble_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert bubble_sort([1]) == [1]"
+    ],
+    [
+      "assert insertion_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert insertion_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert insertion_sort([1]) == [1]"
+    ],
+    [
+      "assert selection_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert selection_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert selection_sort([1]) == [1]"
+    ],
+    [
+      "assert greatest_common_divisor(49, 77) == 7",
+      "assert greatest_common_divisor(11, 22) == 11",
+      "assert greatest_common_divisor(19, 31) == 1",
+      "assert greatest_common_divisor(12, 12) == 12"
+    ],
+    [
+      "assert check_leap_year(1900) is False",
+      "assert check_leap_year(2000) is True",
+      "assert check_leap_year(2024) is True",
+      "assert check_leap_year(2023) is False",
+      "assert check_leap_year(2100) is False",
+      "assert check_leap_year(2400) is True"
+    ],
+    [
+      "assert quick_sort([21, -8, -8, 0, 7]) == [-8, -8, 0, 7, 21]",
+      "assert quick_sort([2, 2, 1, 3]) == [1, 2, 2, 3]",
+      "assert quick_sort([1]) == [1]"
+    ]
+  ],
+  "tokenizer_sha256": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "wire_sha256": "40bb3d200e9752c7c243952192a66008a8f70df0baf86ee316eab559b2f384b9"
+}

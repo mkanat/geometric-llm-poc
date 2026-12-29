@@ -35,6 +35,7 @@ from aro.data.posttrain_data import (
 from aro.data.posttrain_preferences import TARGETED_SOURCE_COUNTS
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import modal_train as mt
+from aro.train.posttrain_admission import claim_dispatch
 from aro.train.posttrain_config import (
     DEFAULT_CAMPAIGN_CONFIG_PATH,
     DEFAULT_SHUTDOWN_MARGIN_SECONDS,
@@ -58,6 +59,7 @@ from aro.train.posttrain_config import (
     planned_jobs,
     resolve_long_extension_spec,
     segment_authorized_liability_usd,
+    sft_execution_policy,
     single_gpu_spec,
 )
 
@@ -444,6 +446,9 @@ def build_stage_worker_payload(  # noqa: PLR0913
         "stop_deadline_unix": eff_deadline_unix,
         "checkpoint_interval_s": checkpoint_interval_s,
     }
+    if stage in {"sft", "calibrate"}:
+        base["sft_execution"] = sft_execution_policy(plan.sft_fp8)
+        base["sft_probe_sha256"] = plan.sft_probe_sha256
     if stage == "sft":
         base.update(
             {
@@ -458,7 +463,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "radial_lr_scale": plan.radial_lr_scale,
                 "res_alpha_lr_scale": plan.res_alpha_lr_scale,
                 "role_pairs_lr_scale": plan.role_pairs_lr_scale,
-                "save_every": 256 if plan.sft_steps >= 256 else min(64, max(1, plan.sft_steps)),
+                "save_every": max(1, (plan.sft_steps + 3) // 4),
             }
         )
     elif stage == "calibrate":
@@ -838,6 +843,8 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
     ):
         return None
     if str(rec["gpu"]) != plan.gpu:
+        return None
+    if rec.get("sft_execution") != sft_execution_policy(plan.sft_fp8):
         return None
     if str(rec["sft_fp8"]) != plan.sft_fp8:
         return None
@@ -2207,6 +2214,8 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     auto_calibrate: bool | None = None,
 ) -> dict[str, object]:
     """Preview (if `dry_run`) or execute admitted jobs with per-phase budgets, durable state & eval gates."""
+    if plan.build_id.startswith("pt_cd2_v9") and not dry_run:
+        raise ValueError("Use the reviewed CD2 campaign launcher with its shared ledger and separate transfer decision")
     if plan.stage == "eval" and plan.targeted_preferences and eval_stage_override is None:
         eval_stage_override = "pref"
     is_modal_prod = executor is None and not dry_run
@@ -2834,6 +2843,7 @@ def _inspect_release_dir(
     timeout=120,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     volumes={mt.REMOTE_RUNS_MOUNT: _runs_vol},
 )
@@ -2876,6 +2886,7 @@ def modal_probe_runs_volume(  # pragma: no cover - Modal remote CPU helper
     timeout=SEGMENT_TIMEOUT_SECONDS,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     volumes={
         mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
@@ -2913,6 +2924,7 @@ def run_modal_long_extension_segment(  # pragma: no cover - Modal remote GPU dis
     timeout=SEGMENT_TIMEOUT_SECONDS,
     retries=0,
     min_containers=0,
+    max_containers=1,
     scaledown_window=2,
     volumes={
         mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
@@ -2927,18 +2939,21 @@ def run_modal_posttrain_worker(  # pragma: no cover - Modal remote GPU dispatch
     import threading  # noqa: PLC0415
 
     _runs_vol.reload()
-    attempt_dir = Path(mt.REMOTE_RUNS_MOUNT) / str(payload["attempt_relpath"])
+    if payload.get("campaign_attempt"):
+        attempt_dir = claim_dispatch(Path(mt.REMOTE_RUNS_MOUNT), payload, world_size)
+        _runs_vol.commit()
+    else:
+        attempt_dir = Path(mt.REMOTE_RUNS_MOUNT) / str(payload["attempt_relpath"])
     stop_evt = threading.Event()
 
     def _periodic_commit() -> None:
         last_mtime = 0.0
-        marker = attempt_dir / "latest_boundary.json"
+        markers = [attempt_dir / "latest_boundary.json", attempt_dir / "telemetry.json"]
         while not stop_evt.wait(15.0):
-            if marker.is_file():
-                mtime = marker.stat().st_mtime
-                if mtime > last_mtime:
-                    last_mtime = mtime
-                    _runs_vol.commit()
+            mtime = max((m.stat().st_mtime for m in markers if m.is_file()), default=0.0)
+            if mtime > last_mtime:
+                _runs_vol.commit()
+                last_mtime = mtime
 
     committer = threading.Thread(target=_periodic_commit, daemon=True)
     committer.start()

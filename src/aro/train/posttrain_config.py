@@ -125,6 +125,9 @@ LOCKED_EVAL_SANDBOX_USD = 0.25
 DEV_EVAL_SANDBOX_USD = 0.10
 CALIBRATION_RL_SANDBOX_USD = 0.05
 DEFAULT_SFT_BATCH_POSITIONS = 65_536
+CUDA_MICROBATCH_TOKENS = 16_384
+CUDA_LONG_MICROBATCH_TOKENS = 8_192
+B01_SFT_PROBE_SHA256 = "d362257faa925b354d071d34f9c9e9d344c52f95b95c863320557dc4af333ff0"
 DEFAULT_SFT_SCORED_DENSITY = 0.5
 DEFAULT_PREF_BATCH_PAIRS = 32
 DEFAULT_PREF_SLOT_POSITIONS = 2_048
@@ -257,6 +260,9 @@ class PostTrainDataConfig:
     preference_parent_manifest_sha256: str | None = None
     require_tested_imported_code: bool = False
     capability_panel_sha256: dict[str, str] = field(default_factory=dict)
+    curated_sft_sha256: dict[str, str] = field(default_factory=dict)
+    coherent_if: bool = False
+    excluded_sft_prompts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
@@ -267,6 +273,21 @@ class PostTrainDataConfig:
         if self.targeted_preference_version != (2 if self.targeted_preferences else None):
             raise ValueError("Targeted preferences require targeted_preference_version 2 and a fresh build")
         self._validate_preference_parent()
+        if self.excluded_sft_prompts and (
+            self.pref_pairs
+            or any(not _is_hex_sha256(fp) for fp in self.excluded_sft_prompts)
+            or tuple(sorted(set(self.excluded_sft_prompts))) != self.excluded_sft_prompts
+        ):
+            raise ValueError("SFT prompt exclusions require unique sorted SHA-256 fingerprints and an SFT-only build")
+        if self.curated_sft_sha256:
+            expected = {name for group in self.hf_source_shares.values() for name, share in group.items() if share > 0}
+            if set(self.curated_sft_sha256) != expected or any(
+                not _is_hex_sha256(digest) or Path(name).name != name or name in {"", ".", ".."}
+                for name, digest in self.curated_sft_sha256.items()
+            ):
+                raise ValueError("Pin one valid curated input digest per active SFT source")
+            if self.pref_pairs or not self.require_tested_imported_code:
+                raise ValueError("Curated imports require an SFT-only release with verified code")
         if self.capability_panel_sha256 and (
             set(self.capability_panel_sha256) != {"dev_capability.jsonl", "final_capability.jsonl"}
             or not all(_is_hex_sha256(v) for v in self.capability_panel_sha256.values())
@@ -354,6 +375,14 @@ class PostTrainDataConfig:
             del payload["require_tested_imported_code"]
         if not self.capability_panel_sha256:
             del payload["capability_panel_sha256"]
+        if not self.curated_sft_sha256:
+            del payload["curated_sft_sha256"]
+        if not self.coherent_if:
+            del payload["coherent_if"]
+        if self.excluded_sft_prompts:
+            payload["excluded_sft_prompts"] = list(self.excluded_sft_prompts)
+        else:
+            del payload["excluded_sft_prompts"]
         if not self.targeted_preferences:
             del payload["targeted_preferences"]  # Preserve historical data configuration hashes.
             del payload["targeted_preference_version"]
@@ -403,6 +432,9 @@ class PostTrainDataConfig:
         optional = (
             "require_tested_imported_code",
             "capability_panel_sha256",
+            "curated_sft_sha256",
+            "coherent_if",
+            "excluded_sft_prompts",
             "targeted_preferences", "targeted_preference_version",
             "preference_parent_build_id", "preference_parent_manifest_sha256",
         )
@@ -414,6 +446,13 @@ class PostTrainDataConfig:
         if not isinstance(panels, dict):
             raise TypeError("PostTrainDataConfig.capability_panel_sha256 must be a mapping")
         pins = cast("dict[str, object]", panels)
+        curated = raw.get("curated_sft_sha256", {})
+        if not isinstance(curated, dict):
+            raise TypeError("PostTrainDataConfig.curated_sft_sha256 must be a mapping")
+        lock = cast("dict[str, object]", curated)
+        exclusions = raw.get("excluded_sft_prompts", [])
+        if not isinstance(exclusions, list) or not all(isinstance(fp, str) for fp in cast("list[object]", exclusions)):
+            raise TypeError("PostTrainDataConfig.excluded_sft_prompts must be a list of strings")
         hf_raw = raw["hf_source_shares"]
         if not isinstance(hf_raw, dict):
             raise TypeError("PostTrainDataConfig.hf_source_shares must be a mapping")
@@ -426,6 +465,9 @@ class PostTrainDataConfig:
             sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
             pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
             capability_panel_sha256={k: _require_str(pins, k, "capability_panel_sha256") for k in pins},
+            curated_sft_sha256={k: _require_str(lock, k, "curated_sft_sha256") for k in lock},
+            excluded_sft_prompts=tuple(cast("list[str]", exclusions)),
+            coherent_if=parse_bool("PostTrainDataConfig.coherent_if", raw.get("coherent_if", False)),
             require_tested_imported_code=parse_bool(
                 "PostTrainDataConfig.require_tested_imported_code", raw.get("require_tested_imported_code", False)
             ),
@@ -564,6 +606,7 @@ class PostTrainSpec:
     sft_steps: int = 2_048
     sft_scored_tokens: int | None = 67_108_864
     sft_fp8: SftFp8Mode = "off"
+    sft_probe_sha256: str = B01_SFT_PROBE_SHA256
     long_sft_fraction: float = 0.0
     pref_method: PrefMethod = "simpo"
     targeted_preferences: bool = False
@@ -760,6 +803,7 @@ class PostTrainSpec:
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
+        d["sft_execution"] = sft_execution_policy(self.sft_fp8)
         if self.tested_code_config_sha256 is None:
             del d["tested_code_config_sha256"]
         if not self.targeted_preferences:
@@ -792,6 +836,9 @@ class PostTrainSpec:
             "parent_path": self.parent_path,
             "parent_sha256": eff_parent_sha,
         }
+        if norm in {"sft", "calibration"}:
+            payload["sft_execution"] = sft_execution_policy(self.sft_fp8)
+            payload["sft_probe_sha256"] = self.sft_probe_sha256
         if norm in {"sft", "calibration"} and self.tested_code_config_sha256 is not None:
             payload["tested_code_config_sha256"] = self.tested_code_config_sha256
         if norm == "sft":
@@ -861,6 +908,8 @@ class PostTrainSpec:
                 }
             )
         elif norm == "calibration":
+            if self.build_id.startswith("pt_cd2_v9"):
+                payload["calibrate_for"] = self.calibrate_for
             if self.pref_pairs:
                 payload["pref_slot_positions"] = self.pref_slot_positions
             payload.update(
@@ -1305,6 +1354,16 @@ def planned_jobs(  # noqa: PLR0912
     return tuple(jobs)
 
 
+def sft_execution_policy(fp8: str) -> str:
+    """Bind calibration, compilation and optimizer resumes to the same selected-action Hopper path."""
+    if fp8 not in SFT_FP8_MODES:
+        raise ValueError(f"Unsupported SFT FP8 mode {fp8!r}")
+    return (
+        f"hopper-bf16-fp8{fp8}-mb{CUDA_MICROBATCH_TOKENS}-long{CUDA_LONG_MICROBATCH_TOKENS}"
+        "-selected-gap2-adamw-v4"
+    )
+
+
 def calibration_probes_for_mode(
     calibrate_for: CalibrateForMode,
     *,
@@ -1328,7 +1387,7 @@ def calibration_probes_for_mode(
     return frozenset(out)
 
 
-EVAL_BASELINE_CACHE_VERSION = "eod_chat_v7_all_cases_scored"
+EVAL_BASELINE_CACHE_VERSION = "eod_chat_v8_pinned_retention"
 
 
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913

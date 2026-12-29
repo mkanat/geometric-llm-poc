@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
 _WS_NORM_RE = re.compile(r"\s+")
 # Bump when the same data recipe and seed can admit different demonstrations.
-SFT_BUILD_POLICY = "assistant-prefix-and-quality-v11"
+SFT_BUILD_POLICY = "assistant-prefix-and-quality-v13"
 MAX_IDENTICAL_TESTED_SOLUTIONS = 4
 
 
@@ -322,6 +322,10 @@ def matches_exclusion_fingerprints(
     """Return True if any normalized conversation or rendered prompt fingerprint is in `excl_fps`."""
     if user_fp in excl_fps:
         return True
+    if len(conv.turns) > 2 and any(
+        normalize_fingerprint(t.content) in excl_fps for t in conv.turns if t.role == "user"
+    ):
+        return True
     asst_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "assistant"))
     if asst_fp in excl_fps:
         return True
@@ -343,6 +347,10 @@ def matches_pair_exclusion_fingerprints(
 ) -> bool:
     """Return True if any normalized prompt, response, full, or rendered pair fingerprint is in `excl_fps`."""
     if prompt_fp in excl_fps:
+        return True
+    if len(pair.prompt_turns) > 1 and any(
+        normalize_fingerprint(t.content) in excl_fps for t in pair.prompt_turns if t.role == "user"
+    ):
         return True
     rendered_fp = hashlib.sha256(
         "\n---\n".join(f"{t.role}:{t.content}" for t in pair.prompt_turns).encode("utf-8")

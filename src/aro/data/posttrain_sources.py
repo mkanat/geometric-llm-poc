@@ -84,6 +84,51 @@ class SourceSpec:
 
 # Pinned upstream revisions: v5 revisions reused directly; new post-training repos locked by SHA.
 POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
+    "no_robots": SourceSpec(
+        name="no_robots",
+        domain="chat",
+        hf_repo="allenai/tulu-3-sft-mixture",
+        hf_config=None,
+        hf_split="train",
+        hf_revision="b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+        license_note="HuggingFaceH4/no_robots via Tulu 3. CC-BY-NC-4.0",
+    ),
+    "tulu3_wildchat": SourceSpec(
+        name="tulu3_wildchat",
+        domain="chat",
+        hf_repo="allenai/tulu-3-sft-mixture",
+        hf_config=None,
+        hf_split="train",
+        hf_revision="b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+        license_note="WildChat via Tulu 3. Preserve upstream terms and attribution.",
+    ),
+    "tulu3_oasst1": SourceSpec(
+        name="tulu3_oasst1",
+        domain="chat",
+        hf_repo="allenai/tulu-3-sft-mixture",
+        hf_config=None,
+        hf_split="train",
+        hf_revision="b14afda60f1bbebe55d5d2fa1e4df5042f97f8be",
+        license_note="OpenAssistant OASST1 via Tulu 3. Preserve upstream terms and attribution.",
+    ),
+    "helpsteer2": SourceSpec(
+        name="helpsteer2",
+        domain="chat",
+        hf_repo="nvidia/HelpSteer2",
+        hf_config=None,
+        hf_split="train",
+        hf_revision="990b2711a36180dd19d9c94b8627844866f8982a",
+        license_note="NVIDIA HelpSteer2. CC-BY-4.0",
+    ),
+    "squad_evidence": SourceSpec(
+        name="squad_evidence",
+        domain="chat",
+        hf_repo="rajpurkar/squad",
+        hf_config="plain_text",
+        hf_split="train",
+        hf_revision="7b6d24c440a36b6815f21b70d25016731768db1f",
+        license_note="SQuAD 1.1, Rajpurkar et al. Adapted extraction and quotation prompts. CC-BY-SA-4.0",
+    ),
     "smoltalk2_magpie": SourceSpec(
         name="smoltalk2_magpie",
         domain="chat",
@@ -92,6 +137,15 @@ POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
         hf_split="smoltalk_smollm3_smol_magpie_ultra_no_think",
         hf_revision=V5_SOURCE_REVISIONS["HuggingFaceTB/smoltalk2"],
         license_note="Apache-2.0",
+    ),
+    "smoltalk2_openhermes": SourceSpec(
+        name="smoltalk2_openhermes",
+        domain="chat",
+        hf_repo="HuggingFaceTB/smoltalk2",
+        hf_config="SFT",
+        hf_split="OpenHermes_2.5_no_think",
+        hf_revision=V5_SOURCE_REVISIONS["HuggingFaceTB/smoltalk2"],
+        license_note="OpenHermes 2.5 via SmolTalk2. Apache-2.0",
     ),
     "smoltalk2_everyday": SourceSpec(
         name="smoltalk2_everyday",
@@ -274,6 +328,86 @@ POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
         license_note="MIT",
     ),
 }
+
+
+_TULU_SUBSETS = {
+    "no_robots": "ai2-adapt-dev/no_robots_converted_",
+    "tulu3_wildchat": "ai2-adapt-dev/tulu_v3.9_wildchat_100k_",
+    "tulu3_oasst1": "oasst1_",
+}
+CURATED_CHAT_SOURCES = frozenset({*_TULU_SUBSETS, "helpsteer2", "squad_evidence", "smoltalk2_openhermes"})
+_EVIDENCE_BOUNDARY = re.compile(r'(?<=[.!?])\s+(?=[A-Z0-9"])')
+_EVIDENCE_INSTRUCTIONS = (
+    "Use the passage to answer the question. Give a short answer, then copy the supporting sentence on a new line.",
+    "Answer briefly using only the text. On the next line, quote one complete sentence that supports your answer.",
+    "Find the answer in the excerpt. Write it on one line and give the sentence it came from on the next.",
+    "Return two lines. First give the answer as it appears in the passage. Then give the full sentence containing it.",
+)
+
+
+def _text_pair(prompt: str, answer: str) -> ChatConversation:
+    return ChatConversation((ChatTurn(role="user", content=prompt), ChatTurn(role="assistant", content=answer)))
+
+
+def _squad_evidence(row: Mapping[str, object]) -> ChatConversation | None:  # noqa: PLR0911
+    """Use the annotated span location, including when a string occurs in multiple sentences."""
+    context, question, answers = row.get("context"), row.get("question"), row.get("answers")
+    if not isinstance(context, str) or not isinstance(question, str) or not isinstance(answers, dict):
+        return None
+    fields = cast("dict[str, object]", answers)
+    raw_text, raw_offsets = fields.get("text"), fields.get("answer_start")
+    if not isinstance(raw_text, list) or not isinstance(raw_offsets, list):
+        return None
+    texts, offsets = cast("list[object]", raw_text), cast("list[object]", raw_offsets)
+    if len(texts) != 1 or len(offsets) != 1:
+        return None
+    answer, start = texts[0], offsets[0]
+    if not isinstance(answer, str) or not isinstance(start, int) or isinstance(start, bool):
+        return None
+    if start < 0 or not answer.strip() or answer != answer.strip() or not context.startswith(answer, start):
+        return None
+    if not question.endswith("?") or "\n" in context or "\n" in question or len(answer.split()) > 15:
+        return None
+    end = start + len(answer)
+    if (start and context[start - 1].isalnum()) or (end < len(context) and context[end].isalnum()):
+        return None
+    left, right = 0, len(context)
+    for match in _EVIDENCE_BOUNDARY.finditer(context):
+        if match.start() < start:
+            left = match.end()
+        else:
+            right = match.start()
+            break
+    evidence = context[left:right]
+    if not evidence.endswith((".", "?", "!")) or not 8 <= len(evidence.split()) <= 75 or end > right:
+        return None
+    if re.search(r"\b(?:[A-Z]|Dr|Mr|Ms|Prof|St|Jr|Mrs|Sr|et al|vs|U\.S)\.$", context[:left].rstrip()) or re.search(
+        r"\b(?:[A-Z]|Dr|Mr|Ms|Prof|St|Jr|Mrs|Sr|et al|vs|U\.S)\.$", evidence
+    ):
+        return None
+    variant = hashlib.sha256(question.encode()).digest()[0]
+    instruction = _EVIDENCE_INSTRUCTIONS[variant % len(_EVIDENCE_INSTRUCTIONS)]
+    prompt = f"{instruction}\n\n{context}\n\n{question}" if variant % 8 < 4 else f"{context}\n\n{question}\n\n{instruction}"
+    return _text_pair(prompt, f"{answer}\n{evidence}")
+
+
+def adapt_curated_chat(name: str, row: Mapping[str, object]) -> ChatConversation | None:
+    """Keep source membership and upstream quality controls on the production admission path."""
+    if name == "squad_evidence":
+        return _squad_evidence(row)
+    if name == "smoltalk2_openhermes":
+        return adapt_smoltalk2_row(row, forbid_think=True) if row.get("source") == "OpenHermes-2.5" else None
+    if name == "helpsteer2":
+        prompt, response = row.get("prompt"), row.get("response")
+        if not isinstance(prompt, str) or not isinstance(response, str) or not prompt.strip() or not response.strip():
+            return None
+        if any(row.get(axis) != 4 for axis in ("helpfulness", "correctness", "coherence")):
+            return None
+        return _text_pair(prompt.strip(), response.strip())
+    prefix, source_id = _TULU_SUBSETS.get(name), row.get("id")
+    if not prefix or not isinstance(source_id, str) or not source_id.startswith(prefix) or not re.fullmatch(r"[0-9]+", source_id[len(prefix):]):
+        return None
+    return adapt_smoltalk2_row({"messages": row.get("messages")}, forbid_think=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -961,7 +1095,7 @@ def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: 
     return has_evidence
 
 
-def passes_python_source_review(row: Mapping[str, object]) -> bool:
+def passes_python_source_review(row: Mapping[str, object], *, min_edge_score: Literal[4, 5] = 4) -> bool:
     """Use pinned OpenCodeInstruct ratings for screening, independently of execution.
 
     Upstream tests can all pass despite a missed requirement or a broken boundary case.
@@ -975,7 +1109,7 @@ def passes_python_source_review(row: Mapping[str, object]) -> bool:
             return False
     if not isinstance(ratings, dict):
         return False
-    for key, minimum in (("requirement_conformance", 5), ("logical_correctness", 5), ("edge_case_consideration", 4)):
+    for key, minimum in (("requirement_conformance", 5), ("logical_correctness", 5), ("edge_case_consideration", min_edge_score)):
         detail = cast("dict[str, object]", ratings).get(key)
         if not isinstance(detail, dict):
             return False
@@ -2278,10 +2412,18 @@ def _run_child(code, tests, close_fds):
         remaining -= 1
         if remaining == 0:
             os._exit(WORK_BUDGET_EXIT)
+    def count_back_edge(_code, offset, destination):
+        # LINE does not fire again when a one-line loop jumps to the same source line.
+        if destination <= offset:
+            count_line(_code, None)
     monitor = sys.monitoring
     monitor.use_tool_id(monitor.PROFILER_ID, "test budget")
     monitor.register_callback(monitor.PROFILER_ID, monitor.events.LINE, count_line)
-    monitor.set_events(monitor.PROFILER_ID, monitor.events.LINE)
+    event_mask = monitor.events.LINE
+    for event in (monitor.events.JUMP, monitor.events.BRANCH_LEFT, monitor.events.BRANCH_RIGHT):
+        monitor.register_callback(monitor.PROFILER_ID, event, count_back_edge)
+        event_mask |= event
+    monitor.set_events(monitor.PROFILER_ID, event_mask)
     exit_code = TEST_FAIL_EXIT
     try:
         ns = {"__name__": "__aro_test__"}

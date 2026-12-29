@@ -1776,10 +1776,15 @@ def _hopper_apply(  # noqa: PLR0913, PLR0917 # pragma: no cover
     batch, heads, length, width = out.shape
     # Two key blocks at L=128 cannot use a third pipeline stage.
     bn = 128 if width % 128 == 0 else (32 if width % 64 else 64)
+    # The packed scalar-query gradient reduces each weight tile and multiplies it
+    # by K. On SM90, pipelining this loop can corrupt dQ even with integer data.
+    # Keep this one contraction single-stage. The other products retain overlap.
+    query_grad = distance and not transpose and not pair_sum
+    stages = 1 if query_grad else (2 if length <= 128 else 3)
     _ = _hopper_apply_kernel[(length // 64, width // bn, batch * heads)](
         matrix, x, y, z, out, z if starts is None else starts, 0 if starts is None else heads,
         length, width, transpose, distance, vector, y.shape[1] != heads, pair_sum, bn,
-        num_warps=4, num_stages=2 if length <= 128 else 3, enable_fp_fusion=True,
+        num_warps=4, num_stages=stages, enable_fp_fusion=True,
     )
 
 

@@ -469,6 +469,11 @@ class AROLanguageModel(nn.Module):
         finally:
             self._capture_weights = None
 
+    @property
+    def compiled_backbone_active(self) -> bool:
+        """Whether the training forward will dispatch to compiled layers."""
+        return self._compiled_layer_fns is not None and self._use_compiled_regions()
+
     def compile_backbone_layers(self) -> None:
         """Compile backbone layers, readout, and vocab-loss regions independently."""
         self._compiled_layer_fns = [
@@ -506,7 +511,7 @@ class AROLanguageModel(nn.Module):
         use_ckpt_layers = checkpoint_layers and torch.is_grad_enabled()
         layer_fns = (
             self._compiled_layer_fns
-            if (use_compiled and not use_ckpt_layers and self._compiled_layer_fns is not None)
+            if use_compiled and not use_ckpt_layers and self._compiled_layer_fns is not None
             else [layer.forward for layer in self._typed_layers]
         )
         for idx, layer_fn in enumerate(layer_fns):

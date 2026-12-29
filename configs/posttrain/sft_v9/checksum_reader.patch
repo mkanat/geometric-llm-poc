@@ -1,0 +1,19 @@
+--- a/scripts/aro_v5/oracles.py
++++ b/scripts/aro_v5/oracles.py
+@@ -300,7 +300,15 @@
+         return sum((x * a + b) % m for x in range(lo, hi + 1))
+     if q.startswith("For the lowercase string"):
+         text = q.split(chr(96))[1]
+-        description = q.split("over characters that are ")[1].split(". ")[0]
++        prefix = (
++            f"For the lowercase string `{text}`, compute the weighted checksum "
++            "`sum((idx + 1) * (ord(ch) - 96))` where `idx` is the character’s 0-based index "
++            "in the original string, summing only characters that are "
++        )
++        suffix = r". Use the `run_python` tool and write the final integer inside \boxed{...}."
++        if not re.fullmatch("[a-z]+", text) or not q.startswith(prefix) or not q.endswith(suffix):
++            raise ValueError("Unrecognized weighted checksum question")
++        description = q[len(prefix) : -len(suffix)]
+         group = {
+             "letters in a-m": "abcdefghijklm",
+             "letters in n-z": "nopqrstuvwxyz",

@@ -18,7 +18,6 @@ class PythonChecks(NamedTuple):
     """Tests for one reference function, including all visible examples."""
 
     function: str
-    arguments: tuple[str, ...]
     examples: int
     probes: int
     tests: list[str]
@@ -107,7 +106,7 @@ def _examples(prompt: str, fn: str) -> list[tuple[list[object], object]]:
     return examples
 
 
-def _digit_limits(prompt: str, fn: str) -> list[str]:
+def _digit_limits(prompt: str, fn: str) -> str:
     """Exercise the integer digit limit without embedding long literal strings."""
     bounds = re.search(r"\[(-?\d+), (-?\d+)\]", prompt)
     if bounds is None:
@@ -124,13 +123,12 @@ def _digit_limits(prompt: str, fn: str) -> list[str]:
     else:
         expected = sorted(set(values))
     expr = f"'9' * 5000 + ' {low} {high} 0 -' + '0' * 5000 + '{abs(high)}'"
-    return [f"assert _same_result({fn}({expr}), {expected!r}, False)"]
+    return f"assert _same_result({fn}({expr}), {expected!r}, False)"
 
 
 def checks(prompt: str, program: str, family: int | str | None) -> PythonChecks:
     """Use None for basic, a broad family number, or a named contract family."""
     fn = _signature(prompt, program)
-    params = tuple(a.arg for a in fn.args.args)
     examples = _examples(prompt, fn.name)
     probes = (
         posttrain_contract_probes.probes(prompt, family)
@@ -141,7 +139,7 @@ def checks(prompt: str, program: str, family: int | str | None) -> PythonChecks:
     tests = [_COMPARE]
     seen: dict[str, str] = {}
     for args, expected in [*examples, *probes]:
-        if len(args) != len(params):
+        if len(args) != len(fn.args.args):
             raise ValueError("Positional argument count differs from the signature")
         call = f"{fn.name}({', '.join(map(repr, args))})"
         if call in seen:
@@ -154,6 +152,6 @@ def checks(prompt: str, program: str, family: int | str | None) -> PythonChecks:
     if not new_inputs:
         raise ValueError("No independent probe beyond the visible examples")
     if family == "regex_int_extract":
-        tests.extend(_digit_limits(prompt, fn.name))
+        tests.append(_digit_limits(prompt, fn.name))
         new_inputs += 1
-    return PythonChecks(fn.name, params, len(examples), new_inputs, tests)
+    return PythonChecks(fn.name, len(examples), new_inputs, tests)

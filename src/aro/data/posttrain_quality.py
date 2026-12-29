@@ -634,7 +634,7 @@ def _exact_count_issue(prompt: str, answer: str) -> str | None:
     if match := _EACH_SENT_LETTER.search(prompt):
         letter, needed = match.group(1).lower(), int(match.group(2))
         asents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", answer.strip()) if len(s.strip()) > 15]
-        if asents and any(s.lower().count(letter) < needed for s in asents):
+        if any(s.lower().count(letter) < needed for s in asents):
             return "per_sentence_letter_fail"
     return None
 
@@ -978,21 +978,21 @@ def _python_issue(prompt: str, answer: str, *, chat: bool = False, allow_prose: 
     return None
 
 
-def _invented_records(prompt: str, arguments: JsonValue, schema: JsonValue) -> bool:
+def _invented_records(prompt: str, arguments: dict[str, JsonValue], schema: JsonValue) -> bool:
     """Flag a batch of invented numeric data, allowing arguments supplied by the schema."""
-    if not isinstance(arguments, dict) or re.search(r"\b(?:sample|mock|example|invent|dummy|random|synthetic)\b", prompt, re.IGNORECASE):
+    if re.search(r"\b(?:sample|mock|example|invent|dummy|random|synthetic)\b", prompt, re.IGNORECASE):
         return False
     for value in arguments.values():
         if not isinstance(value, list) or len(value) < 2 or not all(isinstance(row, (list, dict)) for row in value):
             continue
         supplied = set(re.findall(r"\d+(?:\.\d+)?", prompt + " " + json.dumps(schema)))
         numbers = set(re.findall(r"\b\d{2,}(?:\.\d+)?\b", json.dumps(value)))
-        if len(numbers - supplied) >= 3 and not numbers.intersection(supplied):
+        if len(numbers) >= 3 and numbers.isdisjoint(supplied):
             return True
     return False
 
 
-def _merged_user_answer(prompt: str, next_assistant: str | None = None) -> bool:
+def _merged_user_answer(prompt: str, next_assistant: str | None) -> bool:
     """Recognize system prompts or answers spliced into a user turn."""
     stripped = prompt.strip()
     if _SYSTEM_IN_USER.search(stripped) and ("\n\n" in stripped or len(stripped) > 350):
@@ -1008,23 +1008,22 @@ def _merged_user_answer(prompt: str, next_assistant: str | None = None) -> bool:
         return True
     # Multi-paragraph user turn where paragraph 2+ immediately answers paragraph 1.
     if len(stripped) >= 500 and "\n\n" in stripped and not _USER_QUOTED_TEXT_CUE.search(stripped[:300]):
-        raw_parts = [p.strip() for p in re.split(r"\n\s*\n", stripped) if p.strip()]
-        if len(raw_parts) >= 2:
-            p0 = raw_parts[0]
-            rest = "\n\n".join(raw_parts[1:])
-            if len(rest) >= 350 and (
-                p0.endswith("?")
-                or re.match(r"^(?:write|describe|explain|what|how|can|could|suggest|give|list)\b", p0, re.IGNORECASE)
-            ):
-                if _ANSWER_LEAD.search(raw_parts[1]):
+        raw_parts = [p.strip() for p in re.split(r"\n\s*\n", stripped)]
+        p0 = raw_parts[0]
+        rest = "\n\n".join(raw_parts[1:])
+        if len(rest) >= 350 and (
+            p0.endswith("?")
+            or re.match(r"^(?:write|describe|explain|what|how|can|could|suggest|give|list)\b", p0, re.IGNORECASE)
+        ):
+            if _ANSWER_LEAD.search(raw_parts[1]):
+                return True
+            if next_assistant:
+                nxt = next_assistant.strip().casefold()
+                if nxt.startswith("here is the revised response"):
                     return True
-                if next_assistant:
-                    nxt = next_assistant.strip().casefold()
-                    if nxt.startswith("here is the revised response"):
-                        return True
-                    rest_words = rest.casefold().split()
-                    if len(rest_words) >= 12 and " ".join(rest_words[:10]) in nxt:
-                        return True
+                rest_words = rest.casefold().split()
+                if len(rest_words) >= 12 and " ".join(rest_words[:10]) in nxt:
+                    return True
     # Editing requests and supplied examples often have the same paragraph
     # boundary. Look for a shift from a request to advice addressed to the user.
     parts = _PARAGRAPH_BREAK.split(stripped.casefold().replace("\u2019", "'"), maxsplit=1)
@@ -1432,8 +1431,6 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
     if source in {"smoltalk_constraints", "smoltalk2_persona_if"}:
         return _instruction_issue(prompt, answer)
     if source == "smoltalk2_magpie":
-        if _merged_user_answer(prompt):
-            return "merged_user_answer"
         if len(answer.strip()) >= 80 and answer.strip() in prompt and not _ECHO_REQUEST.search(prompt):
             return "prompt_contains_answer"
         return _python_issue(prompt, answer, chat=True)
@@ -1451,8 +1448,8 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
         return "answer_not_in_cited_documents"
     if source == "smoltalk2_table_gpt" and '"SQL": "<SQL code>"' in prompt:
         return _sql_issue(answer)
-    if source in {"magicoder_oss", "opencodeinstruct", "codefeedback", "opc_educational", "acecode_87k"}:
-        return _python_issue(prompt, answer, allow_prose=source in {"opencodeinstruct", "opc_educational", "acecode_87k"})
+    if source in {"magicoder_oss", "opencodeinstruct", "codefeedback"}:
+        return _python_issue(prompt, answer, allow_prose=source == "opencodeinstruct")
     return None
 
 
@@ -1471,12 +1468,11 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
         return issue
     if source == "smoltalk2_hermes" and (issue := _hermes_issue(conv)):
         return issue
-    if source == "smoltalk2_system_think" and len(conv.turns) >= 3:
+    if source == "smoltalk2_system_think" and first.role == "system":
         # Check only the first response. Later turns really do have a history.
         prior = first.content + "\n" + conv.turns[1].content
         if (
-            first.role == "system" and conv.turns[1].role == "user" and conv.turns[2].role == "assistant"
-            and not re.search(r"previous|earlier|last time|chat history|assistant:|you (?:said|mentioned)", prior, re.IGNORECASE)
+            not re.search(r"previous|earlier|last time|chat history|assistant:|you (?:said|mentioned)", prior, re.IGNORECASE)
             and re.search(
                 r"\bprevious (?:messages?|conversation|interaction|exchange)\b.{0,80}\b(?:was about|they were|the user (?:asked|was)|where i|i (?:said|mentioned))\b"
                 + r"|\buser (?:previously|earlier) (?:asked|requested|said)\b",
@@ -1490,20 +1486,12 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
             return "replacement_character"
         if turn.role == "user":
             prompt = turn.content
-            next_asst = (
-                conv.turns[turn_idx + 1].content
-                if turn_idx + 1 < len(conv.turns) and conv.turns[turn_idx + 1].role == "assistant"
-                else None
-            )
-            if source in {"smoltalk2_magpie", "ultrachat_200k", "tulu3_wildchat", "tulu3_oasst1", "oasst2_en_top", "smoltalk2_openhermes"} and _merged_user_answer(
-                prompt,
-                next_assistant=next_asst,
+            # A conversation never ends on a user turn.
+            reply = conv.turns[turn_idx + 1]
+            if source in {"smoltalk2_magpie", "tulu3_wildchat", "tulu3_oasst1", "smoltalk2_openhermes"} and _merged_user_answer(
+                prompt, reply.content if reply.role == "assistant" else None,
             ):
                 return "merged_user_answer"
-        if source == "local_python_tool" and any(
-            isinstance(r.content, dict) and r.content.get("ok") is False for r in turn.tool_responses
-        ):
-            return "supervised_tool_failure"
         if turn.role != "assistant":
             continue
         for call in turn.tool_calls:

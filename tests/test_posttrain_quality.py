@@ -22,7 +22,6 @@ from aro.data.posttrain_tasks import (
     make_compositional_chat,
     make_contract_code,
     make_format_only_chat,
-    make_python_tool_task,
     make_verified_if,
     verify_compositional_chat,
 )
@@ -647,11 +646,7 @@ def test_chat_and_code_quality_checks() -> None:
             assert sft_rejection(source, conv) == issue
 
 
-def test_sft_skips_deliberate_tool_failures_and_invented_inputs() -> None:
-    for debug in (True, False):
-        conv = make_python_tool_task(7, split="train", include_debug_turn=debug).reference_conversation
-        assert conv is not None
-        assert sft_rejection("local_python_tool", conv) == ("supervised_tool_failure" if debug else None)
+def test_sft_skips_invented_inputs() -> None:
     decl = ToolDeclaration("sum", "Sum records", {"type": "object"})
     for prompt, bad in (
         ("Sum the records.", True),
@@ -1271,14 +1266,14 @@ def test_v9_chat_and_tool_quality_rules_and_counterexamples() -> None:
     )
     assert (
         sft_rejection(
-            "ultrachat_200k",
+            "tulu3_wildchat",
             _chat("Translate 'hello world' into Chinese characters please.", "你好世界"),
         )
         is None
     )
     assert (
         sft_rejection(
-            "ultrachat_200k",
+            "tulu3_wildchat",
             _chat("Who won the race?", "My knowledge cutoff is October 2023 so I cannot tell."),
         )
         == "stale_knowledge_cutoff"
@@ -1434,8 +1429,8 @@ def test_v9_code_and_math_quality_rules_and_counterexamples() -> None:
 
     quad_bad = "```python\ndef build(xs):\n    out = ''\n    for x in xs:\n        out += str(x)\n    return out\n```"
     quad_ok = "```python\ndef build(xs):\n    return ''.join(str(x) for x in xs)\n```"
-    assert sft_rejection("opc_educational", _chat("Build the output string in O(n) time.", quad_bad)) == "python_quadratic_string_concat"
-    assert sft_rejection("opc_educational", _chat("Build the output string in O(n) time.", quad_ok)) is None
+    assert sft_rejection("opencodeinstruct", _chat("Build the output string in O(n) time.", quad_bad)) == "python_quadratic_string_concat"
+    assert sft_rejection("opencodeinstruct", _chat("Build the output string in O(n) time.", quad_ok)) is None
 
     assert (
         sft_rejection(

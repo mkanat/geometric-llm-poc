@@ -618,7 +618,7 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
                     return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
                 seen_call_ids.add(cid)
                 calls.append(ToolCall(id=cid, name=name, arguments=args))
-            except (ValueError, UnicodeDecodeError, RecursionError):
+            except ValueError:
                 return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
             pos += 1
         if pos >= n:
@@ -678,8 +678,8 @@ def build_psm_fim_example(
     code_text: str,
     parent_key: str,
     *,
-    min_total_labels: int = 128,
-    max_total_labels: int = 512,
+    min_total_labels: int,
+    max_total_labels: int,
     seed: int = 42,
 ) -> EncodedStructuredRecord | None:
     """Build one PSM FIM example `[4] T(P) [5] T(S) [6] T(M)` (packer adds `[0]`).
@@ -726,13 +726,13 @@ def build_psm_fim_example(
             i1 = 1 + (h1 % (len(eb) - 2))
             i2 = 1 + (h2 % (len(eb) - 2))
             if i1 == i2:
-                i2 = min(len(eb) - 2, i1 + 1) if i1 < len(eb) - 2 else i1 - 1
+                i2 = i1 + 1 if i1 < len(eb) - 2 else i1 - 1
             c1, c2 = (eb[min(i1, i2)], eb[max(i1, i2)])
         else:
             c1 = 1 + (h1 % (e_len - 2))
             c2 = 1 + (h2 % (e_len - 2))
             if c1 == c2:
-                c2 = min(e_len - 1, c1 + 1)
+                c2 = c1 + 1
             if c1 > c2:
                 c1, c2 = c2, c1
         prefix, middle, suffix = excerpt[:c1], excerpt[c1:c2], excerpt[c2:]
@@ -785,7 +785,7 @@ def _parse_tool_decl(obj: object) -> ToolDeclaration:
     name = fn.get("name")
     desc = fn.get("description", "")
     params = fn.get("parameters", {"type": "object", "properties": {}})
-    if not isinstance(name, str) or not name.strip():
+    if not isinstance(name, str):
         raise ValueError("Tool schema missing string name")
     if not isinstance(desc, str):
         raise ValueError("Tool schema description must be string")
@@ -881,7 +881,7 @@ def _parse_call_object(obj: object, call_idx: int) -> tuple[ToolCall, str | None
     d = cast("dict[str, object]", obj)
     upstream_id = _extract_optional_upstream_id(d)
     name = d.get("name")
-    if not isinstance(name, str) or not name.strip():
+    if not isinstance(name, str):
         raise ValueError("Tool call missing name")
     raw_args = d.get("arguments", {})
     if isinstance(raw_args, str):
@@ -917,7 +917,7 @@ def adapt_smoltalk2_row(  # noqa: PLR0912, PLR0915
 ) -> ChatConversation | None:
     """Adapt one SmolTalk2 SFT row into a strict `ChatConversation`, or return `None` to quarantine."""
     raw_msgs = row.get("messages")
-    if not isinstance(raw_msgs, list) or not raw_msgs:
+    if not isinstance(raw_msgs, list):
         return None
     msgs = cast("list[Mapping[str, object]]", raw_msgs)
     kwargs = row.get("chat_template_kwargs")
@@ -1158,11 +1158,8 @@ def adapt_openthoughts_row(row: Mapping[str, object]) -> ChatConversation | None
     raw_msgs = row.get("messages") or row.get("conversations")
     if not isinstance(raw_msgs, list):
         return None
-    msg_list = cast("list[Mapping[str, object]]", raw_msgs)
-    if len(msg_list) < 2:
-        return None
     norm_msgs: list[dict[str, object]] = []
-    for item in msg_list:
+    for item in cast("list[Mapping[str, object]]", raw_msgs):
         role = item.get("role") or item.get("from")
         val = item.get("content") if "content" in item else item.get("value")
         if not isinstance(role, str) or not isinstance(val, str):
@@ -1177,12 +1174,10 @@ def adapt_synth_apigen_row(row: Mapping[str, object]) -> ChatConversation | None
     query = row.get("query")
     raw_tools = row.get("tools")
     raw_answers = row.get("answers")
-    if not isinstance(query, str) or not query.strip():
+    if not isinstance(query, str):
         return None
     try:
         tools = _extract_tools_from_raw(raw_tools)
-        if not tools:
-            return None
         if isinstance(raw_answers, str):
             parsed_ans = safe_parse_json_or_py_literal(raw_answers)
         elif isinstance(raw_answers, list):
@@ -1190,9 +1185,9 @@ def adapt_synth_apigen_row(row: Mapping[str, object]) -> ChatConversation | None
             parsed_ans = cast("JsonValue", raw_answers)
         else:
             return None
-        if not isinstance(parsed_ans, list) or not parsed_ans:
+        if not isinstance(parsed_ans, list):
             return None
-        calls_list: list[ToolCall] = []
+        calls: list[ToolCall] = []
         seen_apigen_ids: set[str] = set()
         for idx, obj in enumerate(parsed_ans):
             tc, up_id = _parse_call_object(obj, idx)
@@ -1200,13 +1195,12 @@ def adapt_synth_apigen_row(row: Mapping[str, object]) -> ChatConversation | None
                 if up_id in seen_apigen_ids:
                     return None
                 seen_apigen_ids.add(up_id)
-            calls_list.append(tc)
-        calls = tuple(calls_list)
+            calls.append(tc)
         return ChatConversation(
             turns=(
                 ChatTurn(role="system", tools=tools),
                 ChatTurn(role="user", content=query.strip()),
-                ChatTurn(role="assistant", tool_calls=calls),
+                ChatTurn(role="assistant", tool_calls=tuple(calls)),
             ),
             call_only=True,
         )

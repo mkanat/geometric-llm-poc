@@ -219,8 +219,7 @@ def _exec_interest(principal: float, rate_pct: float, years: int) -> dict[str, J
 
 def _pick_tools(rng: random.Random, primary: tuple[ToolDeclaration, ...]) -> tuple[ToolDeclaration, ...]:
     extras = [d for d in _ALL_DECLS if d not in primary]
-    n_extra = rng.randint(0, min(2, len(extras)))
-    chosen = list(primary) + rng.sample(extras, n_extra)
+    chosen = [*primary, *rng.sample(extras, rng.randint(0, 2))]
     rng.shuffle(chosen)
     return tuple(chosen)
 
@@ -240,9 +239,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
             f"How many {_UNIT_NAMES[u_to]} is {val} {u_from}?{marker_note}",
         )
         ans = f"{val} {_UNIT_NAMES[u_from]} equals {res['result']} {_UNIT_NAMES[u_to]}."
-        call = ToolCall(id="c0", name="convert_units", arguments=args)
-        resp = ToolResponse(id="c0", name="convert_units", content=res)
-        tools = _pick_tools(rng, (_DECL_CONVERT,))
+        decl = _DECL_CONVERT
         fam = f"single_convert_{u_from}_{u_to}"
     elif family_idx == 1:
         sku = rng.choice(_INVENTORY_SKUS)
@@ -259,9 +256,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
             f"{sku} ({item.name}) has {item.stock} units in the {item.warehouse} warehouse "
             f"at ${item.unit_price:.2f} each, so {qty} units cost ${cost:.2f}."
         )
-        call = ToolCall(id="c0", name="lookup_inventory", arguments=args)
-        resp = ToolResponse(id="c0", name="lookup_inventory", content=res)
-        tools = _pick_tools(rng, (_DECL_INVENTORY,))
+        decl = _DECL_INVENTORY
         fam = f"single_inventory_{sku}"
     elif family_idx == 2:
         date = rng.choice(_CALENDAR_DATES)
@@ -273,9 +268,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
             f"List my scheduled meetings for {date}.{marker_note}",
         )
         ans = f"On {date}, your busy intervals are: {slots}."
-        call = ToolCall(id="c0", name="check_calendar", arguments=args)
-        resp = ToolResponse(id="c0", name="check_calendar", content=res)
-        tools = _pick_tools(rng, (_DECL_CALENDAR,))
+        decl = _DECL_CALENDAR
         fam = f"single_calendar_{date}"
     elif family_idx == 3:
         vals: list[float] = [round(rng.uniform(5.0, 95.0), 1) for _ in range(rng.randint(4, 7))]
@@ -290,9 +283,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
             f"Across {res['count']} values, the sum is {res['sum']}, mean is {res['mean']}, "
             f"minimum is {res['min']}, and maximum is {res['max']}."
         )
-        call = ToolCall(id="c0", name="summarize_numbers", arguments=args)
-        resp = ToolResponse(id="c0", name="summarize_numbers", content=res)
-        tools = _pick_tools(rng, (_DECL_STATS,))
+        decl = _DECL_STATS
         fam = f"single_stats_n{len(vals)}_b{int(vals[0]) // 20}"
     else:
         principal = float(rng.choice([500, 1000, 2500, 4000, 7500, 10000]))
@@ -308,13 +299,14 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
             f"After {years} years at {rate}%, ${principal:.0f} grows to ${res['final_balance']:.2f} "
             f"(${res['interest_earned']:.2f} in interest)."
         )
-        call = ToolCall(id="c0", name="compound_balance", arguments=args)
-        resp = ToolResponse(id="c0", name="compound_balance", content=res)
-        tools = _pick_tools(rng, (_DECL_INTEREST,))
+        decl = _DECL_INTEREST
         fam = f"single_interest_{int(principal)}_{years // 3}"
 
+    call = ToolCall(id="c0", name=decl.name, arguments=args)
+    resp = ToolResponse(id="c0", name=decl.name, content=res)
+    tools = _pick_tools(rng, (decl,))
     think = (
-        f"I should call {call.name} to obtain the exact verified result."
+        f"I should call {decl.name} to obtain the exact verified result."
         if idx % 3 == 0
         else None
     )
@@ -576,7 +568,7 @@ def _make_recoverable_error(rng: random.Random, idx: int) -> LocalToolExample:
     return LocalToolExample(f"local_err_{idx}", f"recoverable_sku_{real_sku}", "recoverable_error", conv)
 
 
-def generate_local_tool_loops(*, seed: int = 42, count: int = 2_000) -> Iterator[LocalToolExample]:
+def generate_local_tool_loops(*, seed: int = 42, count: int) -> Iterator[LocalToolExample]:
     """Yield `count` deterministic verified tool-loop fixtures with 70/15/10/5 category shares."""
     rng = random.Random(seed)  # noqa: S311
     for idx in range(count):

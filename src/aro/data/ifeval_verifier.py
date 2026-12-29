@@ -76,8 +76,6 @@ def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
     """Deterministic script + function-word language matcher for all 21 IFEval non-English languages + English."""
     target = lang.strip().lower()
     stripped = text.strip()
-    if not stripped:
-        return False
     if target in _SCRIPT_RANGES:
         ranges = _SCRIPT_RANGES[target]
         alpha_chars = [ch for ch in stripped if ch.isalpha()]
@@ -101,8 +99,6 @@ def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
     if target == "vi":
         stripped = unicodedata.normalize("NFC", stripped)
     words = [m.group(0).lower() for m in WORD_RE.finditer(stripped)]
-    if not words:
-        return False
     if target == "vi":
         hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["vi"])
         # U+1EA0 through U+1EF9 are Vietnamese vowels with tone marks.
@@ -231,7 +227,7 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
         if len(paras) != num_p or not (1 <= nth <= len(paras)):
             return False
-        first_tok = paras[nth - 1].split()[0].strip(".,!?;:\"'()[]{}").lower() if paras[nth - 1].split() else ""
+        first_tok = paras[nth - 1].split()[0].strip(".,!?;:\"'()[]{}").lower()
         return first_tok == first_w
 
     if instruction_id == "length_constraints:number_paragraphs":

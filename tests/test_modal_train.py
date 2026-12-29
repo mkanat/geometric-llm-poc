@@ -271,7 +271,8 @@ def test_posttrain_torchrun_worker_dispatch(
     assert seen_spec == {"stage": "sft"}
     monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
     for stage in (
-        {"stage": "eval", "eval_stage": "pref"}, {"stage": "rl_pilot"}, {"stage": "rl"},
+        {"stage": "eval", "eval_stage": "pref"}, {"stage": "eval", "eval_stage": "rl"},
+        {"stage": "eval", "eval_stage": "sft"}, {"stage": "rl_pilot"}, {"stage": "rl"},
         {"stage": "calibrate", "calibrate_for": "rl"},
     ):
         seen_env.clear()

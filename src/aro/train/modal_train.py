@@ -339,9 +339,11 @@ def launch_torchrun_worker(  # noqa: PLR0913
             "TORCHINDUCTOR_COMPILE_THREADS": "4",
             "OMP_NUM_THREADS": "4",
         }
+        # Configure cuBLAS before torchrun initializes CUDA. Every evaluation
+        # shares the same deterministic decode contract, including standalone RL.
         if (
-            spec_payload.get("campaign_attempt") or spec_payload.get("eval_stage") == "pref"
-            or spec_payload.get("stage") in {"rl", "rl_pilot"}
+            spec_payload.get("campaign_attempt")
+            or spec_payload.get("stage") in {"eval", "rl", "rl_pilot"}
             or spec_payload.get("calibrate_for") in {"rl", "all"}
         ):
             env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"

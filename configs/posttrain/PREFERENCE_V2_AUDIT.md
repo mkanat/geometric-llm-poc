@@ -1,6 +1,6 @@
 # ARO preference training and grading audit
 
-25–29 December 2026 · [Training and matched development results](#v5-simpo-v2-results)
+25–29 December 2026 · [First V5 trial](#v5-simpo-v2-results) · [Corrective trial](#v5-simpo-v3-results)
 
 The v5 SFT parent preferred the full answer to a repeated last line in **11 of 11** two-line copy tasks. Given only the prompts, it stopped after the first line on all 11. Replacing the repeated line with a first-line-only alternative produced **0 of 11** ranking wins. The original targeted recipe had 320 two-line training pairs and zero early endings.
 
@@ -100,7 +100,7 @@ The production build on 29 December scanned all 823,088 user turns in the V5 par
 - The [training run](https://modal.com/apps/avatraxiom/main/ap-OirJSjgz7f7041IwCHGD84) used a single H100, peak LR 3 × 10⁻⁶, SimPO β = 2, γ = 0.5 and chosen anchor 0.1. It completed 64 of 64 updates with no skips, 2,048 unique pairs, 83,334 chosen and 82,543 rejected targets. Cropping padding reduced executed positions to 999,424. The worker used 143 seconds including startup, probes and saves. Gradients clipped on 51 updates, including all of the first 32 and none of the last six. All seven numerical probes passed.
 - Under `posttrain/aro717_v5_c8_cd2_pt_v5_pref_v2_90a16c43/pref/`, the SHA-256 digests of `checkpoint_step_000032.pt` and `checkpoint_step_000064.pt` are `5171612184223dd1c8bc0cef5952ab07864cfaa141b03791ae9990cefc05eaa0` and `f4c7a8e4da15845c835607bb809559727685bd16a5224759a431325245ea95cc`. The corresponding resume file digests are `cedff703933baa8bfdfda00c0f917904d30026266039691a4c21d3df42191525` and `87d5ba4f29d682f167f2b9a299c49af05db1006421bcf5601c514cb0686b36a1`.
 
-**Keep V5.** The [midpoint](https://modal.com/apps/avatraxiom/main/ap-3AZmztjjSkeh83a9QfEMg4) and [final](https://modal.com/apps/avatraxiom/main/ap-b2kZ4p6ykciSV8VpwZvh51) both lost correct generations, basic Python, broad Python and Python tool use. Neither qualified for a further public comparison. No locked data were scored. Modal metered about $2.10 including the build attempts, training, verification and both dev assessments.
+**Keep V5.** The [midpoint](https://modal.com/apps/avatraxiom/main/ap-3AZmztjjSkeh83a9QfEMg4) and [final](https://modal.com/apps/avatraxiom/main/ap-b2kZ4p6ykciSV8VpwZvh51) both lost correct generations, basic Python, broad Python and Python tool use. Neither qualified for a further public comparison. No locked data were scored. Modal metered about $2.13 including the build attempts, training, verification and both dev assessments.
 
 Each domain has 128 cases. The first row determines the primary outcome. The three Python guardrails have separate prompts from the 30 Python cases in that first row.
 
@@ -136,3 +136,65 @@ The strict FP32, readout v2 development panel with seed 42 and a 1,024-token cap
 | --- | --- |
 | `aro717_v5_c8_cd2_pt_v5_pref_v2_dev32a_5b6a0805/eval/` | `0c36b2774cc597f28458b31c8cea1b513676fffe362c0743f9e04b53182b301e` |
 | `aro717_v5_c8_cd2_pt_v5_pref_v2_dev64a_3a98196e/eval/` | `55e4aa6e7ade7267acbc98eb6ac644d303f913b3188e349e21a254da9b17f5d5` |
+
+## V5 SimPO v3 results
+
+**Keep V5 SFT step 3,970.** The [midpoint](https://modal.com/apps/avatraxiom/main/ap-F53nzQQqKDBSWqSgKtkOJM) gained two correct generations and lost six Python tool passes. The [final checkpoint](https://modal.com/apps/avatraxiom/main/ap-xPfOPZb1bDWezVHet7KmRR) gained nine correct generations but lost six broad Python and ten Python tool passes. Both exceeded the two-point regression limit. The replay returned `public_comparison_step: null`. We stopped without a full public comparison, locked scoring or RL.
+
+We made one corrective trial from the same V5 weights. The [selection rule](#v5-decision-rule-fixed-before-training-on-29-december), dev prompts, objective, batch sizes and schedule stayed fixed. We reduced peak learning rate sixfold to 5 × 10⁻⁷ and changed training negatives so that a line break was present only in the chosen response on 224 pairs and only in the rejected response on 224. Filtering uses both answers, so v2 and v3 share 1,868 of 2,048 training prompts. The effects of step size and data cannot be separated here. We used v2 development errors to design v3, so this comparison is exploratory.
+
+### What changed on development prompts?
+
+Each count is out of 128. Each model answered the same 1,280 cases, including both ranking and generation for the 128 preference prompts. The separate Python domains use different prompts.
+
+| Development measure | V5 | Step 32 | Step 64 |
+| --- | ---: | ---: | ---: |
+| Correct generation with a valid stop | 41 | 43 | 50 |
+| Valid stop | 127 | 128 | 128 |
+| Correct ranking | 93 | 98 | 100 |
+| Correct ranking with a failed generation | 54 | 55 | 50 |
+| Basic Python | 121 | 121 | 120 |
+| Broad Python | 112 | 110 | 106 |
+| Python tool | 101 | 95 | 91 |
+| Math | 22 | 22 | 22 |
+| Warehouse tools | 12 | 13 | 14 |
+| Grounding | 0 | 0 | 0 |
+| Narrow chat | 0 | 1 | 1 |
+| Broad chat | 0 | 0 | 0 |
+| Eight-task public retention mean | 56.93% | 56.93% | 56.84% |
+| Raw bits per byte | 0.841529 | 0.841604 | 0.841694 |
+
+| Correct generations vs V5 | Gained | Lost | Change in points | 95% by prompt | 95% by family |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Step 32 | 3 | 1 | +1.56 | −1.56 to +4.69 | 0.00 to +3.91 |
+| Step 64 | 13 | 4 | +7.03 | +0.78 to +13.28 | −2.42 to +20.93 |
+
+At step 64, key-value formatting gained eight correct answers and paragraph formatting gained three. Word limits and Python contracts each lost one net pass. Removing key-value formatting leaves just one net gain, consistent with the wide interval across 12 families. Two-line copying remained at 0/11. Inline copying held at 11/11. On the 44 single-line targets, internal line breaks rose from one on V5 to three at step 32 and four at step 64, far below the 37 at the end of v2.
+
+The six lost broad Python passes were all longest-streak tasks with wrong answers on the first test. Of the ten lost Python tool passes, seven had invalid control sequences and three reused a call ID. These were protocol failures. The 32 tool retention examples in the training release were all warehouse tasks. None of the 2,048 preference prompts or answer pairs contained `run_python`. This is a coverage gap. The comparison cannot establish why the tool errors increased.
+
+Per-token negative log likelihood averaged over the 128 prompts fell from 0.400 to 0.347 on chosen answers and rose from 0.570 to 0.587 on rejected answers. The improved ranking still overstates what the model can generate. It ranked all 18 sum tasks correctly at step 64 and generated only nine correct solutions.
+
+### Training and replay
+
+Use revision `9e84a89` and the [preference training commands](../../src/aro/POST_TRAINING.md#preference-training-preference-review). For an existing run, [replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) using the saved files on `aro-runs`.
+
+- The [build](https://modal.com/apps/avatraxiom/main/ap-TIQASsDFVgPp7hfb6wRx2L) published `posttrain/data/pt_cd2_v5_pref_v3`, manifest SHA-256 `872a14b10be19fd2b1358cb68a8a992ffbc7162c61eedcacb0b2f9cd47c4304a`. All 4,096 branches cleared the public cache. The final packed masks and IDs matched the preview.
+- The [H100 run](https://modal.com/apps/avatraxiom/main/ap-4CuUsvgZ6EnZMotzuf8qPH) completed 64 updates without skips in 189.34 seconds. All seven numerical probes passed. The displacement warning was already present on V5. The gradient norm exceeded the clipping threshold on all 64 updates, including cooldown. The 83,305 chosen and 82,454 rejected targets reconcile with the 2,048 pairs. Trimming padding saved 76.2% of the 4,194,304 positions in a full-length run.
+- [Independent readback](https://modal.com/apps/avatraxiom/main/ap-RdkbVrebWzsUp9W4eHHkQA) verified these SHA-256 digests under `posttrain/aro717_v5_c8_cd2_pt_v5_pref_v3_806abe7b/pref/`.
+
+| File | SHA-256 |
+| --- | --- |
+| `checkpoint_step_000032.pt` | `26b5d5a98fc9e97307efcc3efba7c863b9fb094494281bea3bd89a8f516fc938` |
+| `resume_step_000032.pt` | `0fb67536c3200342db197f23f11f41d2bd36c612b5c0a0e4c4822e04bc3589ae` |
+| `checkpoint_step_000064.pt` | `421ebc6651bb0b65718bfb2aafc19eec098dda998a57ec455cc85816e82bd551` |
+| `resume_step_000064.pt` | `94235afcd83d2270ee2c73ef8cb3494a9b44c3b4e2181399d59d27b1a9c77c2b` |
+
+Both evaluations passed the numerical and graph decode checks. The prompt roster, V5 report and V5 preference answers matched the v2 baseline byte for byte. The independent grader agreed on all 384 preference generations across V5 and both v3 checkpoints. We verified the retention receipts against the same inputs, including 262,144 raw targets. The decision replay used 10,000 paired resamples by prompt and by family. Revision `4ff4b97` also blocks preference development decisions with missing retention scores. Replaying with that check produced the identical decision receipt.
+
+| Assessment under `aro-runs:/posttrain/` | SHA-256 of `assessment.json` |
+| --- | --- |
+| `aro717_v5_c8_cd2_pt_v5_pref_v3_dev32a_606be1a4/eval/` | `bf688f3bba16267086321e958a709336e7a53585ba929a6c8d9e3dc9bcff07da` |
+| `aro717_v5_c8_cd2_pt_v5_pref_v3_dev64a_a4818eef/eval/` | `9e53b58c7720e46e004eaa49e194d5ab727d636a001d6a4f5ec8c5a653e4ace5` |
+
+Modal metered about **$1.50 for v3 and $3.63 for both trials together**. The two training workers accounted for $0.50. The four evaluation jobs used $3.01, including the original V5 scoring. Data preparation, admission, checkpoint checks and isolated execution account for the remaining $0.12. No containers remained after evaluation.

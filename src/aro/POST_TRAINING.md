@@ -1,8 +1,8 @@
 # Post-training ARO 717M c8
 
-**[Current SFT decision and evidence](../../configs/posttrain/README.md)** · [Review walkthroughs](#9-aro-review-walkthroughs)
+**[Current post-training decision and evidence](../../configs/posttrain/README.md)** · [Review walkthroughs](#9-aro-review-walkthroughs)
 
-SFT is complete. V5 remains the preference parent after the [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md). Neither model qualified for public release.
+Keep V5 SFT step 3,970. The [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md) favored V5 over V10. Neither SFT model qualified for public release. Both SimPO trials are complete. The [corrective trial](../../configs/posttrain/PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) improved formatting but regressed on Python. No preference checkpoint advanced.
 
 ## Historical preference and RL design
 
@@ -115,7 +115,7 @@ Paths below are relative to the repository root. They are starting points for th
 
 ### Preference training (`$preference-review`)
 
-The default `campaign_v8.json` selects SFT with zero preference pairs. For the v5 SimPO follow-up, use [campaign_pref.json](../../configs/posttrain/campaign_pref.json). Preview it locally with
+The default `campaign_v8.json` selects SFT with zero preference pairs. To reproduce the completed V5 SimPO v3 trial, use [campaign_pref.json](../../configs/posttrain/campaign_pref.json). [Replay the saved decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) to check the outcome without GPU work. Preview the run locally with
 
 ```sh
 PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py --config configs/posttrain/campaign_pref.json --dry-run

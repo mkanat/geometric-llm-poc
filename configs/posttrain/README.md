@@ -1,11 +1,11 @@
 # ARO 717M CD2 post-training
 
-**SFT is complete. V5 remains the configured preference parent.** Neither
-checkpoint qualified for public release. The locked comparison has not run.
-Update this guide when the selected parent, assessment protocol or decision
-changes. Preserve the original run records.
-
-The [active SimPO recipe](campaign_pref.json) is one corrective trial after [v2 failed](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results). It starts from V5 again. The training builder balances which answer contains a line break, and the peak learning rate drops from 3 × 10⁻⁶ to 5 × 10⁻⁷. The dev panel, objective, schedule and [selection rule](PREFERENCE_V2_AUDIT.md#v5-decision-rule-fixed-before-training-on-29-december) stay fixed. Compare steps 32 and 64 to the same V5 baseline and take only an eligible winner to the public benchmarks. If neither qualifies, retain V5 and end this experiment. No locked scoring or RL.
+**Keep V5 SFT step 3,970.** SFT and the two SimPO trials are complete.
+None of the four preference checkpoints passed the
+[development criteria](PREFERENCE_V2_AUDIT.md#v5-decision-rule-fixed-before-training-on-29-december).
+The [configured recipe](campaign_pref.json) reproduces the completed corrective
+trial. No preference checkpoint advanced to the full public comparison or RL.
+The locked panel is untouched. Neither SFT checkpoint qualified for public release.
 
 ## Which evidence answers the question?
 
@@ -13,7 +13,7 @@ The [active SimPO recipe](campaign_pref.json) is one corrective trial after [v2 
 | --- | --- |
 | Which weights feed preference training? | [campaign_pref.json](campaign_pref.json) names V5 step 3,970. Match both the path and SHA-256 against the [public runner](../../tools/modal_posttrain_public_eval.py). V10 step 4,260 is the challenger. |
 | Why keep V5? | The completed [14-suite public comparison](SFT_PUBLIC_RESULTS.md) favored V5 on strict IFEval and MBPP. See the [public protocol and runner](SFT_PUBLIC_EVAL.md) for reproduction. |
-| Did preference training help? | [V5 SimPO v2](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results) improved ranking while correct answers fell from 41/128 to 33 at step 32 and 19 at step 64. Both checkpoints failed the development criteria. |
+| Did preference training help? | [SimPO v2](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results) improved ranking but cut correct answers from 41/128 to 19. [SimPO v3](PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results) reached 50/128. Eight of nine net gains came from key-value formatting. Broad Python lost six passes and Python tool use lost ten. |
 | What improved on development tasks? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the promotion criteria. |
 | How do I trace the implementation? | Follow the [review walkthrough](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) with the actual run configuration and receipts. |
 

@@ -1,10 +1,10 @@
 # ARO preference training and grading audit
 
-25 December 2026 · Offline diagnosis and CPU verification
+25–29 December 2026 · [Training and matched development results](#v5-simpo-v2-results)
 
 The v5 SFT parent preferred the full answer to a repeated last line in **11 of 11** two-line copy tasks. Given only the prompts, it stopped after the first line on all 11. Replacing the repeated line with a first-line-only alternative produced **0 of 11** ranking wins. The original targeted recipe had 320 two-line training pairs and zero early endings.
 
-The [revised campaign](campaign_pref.json) starts from v5 SFT step 3,970 (`f448f9663460…`). It needs a new preference data release and a trained candidate to measure an effect. The original SimPO run used a different SFT parent.
+The v2 run started from V5 SFT step 3,970 (`f448f9663460…`). The original SimPO run used a different SFT parent.
 
 ## Evidence from the historical run
 
@@ -63,15 +63,15 @@ Replaying the **same two historical checkpoints** at that cap gives a second dia
 
 The net change in task correctness was +2.3 percentage points. The paired 95% interval is −2.3 to +7.0 points by case and −2.4 to +9.3 by family. Four inline copies account for the entire net gain and offset a one-case decline on Python. Two word-limited answers improved and two regressed. The panels share task templates, so they cannot be pooled as independent replications. The observation gives no basis to declare an overall quality gain or diagnose a broken SimPO loss.
 
-## Training checks
+## CPU fixture checks on 25 December
 
-Only 164,619 of the 4,194,304 packed positions need vocabulary scores. SimPO now runs the full backbone and normalizes over the full vocabulary at each scored position, including answer stops. The training and calibration paths share the same implementation. DPO retains the dense readout used in its reference cache.
+The earlier offline fixture has 164,619 scored tokens in 4,194,304 packed positions. SimPO now runs the full backbone and normalizes over the full vocabulary at each scored position, including answer stops. The training and calibration paths share the same implementation. DPO retains the dense readout used in its reference cache.
 
 On the v5 SFT parent, sampling one pair from each of the 53 sources gave identical rankings with the fixed-width SimPO readout, the dense packed readout and separate forwards for each branch. The largest absolute difference against dense packed scores was below 0.00079 nats per token and 0.000058 in the mean gap. Changing only the preceding chosen response left the rejected token scores bitwise unchanged on all 53 pairs. This sample weights rare sources heavily.
 
 On CPU, a tiny random model and the v5 tokenizer gave identical first-update losses, margins and counts with both readouts on the same 32 pairs. The global gradient norms differed by less than 10⁻⁸. A separate test compares parameter gradients on uneven, padded examples. The worker rejected a checkpoint from the earlier fixture when its input digest failed to match the revised data.
 
-The small model completed the full 64-update schedule. Restarting at step 32 reproduced every subsequent loss, margin and token count. All 1,578,885 final model parameters matched exactly. On four CPU threads, gradient norms differed by less than 2.81 × 10⁻¹⁰ and Adam's moment estimates by less than 1.87 × 10⁻⁹. Two one-thread restarts produced byte-identical step 33 telemetry, inference and resume files. GPU throughput and v5 training outcomes remain unmeasured.
+The small model completed the full 64-update schedule. Restarting at step 32 reproduced every subsequent loss, margin and token count. All 1,578,885 final model parameters matched exactly. On four CPU threads, gradient norms differed by less than 2.81 × 10⁻¹⁰ and Adam's moment estimates by less than 1.87 × 10⁻⁹. Two one-thread restarts produced byte-identical step 33 telemetry, inference and resume files.
 
 ## Reproduce and evaluate
 
@@ -90,3 +90,49 @@ The primary metric is now **correct, validly stopped generation**. Compare V5 an
 - Count gains and losses on the same prompts. Report 95% intervals from resampling matched prompts and from resampling entire task families. A development result is exploratory even with positive lower bounds.
 
 Among qualifying checkpoints compare the one with more correct generations to V5 on the public benchmarks. Break a tie in favor of the earlier step. If neither qualifies, keep V5. An improvement concentrated in one template or ranking alone cannot justify replacement. Keep locked confirmation separate and require positive lower bounds by prompt and family before a confirmed claim.
+
+## V5 SimPO v2 results
+
+The production build on 29 December scanned all 823,088 user turns in the V5 parent, replaced seven matches and cleared all 4,096 branches against the public cache. The packing preview and production data matched. The older offline fixture above used different rows. Use the production manifest to reproduce the measurements below.
+
+- Use revision `f68ec02` for training and `d054a1d` for paired assessment. Follow the [training commands](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) at those revisions. The parent was V5 `f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643`.
+- The [build](https://modal.com/apps/avatraxiom/main/ap-Hdifh9c5irMUrrruzxh6bM) published `posttrain/data/pt_cd2_v5_pref_v2` on `aro-runs`, manifest SHA-256 `a8d034c80b5cac3f24351598c4a0d1cbbfe9e395d6d8f7be2fc087141bbb529f`.
+- The [training run](https://modal.com/apps/avatraxiom/main/ap-OirJSjgz7f7041IwCHGD84) used a single H100, peak LR 3 × 10⁻⁶, SimPO β = 2, γ = 0.5 and chosen anchor 0.1. It completed 64 of 64 updates with no skips, 2,048 unique pairs, 83,334 chosen and 82,543 rejected targets. Cropping padding reduced executed positions to 999,424. The worker used 143 seconds including startup, probes and saves. Gradients clipped on 51 updates, including all of the first 32 and none of the last six. All seven numerical probes passed.
+- Under `posttrain/aro717_v5_c8_cd2_pt_v5_pref_v2_90a16c43/pref/`, the SHA-256 digests of `checkpoint_step_000032.pt` and `checkpoint_step_000064.pt` are `5171612184223dd1c8bc0cef5952ab07864cfaa141b03791ae9990cefc05eaa0` and `f4c7a8e4da15845c835607bb809559727685bd16a5224759a431325245ea95cc`. The corresponding resume file digests are `cedff703933baa8bfdfda00c0f917904d30026266039691a4c21d3df42191525` and `87d5ba4f29d682f167f2b9a299c49af05db1006421bcf5601c514cb0686b36a1`.
+
+**Keep V5.** The [midpoint](https://modal.com/apps/avatraxiom/main/ap-3AZmztjjSkeh83a9QfEMg4) and [final](https://modal.com/apps/avatraxiom/main/ap-b2kZ4p6ykciSV8VpwZvh51) both lost correct generations, basic Python, broad Python and Python tool use. Neither qualified for a further public comparison. No locked data were scored. Modal metered about $2.10 including the build attempts, training, verification and both dev assessments.
+
+Each domain has 128 cases. The first row determines the primary outcome. The three Python guardrails have separate prompts from the 30 Python cases in that first row.
+
+| Development measure | V5 | Step 32 | Step 64 |
+| --- | ---: | ---: | ---: |
+| Correct generation with a valid stop | 41 | 33 | 19 |
+| Valid stop | 127 | 127 | 128 |
+| Correct ranking | 93 | 112 | 117 |
+| Correct ranking with a failed generation | 54 | 79 | 98 |
+| Basic Python | 121 | 112 | 81 |
+| Broad Python | 112 | 101 | 66 |
+| Python tool | 101 | 87 | 85 |
+| Math | 22 | 21 | 20 |
+| Warehouse tools | 12 | 15 | 14 |
+| Grounding | 0 | 0 | 1 |
+| Narrow chat | 0 | 1 | 1 |
+| Broad chat | 0 | 0 | 0 |
+| Eight-task public retention mean | 56.93% | 56.84% | 56.84% |
+| Raw bits per byte | 0.841529 | 0.842309 | 0.843101 |
+
+| Correct generations vs V5 | Gained | Lost | Change in points | 95% by prompt | 95% by family |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Step 32 | 18 | 26 | −6.25 | −16.41 to +3.91 | −30.23 to +21.88 |
+| Step 64 | 12 | 34 | −17.19 | −27.34 to −7.03 | −42.86 to +8.53 |
+
+Every training pair with a line break in only one answer preferred that answer (288 of 288). On the 44 prompts with single-line targets, the number of answers containing an internal line break rose from **1 to 38 to 37**. Correct two-line copies went from 0 to 11 to 2 out of 11. Correct inline copies went from 11 to 5 to 5. Key-value formatting improved from 0 to 6 to 8 out of 11. A line break alone cannot account for the Python failures. The 30 contract prompts fell from 19 correct generations to 7 to 3, even though both candidates ranked all 30 correctly. Some generated code counted qualifying items instead of summing their values. Averaged over all 128 prompts, chosen NLL per token fell from 0.400 to 0.358 while rejected NLL rose from 0.570 to 1.058. Most of the ranking margin came from suppressing rejected responses.
+
+The strict FP32, readout v2 development panel with seed 42 and a 1,024-token cap has SHA-256 `6a2167192f207228db1b3eba8592e0f2669b276b2c3760248ccae7b3a8fb528d`. All three numerical and graph decode checks passed. Each model was scored once. Both comparisons used identical V5 reports and answers, verified retention evidence, 262,144 raw targets, and 10,000 paired resamples by prompt and by family. The independent grader agreed on all 384 distinct answers.
+
+[Replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) using the private training metadata above and these directories under `aro-runs:/posttrain/`. Check each `assessment.json` against its digest.
+
+| Attempt | SHA-256 |
+| --- | --- |
+| `aro717_v5_c8_cd2_pt_v5_pref_v2_dev32a_5b6a0805/eval/` | `0c36b2774cc597f28458b31c8cea1b513676fffe362c0743f9e04b53182b301e` |
+| `aro717_v5_c8_cd2_pt_v5_pref_v2_dev64a_3a98196e/eval/` | `55e4aa6e7ade7267acbc98eb6ac644d303f913b3188e349e21a254da9b17f5d5` |

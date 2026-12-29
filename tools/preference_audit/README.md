@@ -189,6 +189,25 @@ comparison keeps the recorded and independent grades separate. Review any
 disagreement before trusting either result. Changed prompts or label choices
 require a separate panel.
 
+## Replay the V5 checkpoint decision
+
+For the 64-step targeted run, point `PREF` at the training attempt's private
+`pref/` directory and `DEV32` and `DEV64` at the corresponding `eval/` directories.
+Only the JSON and JSONL artifacts are needed. Keep the directory names and
+structure intact. Verify the checkpoint file hashes independently before use.
+
+```sh
+python -B "$exporter" select --config configs/posttrain/campaign_pref.json \
+  --training "$PREF" --midpoint "$DEV32" --final "$DEV64" --out "$work/selection"
+```
+
+The command checks the training milestones, assessment digests, identical
+parent reports, answers and rosters, then recomputes the paired decisions.
+In `selection/receipt.json`, `public_comparison_step` is 32 or 64 for an
+eligible checkpoint and `null` to keep V5. The command neither runs the
+public comparison nor changes a model. Use the regrading command above to
+challenge the saved verdicts independently.
+
 ## Reconcile saved telemetry and verdicts
 
 ```sh

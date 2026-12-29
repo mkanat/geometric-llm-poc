@@ -11,6 +11,7 @@ changes. Preserve the original run records.
 | --- | --- |
 | Which weights feed preference training? | [campaign_pref.json](campaign_pref.json) names V5 step 3,970. Match both the path and SHA-256 against the [public runner](../../tools/modal_posttrain_public_eval.py). V10 step 4,260 is the challenger. |
 | Why keep V5? | The completed [14-suite public comparison](SFT_PUBLIC_RESULTS.md) favored V5 on strict IFEval and MBPP. See the [public protocol and runner](SFT_PUBLIC_EVAL.md) for reproduction. |
+| Did preference training help? | [V5 SimPO v2](PREFERENCE_V2_AUDIT.md#v5-simpo-v2-results) improved ranking while correct answers fell from 41/128 to 33 at step 32 and 19 at step 64. Both checkpoints failed the development criteria. |
 | What improved on development tasks? | The revised `capabilities_v2` comparison scored V10 at 14.06% and V5 at 8.85%. Warehouse tools accounted for 17 of the 20 additional primary passes. Neither passed the promotion criteria. |
 | How do I trace the implementation? | Follow the [review walkthrough](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) with the actual run configuration and receipts. |
 

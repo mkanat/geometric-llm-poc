@@ -12,8 +12,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import audit_preferences
+
+from aro.train.posttrain_sandbox import SandboxVerdict
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 SCRIPT = Path(audit_preferences.__file__).resolve()
 ADAPTER = Path(__file__).resolve().parent
@@ -105,14 +113,27 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(len(args), 11)
         self.assertTrue(all(len(xs) == size for xs, size in args))
         self.assertEqual(expected[:7], (3, 3, -4, 0, 3, -7, 9))
+        case = SimpleNamespace(function=name, prompt=prompt)
+        with patch("aro.train.posttrain_sandbox.verify_one") as verify:
+            for passed in (True, False):
+                verify.return_value = SandboxVerdict(passed=passed, status="ok")
+                self.assertEqual(grade.check_content(case, "pass", object()), passed)
+                job, _ = verify.call_args.args
+                self.assertEqual(job.case_args, args)
+                self.assertEqual(job.expected_outputs, expected)
+            verify.return_value = SandboxVerdict(
+                passed=False, status="infra_error", infra_error=True
+            )
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                grade.check_content(case, "pass", object())
         self.assertEqual(expected[-1], 3)
         with self.assertRaisesRegex(ValueError, "disagree"):
             grade.python_calls(prompt.replace("sum", "count"))
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             grade.python_calls(prompt.replace("fn([3], 1)", "fn([3], 3)"))
 
-    def test_simpo_readout_counts_ties_and_ranking_reversals(self) -> None:
-        """Check simpo readout counts ties and ranking reversals."""
+    @staticmethod
+    def _exporter() -> ModuleType:
         spec = importlib.util.spec_from_file_location(
             "export_aro_preferences", ADAPTER.joinpath("export_aro_preferences.py")
         )
@@ -122,6 +143,48 @@ class AuditTest(unittest.TestCase):
             spec.loader.exec_module(exporter)
         finally:
             sys.path.pop(0)
+        return exporter
+
+    def test_select_prefers_generation_gains_among_eligible_steps(self) -> None:
+        """Break a tie at the midpoint and skip a public comparison if both fail."""
+        select = self._exporter().select_step
+        steps = {
+            64: {"correct": 55, "promotion": {"promote": False}},
+            32: {"correct": 52, "promotion": {"promote": False}},
+        }
+        self.assertIsNone(select(steps))
+        steps[32]["promotion"]["promote"] = True
+        self.assertEqual(select(steps), 32)
+        steps[64]["promotion"]["promote"] = True
+        self.assertEqual(select(steps), 64)
+        steps[64]["correct"] = 52
+        self.assertEqual(select(steps), 32)
+
+    def test_select_rejects_different_parent_answers(self) -> None:
+        """A shared checkpoint alone does not make two comparisons comparable."""
+        for name in ("mid", "end"):
+            path = self.work / name
+            (path / "dev_preference").mkdir(parents=True)
+            self.write(f"{name}/baseline_report.json", {})
+            self.write(f"{name}/dev_preference/roster.jsonl", {})
+            self.write(f"{name}/dev_preference/parent.jsonl", {"generated": name})
+        self.cli(
+            "select",
+            "--config",
+            ADAPTER.parents[1] / "configs/posttrain/campaign_pref.json",
+            "--training",
+            self.work,
+            "--midpoint",
+            self.work / "mid",
+            "--final",
+            self.work / "end",
+            aro=True,
+            error="different baselines or rosters",
+        )
+
+    def test_simpo_readout_counts_ties_and_ranking_reversals(self) -> None:
+        """Check simpo readout counts ties and ranking reversals."""
+        exporter = self._exporter()
         rows = [
             {"simpo_gap": a, "packed_gap": b, "simpo_max_token_abs_difference": err}
             for a, b, err in [(0, -1, 1.0), (1, -1, 2.5), (0, 0, 0), (1, 0.5, 0.5)]

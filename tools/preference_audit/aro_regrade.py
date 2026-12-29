@@ -108,14 +108,14 @@ def check_content(case: Contrast, answer: str, backend: SandboxBackend | None) -
         return check_text(case.kind, case.prompt, answer)
     from aro.train.posttrain_sandbox import SandboxJob, verify_one
 
+    if backend is None:
+        raise ValueError("independent code verification needs a sandbox")
     function, args, outputs = python_calls(case.prompt)
     fences = re.findall(r"```[a-zA-Z0-9_+-]*\n(.*?)```", answer, re.DOTALL)
     if len(fences) > 1 or not answer.strip():
         return False
     verdict = verify_one(
         SandboxJob(
-            job_id="secondary-check",
-            language="python",
             code=fences[0] if fences else answer,
             function_name=function,
             case_args=args,
@@ -125,7 +125,7 @@ def check_content(case: Contrast, answer: str, backend: SandboxBackend | None) -
     )
     if verdict.infra_error:
         raise ValueError("independent code verification unavailable")
-    return verdict.reward == 1
+    return verdict.passed
 
 
 def grade_saved(

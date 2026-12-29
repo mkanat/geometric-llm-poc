@@ -994,6 +994,130 @@ def regrade(args: argparse.Namespace) -> dict[str, object]:  # noqa: PLR0912, PL
     }
 
 
+def _document(path: Path, expected: str | None = None) -> dict:
+    raw = path.read_bytes()
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"changed assessment in {path.parent.name}")
+    return json.loads(raw, object_pairs_hook=unique_keys)
+
+
+def select_step(comparisons: dict[int, dict]) -> int | None:
+    """Select the largest eligible generation count, then the earlier step."""
+    eligible = (
+        step for step, row in comparisons.items() if row["promotion"]["promote"]
+    )
+    return max(eligible, key=lambda s: (comparisons[s]["correct"], -s), default=None)
+
+
+def select(args: argparse.Namespace) -> dict[str, object]:  # noqa: PLR0914
+    """Replay the two dev decisions from small files, after independent weight verification."""
+    from typing import get_args
+
+    from aro.data.posttrain_preferences import preference_panel
+    from aro.train.posttrain_config import load_posttrain_config
+    from aro.train.posttrain_eval import EvalDomain, promotion_report
+    from aro.train.posttrain_observability import validate_sft_receipts
+    from aro.train.posttrain_worker import _stage_eval_report_from_dict as decode_report  # noqa: PLC2701
+
+    spec = load_posttrain_config(args.config).spec
+    if not spec.compact_simpo or spec.pref_steps != 64 or not spec.parent_sha256:
+        raise ValueError("requires the targeted 64-update SimPO campaign")
+    count = spec.dev_eval_cases_per_domain
+    expected = dict.fromkeys(get_args(EvalDomain.__value__), count)
+    families = {}
+    for i, case in enumerate(preference_panel(spec.seed, "dev", count)):
+        key = f"dev_pref_v2_{case.kind}_{spec.seed}_{i}"
+        families[key] = families[key + "_generation"] = case.kind
+    common = (
+        "baseline_report.json",
+        "dev_preference/roster.jsonl",
+        "dev_preference/parent.jsonl",
+    )
+    shared = {name: sha(args.midpoint / name) for name in common}
+    if any(sha(args.final / name) != digest for name, digest in shared.items()):
+        raise ValueError("the two comparisons used different baselines or rosters")
+    parent = decode_report(_document(args.midpoint / "baseline_report.json"))
+    if parent.checkpoint_sha256 != spec.parent_sha256:
+        raise ValueError("wrong preference parent")
+    comparisons = {}
+    lineage = None
+    for step, path in ((32, args.midpoint), (64, args.final)):
+        checkpoint = args.training / f"resume_step_{step:06d}.pt"
+        meta = _document(checkpoint.with_suffix(".meta.json"))
+        digest = meta["infer_sha256"]
+        milestone = validate_sft_receipts(
+            checkpoint, meta["resume_sha256"], digest, final=step == 64, preference=True
+        )
+        lineage = lineage or milestone["lineage"]
+        if (
+            lineage != milestone["lineage"]
+            or lineage["parent"] != spec.parent_sha256
+            or lineage["lineage"] != spec.phase_canonical_sha256("pref")
+            or lineage["probe"] != spec.sft_probe_sha256
+            or milestone["cumulative"]["pairs"] != step * spec.pref_batch_pairs
+        ):
+            raise ValueError("campaign and checkpoint lineage disagree")
+        record = _document(path / "telemetry.json")
+        identity = {
+            "schema": "pref-eval-1",
+            "status": "complete",
+            "panel": "dev",
+            "panel_sha256": lineage["probe"],
+            "checkpoint_sha256": digest,
+            "precision": "strict_fp32",
+            "readout_gap_version": 2,
+        }
+        if not record["history"] or any(record[k] != v for k, v in identity.items()):
+            raise ValueError("incomplete or incompatible preference assessment")
+        assessment_sha = text(record["history"][-1]["details"], "assessment_sha256")
+        result = _document(path / "assessment.json", assessment_sha)
+        child = decode_report(result["report"])
+        if child.checkpoint_sha256 != digest or result["checkpoint_sha256"] != digest:
+            raise ValueError("assessment and training checkpoint disagree")
+        for report in (parent, child):
+            if (
+                not report.retention_sha256
+                or report.public_macro is None
+                or report.raw_bpb is None
+            ):
+                raise ValueError("missing preference retention evidence")
+            if (
+                report.stage != "pref"
+                or report.panel_kind != "dev"
+                or report.truncated_by_deadline
+                or {k: v.eligible for k, v in report.domains.items()} != expected
+                or {
+                    c.case_id for c in report.cases if c.domain.startswith("preference")
+                }
+                != families.keys()
+            ):
+                raise ValueError("incomplete preference dev panel")
+        decision = promotion_report(
+            "pref",
+            parent,
+            child,
+            preference_families=families,
+            require_reference=False,
+            seed=spec.seed,
+        )
+        if json.loads(json.dumps(asdict(decision))) != result["promotion"]:
+            raise ValueError("saved and replayed decisions disagree")
+        comparisons[step] = {
+            "assessment_sha256": assessment_sha,
+            "checkpoint_sha256": digest,
+            "correct": child.domains["preference_generation"].passed,
+            "promotion": result["promotion"],
+        }
+    return {
+        "lineage": lineage,
+        "shared": shared,
+        "panel": parent.panel_sha256,
+        "parent_correct": parent.domains["preference_generation"].passed,
+        "comparisons": comparisons,
+        "public_comparison_step": select_step(comparisons),
+    }
+
+
 def main() -> None:  # noqa: PLR0915
     """Dispatch the local export and record its provenance."""
     p = argparse.ArgumentParser(description=__doc__)
@@ -1042,6 +1166,11 @@ def main() -> None:  # noqa: PLR0915
     mode = modes.add_parser("history", parents=[common])
     mode.add_argument("reports", nargs="+", type=Path)
     mode.add_argument("--protocol", required=True)
+    mode = modes.add_parser("select", parents=[common])
+    mode.add_argument("--config", type=Path, required=True)
+    mode.add_argument("--training", type=Path, required=True)
+    mode.add_argument("--midpoint", type=Path, required=True)
+    mode.add_argument("--final", type=Path, required=True)
     args = p.parse_args()
     directory = Path(__file__).parent
     scripts = {
@@ -1085,6 +1214,7 @@ def main() -> None:  # noqa: PLR0915
             "preview": preview,
             "updates": updates,
             "history": history,
+            "select": select,
             "dev": dev,
             "regrade": regrade,
         }[args.mode](args)

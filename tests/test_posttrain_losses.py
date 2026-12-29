@@ -153,12 +153,12 @@ def test_masked_nll_sums_selected_tokens() -> None:
     res = masked_nll(lp[m])
     assert res.has_signal is True
     assert float(res.numerator.item()) == pytest.approx(4.0)
-    assert float(res.count.item()) == pytest.approx(2.0)
+    assert res.count == pytest.approx(2.0)
 
     empty = masked_nll(lp[torch.zeros_like(m)])
     assert empty.has_signal is False
     assert float(empty.numerator.item()) == pytest.approx(0.0)
-    assert float(empty.count.item()) == pytest.approx(0.0)
+    assert empty.count == pytest.approx(0.0)
 
 
 def _softplus(z: float) -> float:
@@ -184,7 +184,7 @@ def test_simpo_loss_sums_pairs_and_depends_on_order() -> None:
 
     plain = pair_loss(scores, None, no_anchor)
     assert float(plain.numerator.item()) == pytest.approx(2 * _softplus(-1.5))
-    assert float(plain.count.item()) == pytest.approx(2.0)
+    assert plain.count == pytest.approx(2.0)
     assert plain.metrics == pytest.approx({
         "chosen_nll_sum": 2.0,
         "rejected_nll_sum": 4.0,
@@ -220,7 +220,7 @@ def test_simpo_win_ignores_margin_offset() -> None:
             torch.tensor([4.0], dtype=torch.float64),
         ),
         None,
-        PairLossConfig(mode="simpo", beta=2.0, simpo_gamma=0.5, anchor_lambda=0.0),
+        PairLossConfig(mode="simpo", simpo_gamma=0.5, anchor_lambda=0.0),
     )
     assert small_edge.metrics["margin_sum"] == pytest.approx(-0.3)
     assert small_edge.metrics["win_sum"] == pytest.approx(1.0)
@@ -236,10 +236,8 @@ def test_dpo_margins_subtract_reference_sums_or_means() -> None:
     assert float(by_mean.numerator.item()) == pytest.approx(sum(_softplus(-2.0 * (1.0 - e)) for e in ref_edges))
 
 
-def test_pair_loss_handles_empty_batch_and_rejects_invalid_input() -> None:
+def test_pair_loss_rejects_invalid_input() -> None:
     scores, _ = _pair_scores()
-    z = torch.zeros(0, dtype=torch.float64)
-    assert pair_loss(PairScores(z, z, z, z), None, PairLossConfig()).has_signal is False
     for mode in ("dpo", "dpo-mean"):
         with pytest.raises(ValueError, match="reference scores"):
             _ = pair_loss(scores, None, PairLossConfig(mode=mode))
@@ -293,7 +291,7 @@ def test_policy_loss_clips_both_signs_and_normalizes_per_mode() -> None:
     cfg_dr = PolicyLossConfig(mode="dr_grpo", action_budget_h=10, clip_low=0.8, clip_high=1.2)
     out = selected_policy_loss(lp[mask], old_lp[mask], adv, mask, None, cfg_dr)
     assert out.has_signal is True
-    assert float(out.count.item()) == pytest.approx(20.0)  # B * H = 2 * 10
+    assert out.count == pytest.approx(20.0)  # B * H = 2 * 10
     assert out.metrics["clipped_actions"] == pytest.approx(2.0)
     assert out.metrics["action_tokens"] == pytest.approx(3.0)
     # Clipped positive (1.2*1.0) + unclipped (1.0*1.0) + clipped negative (0.8*-1.0) = 1.4 -> num = -1.4
@@ -303,7 +301,7 @@ def test_policy_loss_clips_both_signs_and_normalizes_per_mode() -> None:
     out_grpo = selected_policy_loss(
         lp[mask], old_lp[mask], adv, mask, None, PolicyLossConfig(mode="grpo", action_budget_h=10)
     )
-    assert float(out_grpo.count.item()) == pytest.approx(2.0)
+    assert out_grpo.count == pytest.approx(2.0)
     assert float(out_grpo.numerator.item()) == pytest.approx(-0.3)
 
 
@@ -353,7 +351,7 @@ def test_policy_loss_matches_dense_reference(mode: RlLossMode, kl_coeff: float) 
     ref_num, ref_cnt = _dense_policy_loss_ref(lp_d, old_lp, adv, mask, kl_dense=kl_d, cfg=cfg)
     out = selected_policy_loss(lp_s, old_lp[mask], adv, mask, kl_s, cfg)
     torch.testing.assert_close(out.numerator, ref_num, atol=1e-12, rtol=1e-12)
-    assert float(out.count.item()) == pytest.approx(ref_cnt)
+    assert out.count == pytest.approx(ref_cnt)
     assert out.has_signal is True
     g_dense = torch.autograd.grad(ref_num, lp_d)[0][mask]
     g_sel = torch.autograd.grad(out.numerator, lp_s)[0]

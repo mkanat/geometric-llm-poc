@@ -1367,8 +1367,8 @@ def sft_execution_policy(fp8: str) -> str:
 def calibration_probes_for_mode(
     calibrate_for: CalibrateForMode,
     *,
-    has_pref: bool = True,
-    has_rl: bool = True,
+    has_pref: bool,
+    has_rl: bool,
 ) -> frozenset[Literal["sft", "pref", "rl", "eval"]]:
     """Return the exact calibration probe set shared by cost pricing and worker execution."""
     if calibrate_for == "sft":

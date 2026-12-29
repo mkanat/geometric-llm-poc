@@ -661,11 +661,9 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
         estimate(ev_zero_pub, eval_baseline_cached=False).eval.usd * 0.5, rel=1e-9
     )
 
-    assert calibration_probes_for_mode("sft") == frozenset({"sft"})
-    assert calibration_probes_for_mode("pref", has_pref=True) == frozenset({"pref"})
-    assert calibration_probes_for_mode("pref", has_pref=False) == frozenset()
-    assert calibration_probes_for_mode("rl") == frozenset({"rl"})
-    assert calibration_probes_for_mode("eval") == frozenset({"eval"})
+    for mode in ("sft", "pref", "rl", "eval"):
+        assert calibration_probes_for_mode(mode, has_pref=True, has_rl=True) == frozenset({mode})
+    assert calibration_probes_for_mode("pref", has_pref=False, has_rl=True) == frozenset()
     assert calibration_probes_for_mode("all", has_pref=True, has_rl=True) == frozenset({"sft", "pref", "rl", "eval"})
     assert calibration_probes_for_mode("all", has_pref=False, has_rl=False) == frozenset({"sft", "eval"})
 

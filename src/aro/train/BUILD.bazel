@@ -368,7 +368,6 @@ py_library(
     deps = [
         ":distributed",
         ":posttrain_calibration",
-        ":posttrain_config",
         ":posttrain_execution",
         ":posttrain_losses",
         ":posttrain_observability",

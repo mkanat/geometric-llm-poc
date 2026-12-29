@@ -16,7 +16,6 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
 from aro.train import posttrain_runner as posttrain_runner_mod
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
-from aro.train.posttrain_config import sft_execution_policy
 from aro.train.posttrain_losses import (
     LossTerms,
     PairLossConfig,
@@ -27,12 +26,11 @@ from aro.train.posttrain_losses import (
     pair_loss,
     selected_policy_loss,
 )
+from aro.train.posttrain_probes import ProbePanel
 from aro.train.posttrain_runner import (
     OnlineRlConfig,
     OnlineRolloutMinibatch,
     ReferenceCacheHeader,
-    ReferenceScoreCache,
-    SftContinuation,
     StageRunConfig,
     build_posttrain_optimizer,
     build_reference_score_cache,
@@ -41,9 +39,8 @@ from aro.train.posttrain_runner import (
     set_optimizer_lr,
     step_update,
     train_online,
-    verify_reference_cache,
 )
-from aro.train.posttrain_state import BoundarySnapshot, resume_boundary
+from aro.train.posttrain_state import resume_boundary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -156,7 +153,7 @@ def test_run_stage_forwards_every_lr_scale_and_weight_decay_to_the_optimizer(tmp
             role_pairs_lr_scale=0.5,
         ),
         DistributedContext(),
-        lambda _s, _r: [(x, y, mask)],
+        lambda _s: [(x, y, mask)],
         attempt_dir=tmp_path,
     )
     assert res.last_boundary_path is not None
@@ -183,7 +180,7 @@ def test_sft_overfits_one_tiny_batch(tmp_path: Path) -> None:
         _tiny_model(31),
         StageRunConfig(stage="sft", total_steps=6, peak_lr=1e-2),
         DistributedContext(),
-        lambda _s, _r: [(x, y, mask)],
+        lambda _s: [(x, y, mask)],
         attempt_dir=tmp_path,
     )
     assert res.losses[-1] < 0.75 * res.losses[0]
@@ -219,7 +216,7 @@ def test_sft_resume_and_segments_match_the_uninterrupted_run_exactly(tmp_path: P
                 lineage_sha256="lin2",
             ),
             DistributedContext(),
-            lambda s, _r: [batches[s]],
+            lambda s: [batches[s]],
             attempt_dir=tmp_path / attempt,
             resume_from=resume_from,
         )
@@ -259,7 +256,7 @@ def test_resume_boundary_rejects_another_run_without_loading_it(tmp_path: Path) 
             stage="sft", total_steps=1, peak_lr=5e-3, parent_sha256="p_sha", input_sha256="in_sha", lineage_sha256="lin2"
         ),
         DistributedContext(),
-        lambda _s, _r: [batch],
+        lambda _s: [batch],
         attempt_dir=tmp_path,
     )
     assert saved.last_boundary_path is not None
@@ -295,7 +292,7 @@ def test_paid_resume_verifies_bytes_and_cursor_before_restoring_weights(tmp_path
     directory = tmp_path / "first"
     result = run_stage(
         _tiny_model(41), StageRunConfig(stage="sft", total_steps=2, segment_end_step=1, peak_lr=0.002),
-        DistributedContext(), lambda _s, _r: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
+        DistributedContext(), lambda _s: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
         attempt_dir=directory, runs_root=tmp_path,
     )
     assert result.last_boundary_path
@@ -370,7 +367,7 @@ def test_simpo_resume_restores_optimizer_and_pair_cursor(tmp_path: Path) -> None
         pair_cfg=PairLossConfig(mode="simpo"), input_sha256="pairs", parent_sha256="sft",
     )
 
-    def batch(step: int, _rank: int) -> list[object]:
+    def batch(step: int) -> list[object]:
         ids = torch.tensor([[0, 4 + step, 9, 2, 0, 4 + step, 10, 11, 2, 0]])
         short = torch.tensor([[False, True, True, False, False, False, False, False, False]])
         long = torch.tensor([[False, False, False, False, False, True, True, True, False]])
@@ -419,21 +416,12 @@ def test_dpo_reference_cache_scores_match_the_model_and_drive_training(tmp_path:
             stage="pref", total_steps=3, peak_lr=3e-3, pair_cfg=PairLossConfig(mode="dpo", anchor_lambda=0.0)
         ),
         DistributedContext(),
-        lambda _s, _r: [(x, y, cm, rm, [0])],
+        lambda _s: [(x, y, cm, rm, [0])],
         attempt_dir=tmp_path / "dpo",
         ref_cache=cache,
     )
     assert res.losses[0] == pytest.approx(math.log(2))
     assert res.losses[2] < res.losses[1] < res.losses[0]
-
-
-@pytest.mark.parametrize("field", ["sft_sha256", "tokenizer_sha256", "pairs_sha256"])
-def test_reference_cache_rejects_each_changed_identity_field(field: str) -> None:
-    header = ReferenceCacheHeader("sft_sha", "tok_sha", "pairs_sha")
-    cache = ReferenceScoreCache(header, (-1.0,), (3,), (-2.0,), (2,))
-    verify_reference_cache(cache, header)
-    with pytest.raises(ValueError, match="Stale reference score cache"):
-        verify_reference_cache(cache, replace(header, **{field: "other"}))
 
 
 def _update(
@@ -462,24 +450,23 @@ def test_step_update_skip_leaves_weights_and_optimizer_untouched(case: str, reas
     m = _tiny_model(61)
     opt = build_posttrain_optimizer(m, lr=1e-2)
     before = [p.detach().clone() for p in m.parameters()]
-    one = torch.tensor(1.0)
-    finite = LossTerms(m.log_gamma * 1.0, one, has_signal=True, metrics={})
+    finite = LossTerms(m.log_gamma * 1.0, 1.0, has_signal=True, metrics={})
     batches: dict[str, list[LossTerms]] = {
-        "no_signal": [LossTerms(m.log_gamma * 1.0, one, has_signal=False, metrics={})],
-        "nan_loss": [LossTerms(m.log_gamma * float("nan"), one, has_signal=True, metrics={})],
+        "no_signal": [LossTerms(m.log_gamma * 1.0, 1.0, has_signal=False, metrics={})],
+        "nan_loss": [LossTerms(m.log_gamma * float("nan"), 1.0, has_signal=True, metrics={})],
         "nan_loss_without_signal": [
-            LossTerms(m.log_gamma * float("nan"), torch.tensor(0.0), has_signal=False, metrics={})
+            LossTerms(m.log_gamma * float("nan"), 0.0, has_signal=False, metrics={})
         ],
-        "nan_beside_finite": [finite, LossTerms(m.log_gamma * float("nan"), one, has_signal=True, metrics={})],
+        "nan_beside_finite": [finite, LossTerms(m.log_gamma * float("nan"), 1.0, has_signal=True, metrics={})],
         # The value is `sqrt(0) == 0`, but its derivative is infinite.
         "inf_gradient": [
-            LossTerms(torch.sqrt(m.log_gamma - m.log_gamma.detach()), one, has_signal=True, metrics={})
+            LossTerms(torch.sqrt(m.log_gamma - m.log_gamma.detach()), 1.0, has_signal=True, metrics={})
         ],
         # Every gradient entry is a finite 1e38, but their L2 norm does not fit in FP32.
         "gradient_norm_overflows_fp32": [
             LossTerms(
                 torch.stack([((p - p.detach()) * 1.0e38).sum() for p in m.parameters()]).sum(),
-                one,
+                1.0,
                 has_signal=True,
                 metrics={},
             )
@@ -495,7 +482,7 @@ def test_step_update_skip_leaves_weights_and_optimizer_untouched(case: str, reas
 def test_step_update_clips_a_gradient_whose_square_overflows_fp32() -> None:
     m = _tiny_model(61)
     opt = build_posttrain_optimizer(m, lr=1e-2)
-    res = _update(m, opt, [0], lambda _: LossTerms(m.log_gamma * 4.0e20, torch.tensor(4.0), has_signal=True, metrics={}))
+    res = _update(m, opt, [0], lambda _: LossTerms(m.log_gamma * 4.0e20, 4.0, has_signal=True, metrics={}))
     assert res.stepped is True
     assert res.grad_norm == pytest.approx(1.0e20)
     assert m.log_gamma.grad is not None
@@ -523,7 +510,7 @@ def test_step_update_steps_on_zero_or_missing_gradients(*, connected: bool) -> N
     m = _tiny_model(61)
     opt = build_posttrain_optimizer(m, lr=1e-2)
     numerator = m.log_gamma * 0.0 if connected else torch.tensor(0.0, requires_grad=True)
-    res = _update(m, opt, [0], lambda _: LossTerms(numerator, torch.tensor(1.0), has_signal=True, metrics={}))
+    res = _update(m, opt, [0], lambda _: LossTerms(numerator, 1.0, has_signal=True, metrics={}))
     assert res.stepped is True
     assert res.grad_norm == pytest.approx(0.0)
 
@@ -533,7 +520,7 @@ def test_nonfinite_sft_update_halts_without_a_promotable_checkpoint(tmp_path: Pa
     model = _tiny_model(67)
     batch = (torch.tensor([[0, 5, 6]]), torch.tensor([[5, 6, 2]]), torch.tensor([[False, True, True]]))
 
-    def batch_fn(step: int, _rank: int) -> list[object]:
+    def batch_fn(step: int) -> list[object]:
         if step == 1:
             with torch.no_grad():
                 _ = model.log_gamma.fill_(float("nan"))
@@ -558,7 +545,7 @@ def test_sft_batch_without_scored_tokens_is_skipped(tmp_path: Path) -> None:
         _tiny_model(71),
         StageRunConfig(stage="sft", total_steps=1, peak_lr=1e-3),
         DistributedContext(),
-        lambda _s, _r: [(_RL_IDS, _RL_TARGETS, torch.zeros_like(_RL_MASK))],
+        lambda _s: [(_RL_IDS, _RL_TARGETS, torch.zeros_like(_RL_MASK))],
         attempt_dir=tmp_path,
     )
     assert (res.steps_completed, res.skipped_steps, res.losses) == (1, 1, ())
@@ -571,14 +558,15 @@ def _on_policy_minibatch(
     with torch.no_grad():
         old_lp = model.forward_action_log_probs(_RL_IDS, _RL_TARGETS, None)
     return OnlineRolloutMinibatch(
-        policy_version, _RL_IDS, _RL_TARGETS, _RL_MASK, old_lp, torch.tensor(rewards), torch.tensor([0, 0])
+        policy_version, _RL_IDS, _RL_TARGETS, _RL_MASK, old_lp, torch.tensor(rewards), torch.tensor([0, 0]),
+        domains=("math", "math"), strata=("math", "math"),
     )
 
 
 def _collector(
     model: AROLanguageModel, rewards: tuple[float, float] = (1.0, 0.0)
-) -> Callable[[int, int], tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]]:
-    def collect(_batch: int, policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+) -> Callable[[int], tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]]:
+    def collect(policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
         mb = _on_policy_minibatch(model, policy_version, rewards)
         return mb, mb
 
@@ -684,7 +672,7 @@ def test_rl_validates_both_minibatches_before_the_first_update(
     model = _tiny_model(71)
     before = [p.detach().clone() for p in model.parameters()]
 
-    def collect(_batch: int, policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+    def collect(policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
         good = _on_policy_minibatch(model, policy_version)
         bad = {
             "nan_behavior": replace(good, old_lp=torch.full_like(good.old_lp, float("nan"))),
@@ -854,7 +842,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
 
 
 def test_sft_deadline_during_a_step_commits_that_step_with_spend_and_rng(tmp_path: Path, clock: _FakeClock) -> None:
-    def batch_fn(_step: int, _rank: int) -> list[object]:
+    def batch_fn(_step: int) -> list[object]:
         clock.now += 1800.0
         return [(_RL_IDS, _RL_TARGETS, _RL_MASK)]
 
@@ -884,10 +872,10 @@ def test_rl_deadline_during_a_batch_commits_every_completed_update(
 ) -> None:
     model = _tiny_model(85)
 
-    def collect(batch: int, policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+    def collect(batch: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
         if batch == expiring_batch:
             clock.now += 1800.0
-        mb = _on_policy_minibatch(model, policy_version)
+        mb = _on_policy_minibatch(model, batch)
         return mb, mb
 
     res = train_online(
@@ -918,10 +906,10 @@ def test_rl_truncated_rollout_commits_the_updates_before_it(tmp_path: Path) -> N
     """A collector returns `None` when the deadline cuts sampling short."""
     model = _tiny_model(84)
 
-    def collect(batch: int, policy_version: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+    def collect(batch: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
         if batch >= 1:
             return None
-        mb = _on_policy_minibatch(model, policy_version)
+        mb = _on_policy_minibatch(model, batch)
         return mb, mb
 
     res = train_online(
@@ -942,7 +930,7 @@ def test_rl_first_rollout_truncated_reports_the_deadline_with_no_steps(tmp_path:
         _tiny_model(84),
         OnlineRlConfig(num_rollout_batches=2, peak_lr=1e-3),
         DistributedContext(),
-        lambda _batch, _version: None,
+        lambda _batch: None,
         attempt_dir=tmp_path,
     )
     assert res.stopped_early_reason == "wall_clock_deadline_reached"
@@ -952,10 +940,10 @@ def test_rl_first_rollout_truncated_reports_the_deadline_with_no_steps(tmp_path:
 def test_expired_deadline_stops_both_runners_before_they_request_data(tmp_path: Path) -> None:
     model = _tiny_model(81)
 
-    def no_batch(_step: int, _rank: int) -> list[object]:
+    def no_batch(_step: int) -> list[object]:
         pytest.fail("requested an SFT batch after the deadline")
 
-    def no_rollout(_batch: int, _version: int) -> None:
+    def no_rollout(_batch: int) -> None:
         pytest.fail("collected rollouts after the deadline")
 
     sft = run_stage(
@@ -1087,15 +1075,15 @@ def test_rl_telemetry_honest_loss_domain_stats_and_cumulative_skips(tmp_path: Pa
     targets = torch.tensor([[3, 4, 5, 6, 2], [3, 4, 7, 8, 2]], dtype=torch.long)
     mask = torch.tensor([[False, False, True, True, True], [False, False, True, True, True]], dtype=torch.bool)
 
-    def _collect(b_idx: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+    def _collect(pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
         with torch.no_grad():
             olp = model.forward_action_log_probs(ids, targets, None)
         # Batch 0: mb1 mixed (math), mb2 constant 0 (tools). Batch 1: both constant 1 (code) -> fully skipped!
-        if b_idx == 0:
-            mb1 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]), domains=("math", "math"))
-            mb2 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([0.0, 0.0]), torch.tensor([1, 1]), domains=("tools", "tools"))
+        if pv == 0:
+            mb1 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]), domains=("math", "math"), strata=("math", "math"))
+            mb2 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([0.0, 0.0]), torch.tensor([1, 1]), domains=("tools", "tools"), strata=("tools", "tools"))
             return mb1, mb2
-        mb_c = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 1.0]), torch.tensor([2, 2]), domains=("code", "code"))
+        mb_c = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 1.0]), torch.tensor([2, 2]), domains=("code", "code"), strata=("code", "code"))
         return mb_c, mb_c
 
     rl_dir = tmp_path / "rl_tel"
@@ -1159,7 +1147,7 @@ def test_unchanged_dpo_reference_is_an_exact_tie(tmp_path: Path, mode: PrefLossM
     order = [4, 0, 5, 3, 2, 7, 6, 1]
     res = run_stage(
         model, StageRunConfig(stage="pref", total_steps=1, peak_lr=1e-5, pair_cfg=PairLossConfig(mode=mode, anchor_lambda=0)),
-        DistributedContext(), lambda _s, _r: [(x[order], y[order], cm[order], rm[order], order)],
+        DistributedContext(), lambda _s: [(x[order], y[order], cm[order], rm[order], order)],
         attempt_dir=tmp_path, ref_cache=cache,
     )
     assert res.final_loss == pytest.approx(math.log(2), abs=1e-13)
@@ -1172,11 +1160,11 @@ def test_rl_resume_rejects_changed_recipe_before_collecting(tmp_path: Path) -> N
     model = _tiny_model()
     first = train_online(
         model, OnlineRlConfig(num_rollout_batches=2, input_sha256="original"),
-        DistributedContext(), lambda _batch, _version: None, attempt_dir=tmp_path / "original",
+        DistributedContext(), lambda _batch: None, attempt_dir=tmp_path / "original",
     )
     assert first.last_boundary_path
 
-    def collect(_batch: int, _version: int) -> None:
+    def collect(_batch: int) -> None:
         pytest.fail("collected rollouts with an incompatible recipe")
 
     with pytest.raises(ValueError, match="input_sha256"):
@@ -1197,7 +1185,7 @@ def test_sft_deadline_between_checks_saves_unsaved_progress(tmp_path: Path, cloc
             stage="sft", total_steps=4, peak_lr=1e-3, stop_deadline_unix=1000.0, checkpoint_interval_s=0.0, save_every=2
         ),
         DistributedContext(),
-        lambda _step, _rank: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
+        lambda _step: [(_RL_IDS, _RL_TARGETS, _RL_MASK)],
         attempt_dir=tmp_path,
     )
     assert res.stopped_early_reason == "wall_clock_deadline_reached"
@@ -1220,10 +1208,20 @@ def test_step_update_rejects_nonfinite_adamw_state(corrupt: str) -> None:
             _ = target.fill_(float("nan"))
 
     _ = opt.register_step_post_hook(inject)
-    res = _update(model, opt, [0], lambda _: LossTerms(model.log_gamma * 2, torch.tensor(1.0), has_signal=True, metrics={}))
+    res = _update(model, opt, [0], lambda _: LossTerms(model.log_gamma * 2, 1.0, has_signal=True, metrics={}))
     assert not res.stepped
     assert res.skipped_reason == "nonfinite"
     assert res.metrics["invalid_post_step"] == pytest.approx(1.0)
+
+
+_PANEL = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9, 5, 7, 8, 9, 12), (1, 1, 1, 2, 3, 2, 1, 3), (1, 4, 7))
+
+
+def _tiny_probe_model(seed: int = 19) -> AROLanguageModel:
+    """Return a model with the readout version that the diagnostic probes measure."""
+    model = _tiny_model(seed)
+    model.cfg = replace(model.cfg, readout_gap_version=2)
+    return model
 
 
 def test_domain_counts_respect_shift_and_each_record_end() -> None:
@@ -1264,28 +1262,27 @@ def test_domain_counts_respect_shift_and_each_record_end() -> None:
         _ = action_domains(y, mask, metadata)
 
 
-def test_sft_instrumented_resume_preserves_every_update(tmp_path: Path) -> None:  # noqa: PLR0914
+def test_sft_instrumented_resume_preserves_every_update(tmp_path: Path) -> None:
     from aro.train.posttrain_observability import quarter_steps  # noqa: PLC0415
 
     assert quarter_steps(9) == (3, 5, 7, 9)
     assert quarter_steps(2) == (1, 2)
-    cfg = StageRunConfig(stage="sft", total_steps=5, peak_lr=0.002, grad_clip=0.1)
+    cfg = StageRunConfig(stage="sft", total_steps=5, peak_lr=0.002, grad_clip=0.1, tokenizer_sha256="tok")
     domains = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2])
-    plain = _tiny_model()
+    plain = _tiny_probe_model()
     batch = (_RL_IDS, _RL_TARGETS, _RL_MASK)
-    ref = run_stage(plain, cfg, DistributedContext(), lambda _s, _r: [batch], attempt_dir=tmp_path / "plain")
-    tracked = replace(cfg, track_sft=True)
-    model = _tiny_model()
+    ref = run_stage(plain, cfg, DistributedContext(), lambda _s: [batch], attempt_dir=tmp_path / "plain")
+    model = _tiny_probe_model()
     setup = run_stage(
-        model, replace(tracked, segment_end_step=3), DistributedContext(), lambda _s, _r: [(*batch, domains)],
-        attempt_dir=tmp_path / "first",
+        model, replace(cfg, segment_end_step=3), DistributedContext(), lambda _s: [(*batch, domains)],
+        attempt_dir=tmp_path / "first", probe_panel=_PANEL,
     )
     assert setup.last_boundary_path
     resume = Path(setup.last_boundary_path)
-    restored = _tiny_model(17)
+    restored = _tiny_probe_model(17)
     end = run_stage(
-        restored, tracked, DistributedContext(), lambda _s, _r: [(*batch, domains)],
-        attempt_dir=tmp_path / "last", resume_from=resume,
+        restored, cfg, DistributedContext(), lambda _s: [(*batch, domains)],
+        attempt_dir=tmp_path / "last", resume_from=resume, probe_panel=_PANEL,
     )
     assert setup.losses + end.losses == ref.losses
     assert end.scored_tokens == ref.scored_tokens
@@ -1315,15 +1312,17 @@ def test_sft_instrumented_resume_preserves_every_update(tmp_path: Path) -> None:
     assert metrics["backbone_ffn_decay_norm"] > 0.0
     with pytest.raises(ValueError, match="assets differ"):
         _ = run_stage(
-            model, replace(tracked, tokenizer_sha256="other"), DistributedContext(), lambda _s, _r: [],
-            attempt_dir=tmp_path / "different", resume_from=resume,
+            model, replace(cfg, corpus_sha256="other"), DistributedContext(), lambda _s: [],
+            attempt_dir=tmp_path / "different", resume_from=resume, probe_panel=_PANEL,
         )
 
 
 def test_empty_production_update_keeps_committed_cursor(tmp_path: Path) -> None:
-    cfg = StageRunConfig(stage="sft", total_steps=1, peak_lr=0.002, track_sft=True)
+    cfg = StageRunConfig(stage="sft", total_steps=1, peak_lr=0.002, tokenizer_sha256="tok")
     empty = (_RL_IDS, _RL_TARGETS, torch.zeros_like(_RL_MASK), torch.empty(0, dtype=torch.long))
-    res = run_stage(_tiny_model(), cfg, DistributedContext(), lambda _s, _r: [empty], attempt_dir=tmp_path)
+    res = run_stage(
+        _tiny_probe_model(), cfg, DistributedContext(), lambda _s: [empty], attempt_dir=tmp_path, probe_panel=_PANEL
+    )
     assert res.steps_completed == 0
     assert res.stopped_early_reason == "empty_sft_update"
     assert _read_json(tmp_path / "telemetry.json")["status"] == "empty_sft_update"
@@ -1332,35 +1331,31 @@ def test_empty_production_update_keeps_committed_cursor(tmp_path: Path) -> None:
 
 def test_sft_probe_series_follows_boundary_chain(tmp_path: Path) -> None:  # noqa: PLR0914
     from aro.train.posttrain_observability import validate_sft_boundary  # noqa: PLC0415
-    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
 
-    panel = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9, 5, 7, 8, 9, 12), (1, 1, 1, 2, 3, 2, 1, 3), (1, 4, 7))
     base = StageRunConfig(stage="sft", total_steps=5, peak_lr=0.002, tokenizer_sha256="tok")
     batch = (_RL_IDS, _RL_TARGETS, _RL_MASK)
     domains = torch.tensor([0, 0, 1, 1, 1, 2, 2, 2])
-    expected = _tiny_model()
-    expected.cfg = replace(expected.cfg, readout_gap_version=2)
-    ref = run_stage(expected, base, DistributedContext(), lambda _s, _r: [batch], attempt_dir=tmp_path / "plain")
-    cfg = replace(base, track_sft=True, execution_policy="test")
+    expected = _tiny_probe_model()
+    ref = run_stage(expected, base, DistributedContext(), lambda _s: [batch], attempt_dir=tmp_path / "plain")
+    cfg = replace(base, execution_policy="test")
     directory = tmp_path / "instrumented"
 
     def segment(model: AROLanguageModel, plan: StageRunConfig, source: Path | None = None) -> StageRunResult:
-        model.cfg = replace(model.cfg, readout_gap_version=2)
         return run_stage(
-            model, plan, DistributedContext(), lambda _s, _r: [(*batch, domains)],
-            attempt_dir=directory, resume_from=source, probe_panel=panel,
+            model, plan, DistributedContext(), lambda _s: [(*batch, domains)],
+            attempt_dir=directory, resume_from=source, probe_panel=_PANEL,
         )
 
-    first = segment(_tiny_model(), replace(cfg, segment_end_step=3))
+    first = segment(_tiny_probe_model(), replace(cfg, segment_end_step=3))
     assert first.last_boundary_path
     resume = Path(first.last_boundary_path)
     log1 = validate_sft_boundary(resume)
     with pytest.raises(ValueError, match="completed schedule"):
         _ = validate_sft_boundary(resume, final=True)
     with pytest.raises(ValueError, match="resume execution"):
-        _ = segment(_tiny_model(), replace(cfg, execution_policy="changed"), resume)
+        _ = segment(_tiny_probe_model(), replace(cfg, execution_policy="changed"), resume)
     assert _read_json(directory / "telemetry.json")["status"] == "failed"
-    restored = _tiny_model()
+    restored = _tiny_probe_model()
     end = segment(restored, cfg, resume)
     assert first.losses + end.losses == ref.losses
     for x, y in zip(restored.parameters(), expected.parameters(), strict=True):
@@ -1381,34 +1376,3 @@ def test_sft_probe_series_follows_boundary_chain(tmp_path: Path) -> None:  # noq
         _ = fh.write(b"modified")
     with pytest.raises(ValueError, match="digest mismatch"):
         _ = validate_sft_boundary(resume)
-
-
-def test_sft_continuation_only_accepts_pinned_source(tmp_path: Path) -> None:
-    from aro.train.posttrain_probes import ProbePanel  # noqa: PLC0415
-
-    panel = ProbePanel("tok", "dev", "bytes", 2, (7, 8, 9), (1, 1, 1), (1, 4, 7))
-    change = SftContinuation("a" * 64, "b" * 64, 3120, 80_384_029)
-    cfg = StageRunConfig(
-        stage="sft", total_steps=4260, peak_lr=3e-5, track_sft=True, execution_policy=sft_execution_policy("off"),
-        lineage_sha256="c" * 64, resume_pointer_sha256=change.pointer_sha256, continuation=change,
-    )
-    path = tmp_path / "resume_step_003120.pt"
-    change.check_source(cfg, path, panel)
-    with pytest.raises(ValueError, match="verified optimizer"):
-        change.check_source(cfg, None, panel)
-    with pytest.raises(ValueError, match="pointer mismatch"):
-        change.check_source(replace(cfg, resume_pointer_sha256="d" * 64), path, panel)
-    with pytest.raises(ValueError, match="distinct source"):
-        change.check_source(replace(cfg, lineage_sha256=change.lineage_sha256), path, panel)
-    source = BoundarySnapshot(
-        stage="sft", step=3120, policy_version=3120, data_cursor=3120, consumed_tokens=204_472_320,
-        scored_tokens=80_384_029, spend_usd=0.0, parent_sha256="parent", input_sha256="input",
-        lineage_sha256=change.lineage_sha256, sft_execution="reference-ieee-fp32-strict-no-fusion-mb2048-gap2-adamw-graph-ckpt-v2",
-    )
-    change.check_cursor(source)
-    for wrong in (
-        replace(source, step=3121), replace(source, consumed_tokens=0),
-        replace(source, scored_tokens=80_384_030), replace(source, sft_execution=cfg.execution_policy),
-    ):
-        with pytest.raises(ValueError, match="Mismatched source"):
-            change.check_cursor(wrong)

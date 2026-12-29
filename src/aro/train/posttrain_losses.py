@@ -22,7 +22,7 @@ class LossTerms:
     """Global-normalization-safe loss components returned by every post-training objective."""
 
     numerator: torch.Tensor
-    count: torch.Tensor
+    count: float
     has_signal: bool
     metrics: dict[str, float]
 
@@ -32,15 +32,12 @@ class PairLossConfig:
     """Configuration for SimPO / DPO / length-normalized DPO preference updates."""
 
     mode: PrefLossMode = "simpo"
-    beta: float | None = None
     simpo_gamma: float = 0.5
     anchor_lambda: float = 0.1
 
     @property
-    def resolved_beta(self) -> float:
-        """Default beta per mode (`2.0` SimPO/dpo-mean, `0.1` standard DPO)."""
-        if self.beta is not None:
-            return self.beta
+    def beta(self) -> float:
+        """Beta per mode (`2.0` SimPO/dpo-mean, `0.1` standard DPO)."""
         return 0.1 if self.mode == "dpo" else 2.0
 
 
@@ -79,27 +76,23 @@ class PolicyLossConfig:
 def masked_nll(lp: torch.Tensor) -> LossTerms:
     """Return `(-sum(lp), len(lp))` for exact global masked SFT normalization over selected tokens."""
     n_val = float(lp.numel())
-    count = torch.tensor(n_val, device=lp.device, dtype=lp.dtype)
     numerator = -lp.sum()
     num_val = float(numerator.detach().item())
     return LossTerms(
         numerator=numerator,
-        count=count,
+        count=n_val,
         has_signal=n_val > 0.0,
         metrics={"nll_sum": num_val, "scored_tokens": n_val},
     )
 
 
-def pair_loss(  # noqa: PLR0914
+def pair_loss(
     scores: PairScores,
     ref: PairScores | None,
     cfg: PairLossConfig,
 ) -> LossTerms:
     """Compute SimPO, standard DPO, or length-normalized DPO pair loss with optional chosen anchor."""
-    n_pairs = int(scores.chosen_sum.shape[0])
-    if n_pairs == 0:
-        z = scores.chosen_sum.sum() * 0.0
-        return LossTerms(numerator=z, count=z.detach(), has_signal=False, metrics={})
+    n_pairs = float(scores.chosen_sum.shape[0])
     if torch.any(scores.chosen_count <= 0) or torch.any(scores.rejected_count <= 0):
         raise ValueError("Preference responses must have strictly positive action token counts")
 
@@ -108,7 +101,7 @@ def pair_loss(  # noqa: PLR0914
     r_cnt = scores.rejected_count.to(dtype)
     u_c = scores.chosen_sum / c_cnt
     u_r = scores.rejected_sum / r_cnt
-    beta = cfg.resolved_beta
+    beta = cfg.beta
 
     if cfg.mode == "simpo":
         margin = beta * (u_c - u_r) - cfg.simpo_gamma
@@ -127,7 +120,6 @@ def pair_loss(  # noqa: PLR0914
 
     per_pair = fn.softplus(-margin) - cfg.anchor_lambda * u_c
     numerator = per_pair.sum()
-    count = torch.tensor(float(n_pairs), device=numerator.device, dtype=dtype)
     with torch.no_grad():
         wins = (u_c > u_r) if cfg.mode == "simpo" else (margin > 0.0)
         metrics = {
@@ -136,10 +128,10 @@ def pair_loss(  # noqa: PLR0914
             "margin_sum": float(margin.sum().item()),
             "win_sum": float(wins.to(torch.float64).sum().item()),
             "length_bias_sum": float((c_cnt - r_cnt).sum().item()),
-            "pair_count": float(n_pairs),
+            "pair_count": n_pairs,
             "scored_tokens": float((c_cnt + r_cnt).sum().item()),
         }
-    return LossTerms(numerator=numerator, count=count, has_signal=True, metrics=metrics)
+    return LossTerms(numerator=numerator, count=n_pairs, has_signal=True, metrics=metrics)
 
 
 def advantages(
@@ -165,7 +157,7 @@ def advantages(
     return adv.to(reward.dtype)
 
 
-def selected_policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
+def selected_policy_loss(  # noqa: PLR0913, PLR0917
     sel_lp: torch.Tensor,
     sel_old_lp: torch.Tensor,
     adv: torch.Tensor,
@@ -194,14 +186,13 @@ def selected_policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
         numerator = -(row_sums / row_counts).sum()
         denom = float(batch_size)
 
-    count = torch.tensor(denom, device=sel_lp.device, dtype=sel_lp.dtype)
     with torch.no_grad():
         total_actions = float(sel_lp.numel())
         has_signal = total_actions > 0.0 and (sel_kl is not None or bool(adv.ne(0.0).any().item()))
         is_clipped = (ratio < cfg.clip_low) | (ratio > cfg.clip_high)
     return LossTerms(
         numerator=numerator,
-        count=count,
+        count=denom,
         has_signal=has_signal,
         metrics={
             "clipped_actions": float(is_clipped.sum().item()),

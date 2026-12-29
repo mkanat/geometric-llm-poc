@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 
 from aro.data.chat_format import IM_END_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID
+from aro.data.posttrain_preferences import preference_panel
 from aro.data.scaling_corpus import sha256_file, token_id_byte_table
 from aro.inference import ActionBatch, StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -348,11 +349,12 @@ def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) 
             return
         m = _tiny_double_model(819)
 
-        def _collect(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        def _collect(pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
             with torch.no_grad():
                 olp = m.forward_action_log_probs(_RL_IDS, _RL_TARGETS, None)
             mb = OnlineRolloutMinibatch(
-                pv, _RL_IDS, _RL_TARGETS, _RL_MASK, olp, _rl_rewards(rank), torch.tensor([rank, rank])
+                pv, _RL_IDS, _RL_TARGETS, _RL_MASK, olp, _rl_rewards(rank), torch.tensor([rank, rank]),
+                domains=("math", "math"), strata=("math", "math"),
             )
             return mb, mb
 
@@ -505,10 +507,11 @@ def test_preference_parent_screening_rejects_only_a_saturated_parent(
     frozen = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
         chain.root / _BUILD_REL, manifest=chain.manifest, expected_seed=42, min_cases_per_domain=8,
     )
+    rows = preference_panel(42, "dev", 8)
     with pytest.raises(ValueError, match="not frozen"):
-        _ = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8, exclusions=frozenset())
+        _ = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, rows, exclusions=frozenset())
     expected = sorted(
-        c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8, exclusions=frozen)
+        c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, rows, exclusions=frozen)
     )
     assert len(expected) == 8
     failing = None if saturated else expected[3]
@@ -678,7 +681,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     )
 
     # Check both a fresh comparison and a cache hit, including the dev data for independent review.
-    expected = [c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 2)]
+    expected = [c.case_id for c in posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, preference_panel(42, "dev", 2))]
     pref_eval_spec: dict[str, object] = {**eval_spec, **pref, "eval_stage": "pref", "eval_cases_per_domain": 2}
     for is_cached in (False, True):
         label = f"eval_pref_{is_cached}"
@@ -1007,7 +1010,7 @@ def test_preference_diagnostics_separate_ranking_wins_from_generation_passes(
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.posttrain_eval import score_preference_case  # noqa: PLC0415
 
-    cases = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, 8)
+    cases = posttrain_worker.targeted_preference_cases(chain.tok, "dev", 42, preference_panel(42, "dev", 8))
     wins = [score_preference_case(chain.parent, c, torch.device("cpu")).passed for c in cases]
     assert any(wins[:4])
     script = {c.prompt_ids: [c.chosen_ids[len(c.prompt_ids):]] for c in cases[:4] if c.chosen_ids is not None}

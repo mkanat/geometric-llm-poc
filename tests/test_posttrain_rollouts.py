@@ -256,6 +256,8 @@ def test_replay_ratio_of_an_empty_mask_is_zero_and_restores_training_mode() -> N
         old_lp=torch.zeros((1, 3)),
         rewards=torch.tensor([0.0]),
         group_ids=torch.tensor([0]),
+        domains=("math",),
+        strata=("math",),
     )
     assert max_replay_ratio_error(model, empty_mb) == pytest.approx(0.0)
     assert model.training

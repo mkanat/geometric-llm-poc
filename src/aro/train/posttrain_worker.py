@@ -203,6 +203,7 @@ if TYPE_CHECKING:
 
     from aro.data.chat_format import JsonValue, ParsedAssistantTurn
     from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
+    from aro.data.posttrain_preferences import Contrast
     from aro.data.posttrain_tasks import ArithmeticDifficulty, Task, ToolWorldState
     from aro.models.aro_lm import AROLanguageModel
     from aro.train.distributed import DistributedContext
@@ -233,7 +234,7 @@ class _MeteredSandboxBackend:
         try:
             return self._inner.run(payload_bytes, timeout_s=timeout_s)
         finally:
-            dt = max(0.0, time.perf_counter() - t0)
+            dt = time.perf_counter() - t0
             with self._lock:
                 self.total_wall_s += dt
                 self.calls += 1
@@ -455,7 +456,7 @@ def _load_dpo_cache(
         rejected_sums=tuple(float(str(x)) for x in _values("rejected_sums")),
         rejected_counts=tuple(int(str(x)) for x in _values("rejected_counts")),
     )
-    verify_reference_cache(cache, header)
+    verify_reference_cache(cache)
     if cache.digest() != raw.get("sha256"):
         raise ValueError("Corrupt DPO cache digest")
     for start in range(0, manifest.pref_pairs, 256):
@@ -508,7 +509,7 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913
     cache = _merge_dpo_ref_shards(
         header, manifest.pref_pairs, all_gather_objects((local_indices, local_cache), ctx)
     )
-    verify_reference_cache(cache, header)
+    verify_reference_cache(cache)
     if ctx.is_primary:
         _ = atomic_write_json(cache_path, {**asdict(cache), "sha256": cache.digest()})
     barrier(ctx)
@@ -650,13 +651,13 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
     metadata = load_bucket_metas(build_dir, sorted({b for b, _ in schedule})) if track_sft else None
     step_plan = _sft_step_plan(schedule, repeat=repeat)
 
-    def _batch_fn(step: int, rank: int) -> list[object]:
+    def _batch_fn(step: int) -> list[object]:
         b_len, local_windows, b_step = step_plan[step]
         micro_windows = microbatch_rows(b_len, local_windows, dev)
         b = read_batch(
             build_dir,
             b_step,
-            rank,
+            ctx.rank,
             world_size=ctx.world_size,
             bucket_len=b_len,
             local_batch=local_windows,
@@ -669,7 +670,7 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
             if metadata is None:
                 mbs.append(tensors)
             else:
-                base = local_windows * (ctx.world_size * b_step + rank)
+                base = local_windows * (ctx.world_size * b_step + ctx.rank)
                 labels = action_domains(tensors[1], tensors[2], metadata[b_len][base + off:base + end])
                 mbs.append((*tensors, labels))
         return mbs
@@ -679,7 +680,6 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
         resume_pointer_sha256=(
             str(payload["resume_pointer_sha256"]) if payload.get("campaign_attempt") and resume_from is not None else None
         ),
-        track_sft=track_sft,
         execution_policy=sft_execution_policy(str(payload.get("sft_fp8", "off"))),
         total_steps=total_steps,
         segment_end_step=seg_end if trial is None else TRIAL_STEPS,
@@ -769,20 +769,20 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914, PLR0915
         )
         if repeat:
             prefix = trial_exposure(prefix)
-        if track_sft and not (res.last_boundary_path and res.final_infer_sha256):
-            raise ValueError("Missing final SFT boundary or inference hash")
-        if track_sft and res.last_boundary_path:
+        if track_sft:
+            if not (res.last_boundary_path and res.final_infer_sha256):
+                raise ValueError("Missing final SFT boundary or inference hash")
             receipt = validate_sft_boundary(Path(res.last_boundary_path), final=True)
             if res.final_infer_sha256 != receipt["inference_sha256"]:
                 raise ValueError("SFT inference readback differs from the worker result")
             out["telemetry_segment_id"] = receipt["segment_id"]
             out["telemetry_sha256"] = sha256_file(attempt_dir / "telemetry.json")
-        if track_sft and (
-            prefix["total_scored_tokens"] != res.scored_tokens
-            or prefix["total_packed_positions"] != res.consumed_tokens
-            or res.skipped_steps != 0
-        ):
-            raise ValueError("SFT completion does not reconcile with scheduled prefix or saved boundary")
+            if (
+                prefix["total_scored_tokens"] != res.scored_tokens
+                or prefix["total_packed_positions"] != res.consumed_tokens
+                or res.skipped_steps != 0
+            ):
+                raise ValueError("SFT completion does not reconcile with scheduled prefix or saved boundary")
         out["scheduled_prefix_stats"] = prefix
     return out
 
@@ -821,11 +821,11 @@ def _run_pref_stage(  # noqa: PLR0913
 
     ref_cache: ReferenceScoreCache | None = None
 
-    def _batch_fn(step: int, rank: int) -> list[object]:
+    def _batch_fn(step: int) -> list[object]:
         px, py, cm, rm, wrapped_idxs = read_pref_batch(
             build_dir,
             step,
-            rank,
+            ctx.rank,
             world_size=ctx.world_size,
             slot_len=manifest.pref_slot_len,
             local_pairs=local_pairs,
@@ -1105,9 +1105,6 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
     if p.stop_reason != "im_end":
         return 0.0, f"bad_stop:{p.stop_reason}"
     pk = task.private_key
-    if "preference_kind" in pk:
-        verdict = _verify_preference_turn(task, p, sandbox_backend)
-        return verdict.score, verdict.failure_reason
     if task.domain == "chat":
         verifier = verify_chat_eval if pk.get("chat_eval_version") == 2 else verify_compositional_chat
         passed_c, reason_c = verifier(task, p.content)
@@ -1180,8 +1177,6 @@ def score_preference_answer(  # noqa: PLR0911
 ) -> tuple[float, str | None]:
     """Grade visible content independently of the stop, with private calls for Python."""
     key = task.private_key
-    if "preference_kind" not in key:
-        raise ValueError("Expected a targeted preference task")
     if not answer.strip():
         return 0.0, "empty_answer"
     if task.domain == "code":
@@ -1311,7 +1306,6 @@ def _collect_rl_pair(  # noqa: PLR0913
     ctx: DistributedContext,
     *,
     batch_idx: int,
-    policy_version: int,
     tok: Tokenizer,
     byte_table: Sequence[bytes],
     sandbox_backend: SandboxBackend,
@@ -1330,7 +1324,7 @@ def _collect_rl_pair(  # noqa: PLR0913
         session,
         ctx,
         batch_idx=batch_idx,
-        policy_version=policy_version,
+        policy_version=batch_idx,
         tok=tok,
         byte_table=byte_table,
         sandbox_backend=sandbox_backend,
@@ -1345,8 +1339,8 @@ def _collect_rl_pair(  # noqa: PLR0913
     if collected is None:
         return None
     batch, cut = collected
-    mb1 = RolloutBatch(policy_version, batch.trajectories[:cut]).to_single_minibatch()
-    mb2 = RolloutBatch(policy_version, batch.trajectories[cut:]).to_single_minibatch()
+    mb1 = RolloutBatch(batch_idx, batch.trajectories[:cut]).to_single_minibatch()
+    mb2 = RolloutBatch(batch_idx, batch.trajectories[cut:]).to_single_minibatch()
     return mb1, mb2
 
 
@@ -1394,14 +1388,11 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
         for p in ref_model.parameters():
             p.requires_grad = False
 
-    def _collect_pair(
-        batch_idx: int, policy_version: int
-    ) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+    def _collect_pair(batch_idx: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
         return _collect_rl_pair(
             model,
             ctx,
             batch_idx=batch_idx,
-            policy_version=policy_version,
             tok=tok,
             byte_table=bt,
             sandbox_backend=metered_backend,
@@ -1552,7 +1543,7 @@ def _run_rl_pilot_stage(  # noqa: PLR0913, PLR0914, PLR0915
 
     elapsed_s = time.perf_counter() - t_pilot0
     hourly_rate = _hourly_rate_from_payload(payload, ctx.world_size, device_type)
-    gpu_spend = (elapsed_s / 3600.0) * hourly_rate if hourly_rate > 0.0 else 0.0
+    gpu_spend = (elapsed_s / 3600.0) * hourly_rate
     sb_spend = _global_sandbox_spend_usd(metered_backend, ctx, dev)
     strata_summary: dict[str, dict[str, object]] = {}
     for st, c in sorted(counts_by_stratum.items()):
@@ -1607,7 +1598,6 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
     manifest: PostTrainManifest,
     cal_rl_cap: int,
     cal_chunk_size: int,
-    cal_rl_batches: int,
     dev: torch.device,
     stop_deadline_unix: float | None,
 ) -> tuple[float, float, bool]:  # pragma: no cover - live CUDA production RL probe
@@ -1618,9 +1608,9 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
     total_act_toks = 0
     total_trajs = 0
     t_r0 = 0.0
-    warm_idx = 1 if cal_rl_batches >= 2 else 0
-    for b_idx in range(cal_rl_batches):
-        if b_idx == warm_idx:
+    # The first batch compiles; only the second is timed.
+    for b_idx in range(2):
+        if b_idx == 1:
             torch.cuda.synchronize(dev)
             barrier(ctx)
             t_r0 = time.perf_counter()
@@ -1628,7 +1618,6 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
             rl_probe_model,
             ctx,
             batch_idx=b_idx,
-            policy_version=b_idx,
             tok=tok,
             byte_table=bt,
             sandbox_backend=metered_sb,
@@ -1659,13 +1648,10 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
                     m_d,
                     chunk_size=cal_chunk_size,
                 )
-                if sel_lp.numel() > 0:
-                    backward_loss(-sel_lp.mean())
-            if b_idx >= warm_idx:
+                backward_loss(-sel_lp.mean())
+            if b_idx == 1:
                 total_act_toks += int(mb.action_mask.sum().item())
                 total_trajs += bsz_m
-    if t_r0 <= 0.0:
-        return 0.0, 0.0, False
     torch.cuda.synchronize(dev)
     barrier(ctx)
     dt_r = max(1e-6, time.perf_counter() - t_r0)
@@ -1673,7 +1659,7 @@ def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
     _ = allreduce_sum_tensor_(tot_vec, ctx)
     global_act = float(tot_vec[0].item())
     global_trajs = float(tot_vec[1].item())
-    return global_act / (float(ctx.world_size) * dt_r), global_act / max(1.0, global_trajs), False
+    return global_act / (float(ctx.world_size) * dt_r), global_act / global_trajs, False
 
 
 def _run_rl_calibration_probe(  # noqa: PLR0913
@@ -1695,7 +1681,6 @@ def _run_rl_calibration_probe(  # noqa: PLR0913
     """Time representative RL rollout + verify + validation + replay; returns `(tok_per_s, mean_gen, truncated)`."""
     rl_probe_model = copy.deepcopy(model)
     _ = rl_probe_model.train()
-    cal_rl_batches = 2 if enforce_c8 else 1
     try:
         if enforce_c8 and dev.type == "cuda":  # pragma: no cover - live CUDA production RL probe
             return _run_cuda_rl_calibration_probe(
@@ -1709,7 +1694,6 @@ def _run_rl_calibration_probe(  # noqa: PLR0913
                 manifest=manifest,
                 cal_rl_cap=cal_rl_cap,
                 cal_chunk_size=cal_chunk_size,
-                cal_rl_batches=cal_rl_batches,
                 dev=dev,
                 stop_deadline_unix=stop_deadline_unix,
             )
@@ -1719,7 +1703,7 @@ def _run_rl_calibration_probe(  # noqa: PLR0913
         t_r0 = time.perf_counter()
         total_act_toks = 0
         total_trajs = 0
-        for b_idx in range(cal_rl_batches):
+        for b_idx in range(2 if enforce_c8 else 1):
             m_probe = make_math(42 + b_idx * 31, level=1, split="train")
             g_probe = make_grounded(142 + b_idx * 31, tok, 256, variant="normal", split="train")
             p_tasks = [
@@ -1806,16 +1790,13 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         probe_model = copy.deepcopy(model)
         _ = probe_model.train()
         probe_params = [p for p in probe_model.parameters() if p.requires_grad]
-        probe_opt = cast(
-            "torch.optim.Optimizer",
-            build_posttrain_optimizer(
-                probe_model,
-                lr=base_lr,
-                emb_lr_scale=float(str(payload.get("emb_lr_scale", 1.0))),
-                radial_lr_scale=float(str(payload.get("radial_lr_scale", 1.0))),
-                res_alpha_lr_scale=float(str(payload.get("res_alpha_lr_scale", 1.0))),
-                role_pairs_lr_scale=float(str(payload.get("role_pairs_lr_scale", 1.0))),
-            ),
+        probe_opt = build_posttrain_optimizer(
+            probe_model,
+            lr=base_lr,
+            emb_lr_scale=float(str(payload.get("emb_lr_scale", 1.0))),
+            radial_lr_scale=float(str(payload.get("radial_lr_scale", 1.0))),
+            res_alpha_lr_scale=float(str(payload.get("res_alpha_lr_scale", 1.0))),
+            role_pairs_lr_scale=float(str(payload.get("role_pairs_lr_scale", 1.0))),
         )
         sft_probe_lens = [b_len for b_len in sorted(manifest.buckets) if b_len <= probe_model.cfg.max_seq_len]
         sft_reducer = CoalescedGradAllReducer(probe_params, dev)
@@ -2085,22 +2066,16 @@ def _verify_eval_case(  # noqa: PLR0913
     bt: Sequence[bytes],
     sandbox_backend: SandboxBackend,
     world: ToolWorldState | None = None,
-    tool_failed: bool = False,
     tool_failure_reason: str | None = None,
 ) -> VerificationVerdict:
     parsed_any = parse_assistant_turn_ids(gen_ids, bt)
     valid_stop = parsed_any.stop_reason == "im_end"
-    if tool_failed or tool_failure_reason is not None:
-        reason = (
-            f"invalid_intermediate_tool_call:{tool_failure_reason}"
-            if tool_failure_reason
-            else "invalid_intermediate_tool_call"
-        )
+    if tool_failure_reason is not None:
         return VerificationVerdict(
             passed=False,
             score=0.0,
             valid_stop=valid_stop,
-            failure_reason=reason,
+            failure_reason=f"invalid_intermediate_tool_call:{tool_failure_reason}",
         )
     task = task_map[case.case_id]
     if case.domain == "preference_generation":
@@ -2138,7 +2113,7 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
     long_docs: list[tuple[int, ...]] = []
     long_lens: tuple[int, ...] = ()
     if tok_path is None:
-        if require_locked_corpus and panel_kind == "locked":
+        if require_locked_corpus:
             raise ValueError("Locked evaluation requires tokenizer_path pointing to verified corpus eval artifacts")
         return raw_windows, raw_bytes, long_docs, long_lens
     eval_dir = tok_path.parent / "eval"
@@ -2147,7 +2122,7 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
         bt_path = tok_path.parent / "token_byte_lengths.bin"
         if bt_path.is_file():
             blens = np.frombuffer(bt_path.read_bytes(), dtype="<u2")
-        elif require_locked_corpus and panel_kind == "locked":
+        elif require_locked_corpus:
             raise ValueError(f"Locked evaluation missing required token_byte_lengths.bin at {bt_path}")
         else:
             blens = np.asarray(token_utf8_byte_lengths(tok), dtype="<u2")
@@ -2155,16 +2130,15 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
         stride = win_len + 1
         arr = np.fromfile(raw_bin, dtype="<u2", count=128 * stride)
         n_win = int(arr.size) // stride
-        if n_win > 0:
-            rows_arr = arr[: n_win * stride].reshape(n_win, stride)
-            rows_list = cast("list[list[int]]", rows_arr.tolist())
-            for r_idx, row in enumerate(rows_list):
-                raw_windows.append(tuple(row))
-                n_bytes = int(np.sum(blens[rows_arr[r_idx, 1:]], dtype=np.int64))
-                if n_bytes <= 0:
-                    raise ValueError("Raw retention requires positive UTF-8 target bytes")
-                raw_bytes.append(n_bytes)
-    elif require_locked_corpus and panel_kind == "locked":
+        rows_arr = arr[: n_win * stride].reshape(n_win, stride)
+        rows_list = cast("list[list[int]]", rows_arr.tolist())
+        for r_idx, row in enumerate(rows_list):
+            raw_windows.append(tuple(row))
+            n_bytes = int(np.sum(blens[rows_arr[r_idx, 1:]], dtype=np.int64))
+            if n_bytes <= 0:
+                raise ValueError("Raw retention requires positive UTF-8 target bytes")
+            raw_bytes.append(n_bytes)
+    elif require_locked_corpus:
         raise ValueError(f"Locked evaluation missing required raw eval binary at {raw_bin}")
 
     long_docs_path = eval_dir / "long_docs.json"
@@ -2190,9 +2164,9 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
                 long_lens = (2048, 4096)
             else:
                 long_lens = (1024, 2048)
-    elif require_locked_corpus and panel_kind == "locked":
+    elif require_locked_corpus:
         raise ValueError(f"Locked evaluation missing required long-context artifact at {long_docs_path}")
-    if require_locked_corpus and panel_kind == "locked" and len(long_docs) < 64:
+    if require_locked_corpus and len(long_docs) < 64:
         raise ValueError(
             f"Locked evaluation requires >=64 disjoint long documents of length >= {max_seq_len + 1} "
             + f"(or >= 2049), got {len(long_docs)}"
@@ -2316,12 +2290,12 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
 
 def targeted_preference_cases(
-    tok: Tokenizer, split: Literal["dev", "locked"], seed: int, count: int,
+    tok: Tokenizer, split: Literal["dev", "locked"], seed: int, rows: Sequence[Contrast],
     *, exclusions: frozenset[str] | None = None,
 ) -> tuple[EvalCase, ...]:
     """Freeze the same targeted comparisons for parent screening and candidate evaluation."""
     cases: list[EvalCase] = []
-    for i, row in enumerate(preference_panel(seed, split, count)):
+    for i, row in enumerate(rows):
         if exclusions is not None and any(
             normalize_fingerprint(text) not in exclusions for text in (row.prompt, row.chosen, row.rejected)
         ):
@@ -2343,7 +2317,7 @@ def _screen_preference_parent(  # noqa: PLR0913
     model: AROLanguageModel, tok: Tokenizer, *, seed: int, count: int, exclusions: frozenset[str],
     parent_sha: str, attempt_dir: Path, ctx: DistributedContext, dev: torch.device,
 ) -> None:
-    cases = targeted_preference_cases(tok, "dev", seed, count, exclusions=exclusions)
+    cases = targeted_preference_cases(tok, "dev", seed, preference_panel(seed, "dev", count), exclusions=exclusions)
     was_training = model.training
     try:
         _ = model.eval()
@@ -2435,7 +2409,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914
         # The preference stage retains its own paired free-generation and ranking tasks.
         pref_rows = preference_panel(seed, panel_kind, cases_per_domain)
         targeted = targeted_preference_cases(
-            tok, panel_kind, seed, cases_per_domain, exclusions=preference_exclusions,
+            tok, panel_kind, seed, pref_rows, exclusions=preference_exclusions,
         )
         cases.extend(targeted)
         for ranked, target in zip(targeted, pref_rows, strict=True):
@@ -2800,17 +2774,13 @@ def _collect_ordered_chat_transcripts(
 
 def _shard_eval_panel(panel: EvalPanel, ctx: DistributedContext) -> EvalPanel:
     """Slice `panel.cases` across distributed ranks while keeping raw/long-doc scoring on rank 0."""
-    return EvalPanel(
-        panel_id=panel.panel_id,
-        panel_kind=panel.panel_kind,
+    return replace(
+        panel,
         cases=tuple(c for i, c in enumerate(panel.cases) if i % ctx.world_size == ctx.rank),
         raw_windows=panel.raw_windows if ctx.is_primary else (),
         raw_window_utf8_bytes=panel.raw_window_utf8_bytes if ctx.is_primary else (),
         long_docs=panel.long_docs if ctx.is_primary else (),
         long_context_lens=panel.long_context_lens if ctx.is_primary else (),
-        long_target_window=panel.long_target_window,
-        contamination_hits=panel.contamination_hits,
-        verifier_version=panel.verifier_version,
     )
 
 
@@ -2928,8 +2898,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     exclusions = _load_build_exclusions(
         build_dir,
         manifest=manifest,
-        expected_seed=seed if (build_dir is not None and not allow_fixture) else None,
-        min_cases_per_domain=cases_per_domain if (build_dir is not None and not allow_fixture) else None,
+        expected_seed=None if allow_fixture else seed,
+        min_cases_per_domain=None if allow_fixture else cases_per_domain,
     )
 
     # Verify exclusions across ALL scheduled RL batches (not just the first 16 prompts!).
@@ -3061,8 +3031,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 bt=bt,
                 sandbox_backend=metered_backend,
                 world=cur_world,
-                tool_failed=tool_err is not None,
-                tool_failure_reason=tool_err or None,
+                tool_failure_reason=tool_err,
             )
             _record_chat_transcript_if_needed(
                 chat_transcripts_out, local_chat_transcripts, tool_state_lock, (case, gen_ids, verdict, tok, bt)
@@ -3107,43 +3076,27 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 truncated_by_deadline=True,
             )
 
-        if ctx.world_size == 1:
-            rep = evaluate_stage(
-                mdl,
-                panel,
-                _verify,
-                stage=eval_stage_name,
-                checkpoint_sha256=ckpt_sha,
-                public_macro=pub_macro,
-                tool_responder=_respond_tool,
-                stop_deadline_unix=stop_deadline_unix,
-                panel_sha256=panel_sha,
-                use_compile=dev.type == "cuda",
-                graph_decode=assessment is not None,
-            )
-            validate_eval_roster(panel, rep)
-        else:
-            # Shard cases cleanly across ALL ranks when world_size > 1 (zero idle GPUs!).
-            local_rep = evaluate_stage(
-                mdl,
-                _shard_eval_panel(panel, ctx),
-                _verify,
-                stage=eval_stage_name,
-                checkpoint_sha256=ckpt_sha,
-                tool_responder=_respond_tool,
-                stop_deadline_unix=stop_deadline_unix,
-                panel_sha256=panel_sha,
-                use_compile=dev.type == "cuda",
-                graph_decode=assessment is not None,
-            )
-            rep = _merge_sharded_eval_reports(
-                panel,
-                eval_stage_name,
-                ckpt_sha,
-                all_gather_objects(local_rep, ctx),
-                pub_macro,
-                panel_sha256=panel_sha,
-            )
+        # Shard cases across ALL ranks (zero idle GPUs!).
+        local_rep = evaluate_stage(
+            mdl,
+            _shard_eval_panel(panel, ctx),
+            _verify,
+            stage=eval_stage_name,
+            checkpoint_sha256=ckpt_sha,
+            tool_responder=_respond_tool,
+            stop_deadline_unix=stop_deadline_unix,
+            panel_sha256=panel_sha,
+            use_compile=dev.type == "cuda",
+            graph_decode=assessment is not None,
+        )
+        rep = _merge_sharded_eval_reports(
+            panel,
+            eval_stage_name,
+            ckpt_sha,
+            all_gather_objects(local_rep, ctx),
+            pub_macro,
+            panel_sha256=panel_sha,
+        )
         if retention is not None and ctx.is_primary and not rep.truncated_by_deadline:
             rep = persist_retention(retention_root, retention, rep, pub_details)
             for key in ("metrics", "wiki_nll_sums", "lambada_nll_sums"):
@@ -3345,13 +3298,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 return out
 
         if assessment is not None and panel_kind == "dev":
-            incumbent, cached, truncated = _eval_or_load_cached_checkpoint_report(
+            incumbent, _, _ = _eval_or_load_cached_checkpoint_report(
                 V5_PATH, expected_sha=V5_SHA, label="Dev incumbent", write_index=False,
             )
-            if (
-                cached or truncated or incumbent is None or incumbent.checkpoint_sha256 != V5_SHA
-                or incumbent.panel_sha256 != child_report.panel_sha256
-            ):
+            if incumbent is None:
                 raise ValueError("Missing matched v5 development comparison")
             out["incumbent_sha256"] = V5_SHA
             out["incumbent_report_sha256"] = atomic_write_json(attempt_dir / "incumbent_report.json", asdict(incumbent))
@@ -3394,9 +3344,6 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 def _campaign_eval_scope(
     model: AROLanguageModel, dev: torch.device, output_root: Path, payload: dict[str, object],
 ) -> Generator[None]:
-    if not payload.get("campaign_attempt"):
-        yield
-        return
     if dev.type != "cuda" or any(p.dtype != torch.float32 for p in model.parameters()):
         raise ValueError("CD2 evaluation requires strict FP32 masters on the approved device")
     model.cfg = replace(model.cfg, readout_gap_version=2)
@@ -3420,7 +3367,6 @@ def _calibrate_cd2_eval(  # noqa: PLR0913
     panel, _, _, _ = build_eval_panel_and_tasks(
         tok, panel_id="aro_eval_dev_42", panel_kind="dev", cases_per_domain=128, seed=42,
         max_new_tokens=1024, model_max_seq_len=2048, tokenizer_path=tok_path, grounded_cases=128,
-        require_locked_corpus=True,
     )
     cache = _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
     _ = freeze_retention_inputs(panel, tok, tok_path, cache, max_examples=128, sandbox="modal", runtime="calibrate")
@@ -3658,34 +3604,37 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             if tok_path is None:
                 raise ValueError("Eval stage requires tokenizer_path")
             tok = load_verified_tokenizer(tok_path)
-            with _campaign_eval_scope(model, dev, output_root, payload):
-                result = _run_eval_stage(
-                    model,
-                    payload,
-                    ctx,
-                    tok=tok,
-                    tok_path=tok_path,
-                    tok_sha=tok_sha,
-                    corpus_sha=corpus_sha,
-                    build_dir=build_dir,
-                    manifest=manifest,
-                    checkpoint_sha256=parent_sha,
-                    dev=dev,
-                    data_root=data_root,
-                    output_root=output_root,
-                    attempt_dir=attempt_dir,
-                    stop_deadline_unix=stop_deadline_unix,
-                )
+            result = _run_eval_stage(
+                model,
+                payload,
+                ctx,
+                tok=tok,
+                tok_path=tok_path,
+                tok_sha=tok_sha,
+                corpus_sha=corpus_sha,
+                build_dir=build_dir,
+                manifest=manifest,
+                checkpoint_sha256=parent_sha,
+                dev=dev,
+                data_root=data_root,
+                output_root=output_root,
+                attempt_dir=attempt_dir,
+                stop_deadline_unix=stop_deadline_unix,
+            )
         else:
             raise ValueError(f"Unsupported posttrain_worker stage {stage_str!r}")
 
+        campaign = ctx.is_primary and bool(payload.get("campaign_attempt"))
+        if campaign:
+            result.update({
+                "attempt": payload["campaign_attempt"], "approval_sha256": payload["approval_sha256"],
+                "lineage_sha256": payload["lineage_sha256"], "request_sha256": stable_json_sha256(payload),
+            })
         if trial_mode and ctx.is_primary:
             if stop_deadline_unix is None or time.time() >= stop_deadline_unix:
                 raise ValueError("CD2 calibration exceeded its deadline")
             result.update({
                 "stage": "calibrate", "calibrate_for": trial_mode, "probes_executed": [trial_mode],
-                "attempt": payload["campaign_attempt"], "approval_sha256": payload["approval_sha256"],
-                "lineage_sha256": payload["lineage_sha256"], "request_sha256": stable_json_sha256(payload),
                 "parent_sha256": parent_sha, "sft_fp8": payload["sft_fp8"],
                 "world_size": ctx.world_size, "gpu": payload["gpu"], "batch_positions": payload["batch_positions"],
                 "max_seq_len": model.cfg.max_seq_len, "sft_execution": payload["sft_execution"],
@@ -3695,7 +3644,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             _ = atomic_write_json(attempt_dir / "calibration_receipt.json", result)
         elapsed_s = time.perf_counter() - t0
         hourly_rate = _hourly_rate_from_payload(payload, ctx.world_size, device_type)
-        spend_usd = round((elapsed_s / 3600.0) * hourly_rate, 4) if hourly_rate > 0.0 else 0.0
+        spend_usd = round((elapsed_s / 3600.0) * hourly_rate, 4)
         result["elapsed_s"] = round(elapsed_s, 3)
         result["spend_usd"] = spend_usd
         if "sandbox_spend_usd" not in result:
@@ -3706,11 +3655,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
             result["checkpoint_sha256"] = result.get("final_infer_sha256", "")
         if "promoted" not in result:
             result["promoted"] = False
-        if ctx.is_primary and payload.get("campaign_attempt"):
-            result.update({
-                "attempt": payload["campaign_attempt"], "approval_sha256": payload["approval_sha256"],
-                "lineage_sha256": payload["lineage_sha256"], "request_sha256": stable_json_sha256(payload),
-            })
+        if campaign:
             _ = stable_json_sha256(result)
             _ = atomic_write_json(attempt_dir / "worker_result.json", result)
         return ctx.is_primary, result

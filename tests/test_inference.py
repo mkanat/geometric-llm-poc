@@ -81,7 +81,7 @@ def test_static_session_tail_and_incremental_parity_fp32(variant: str) -> None:
         ref_lps = lm_log_probs(model, ids)
 
     session = StaticInferenceSession(model)
-    tail_probs = session.forward_tail_probs(ids, n_tail=4)
+    tail_probs = session.probs_from_points(session.forward_tail_points(ids, n_tail=4))
     tail_lps = session.forward_tail_log_probs(ids, n_tail=4)
     assert float((tail_probs - ref_probs[:, -4:]).abs().max().item()) <= 1e-6
     assert float((tail_lps - ref_lps[:, -4:]).abs().max().item()) <= 1e-5
@@ -136,7 +136,7 @@ def test_pure_forward_op_audit() -> None:
     session = StaticInferenceSession(model)
 
     _, rep_tail = audit_pure_forward_ops(
-        lambda: session.forward_tail_probs(ids, n_tail=3), expected_dtype=torch.float32
+        lambda: session.probs_from_points(session.forward_tail_points(ids, n_tail=3)), expected_dtype=torch.float32
     )
     assert rep_tail.transcendental_ops == ()
     assert rep_tail.unexpected_dtypes == ()
@@ -220,7 +220,7 @@ def test_static_session_eod_matches_forward_fp64(variant: str) -> None:
     session = StaticInferenceSession(model)
     seq_len = ids.shape[1]
     torch.testing.assert_close(
-        session.forward_tail_probs(ids, n_tail=seq_len), ref_probs, rtol=0, atol=1e-12
+        session.probs_from_points(session.forward_tail_points(ids, n_tail=seq_len)), ref_probs, rtol=0, atol=1e-12
     )
     torch.testing.assert_close(
         session.forward_tail_log_probs(ids, n_tail=3),
@@ -251,8 +251,8 @@ def test_static_session_eod_has_no_cross_document_leakage(variant: str) -> None:
     other[1, :8] = torch.tensor([7, 7, 2, 13, 0, 1, 1, 5])
     # Row 0 resets at position 5 and row 1 at position 8; positions from the
     # last EOD before 9 onward must not see the changed tokens.
-    tail_a = session.forward_tail_probs(ids, n_tail=6)
-    tail_b = session.forward_tail_probs(other, n_tail=6)
+    tail_a = session.probs_from_points(session.forward_tail_points(ids, n_tail=6))
+    tail_b = session.probs_from_points(session.forward_tail_points(other, n_tail=6))
     torch.testing.assert_close(tail_a, tail_b, rtol=0, atol=0)
     pa, st_a = session.prefill(ids[:, :9], max_capacity=ids.shape[1])
     pb, st_b = session.prefill(other[:, :9], max_capacity=ids.shape[1])
@@ -324,7 +324,7 @@ def test_temperature_one_is_the_trained_distribution() -> None:
         )
     torch.testing.assert_close(
         session.probs_from_points(pts, temperature=1.0),
-        session.forward_tail_probs(ids, n_tail=3),
+        session.probs_from_points(session.forward_tail_points(ids, n_tail=3)),
         rtol=0,
         atol=0,
     )

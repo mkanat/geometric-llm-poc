@@ -129,7 +129,7 @@ def test_rational_silu_model_purity_sim_invariance_and_static_decode() -> None:
     sess = StaticInferenceSession(m64)
     assert (
         float(
-            (sess.forward_tail_probs(x, n_tail=4) - p_base[:, -4:]).abs().max().item()
+            (sess.probs_from_points(sess.forward_tail_points(x, n_tail=4)) - p_base[:, -4:]).abs().max().item()
         )
         < 1e-12
     )

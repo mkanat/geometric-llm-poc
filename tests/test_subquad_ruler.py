@@ -164,7 +164,7 @@ def test_rational_subquad_static_prefill_and_incremental_decode(
     with torch.no_grad():
         eager_probs = model.forward_pure_probs(ids)
         sess = StaticInferenceSession(model)
-        tail_probs = sess.forward_tail_probs(ids, n_tail=18)
+        tail_probs = sess.probs_from_points(sess.forward_tail_points(ids, n_tail=18))
         assert float((eager_probs - tail_probs).abs().max().item()) <= 1e-12
 
         prefill_last, state = sess.prefill(ids[:, :10], max_capacity=24)

@@ -494,11 +494,6 @@ class StaticInferenceSession:
         )
 
     @torch.inference_mode()
-    def forward_tail_probs(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
-        """Compute normalized next-token probabilities `(B, n_tail, V)` (zero `exp`/`log`)."""
-        return self.probs_from_points(self.forward_tail_points(token_ids, n_tail=n_tail))
-
-    @torch.inference_mode()
     def forward_tail_log_probs(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
         """Compute normalized next-token log-probabilities `(B, n_tail, V)` for fast evaluation."""
         return self._log_probs_from_points(self.forward_tail_points(token_ids, n_tail=n_tail))

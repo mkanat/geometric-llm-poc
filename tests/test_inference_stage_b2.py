@@ -129,7 +129,7 @@ def _assert_session_parity(
     session = StaticInferenceSession(model)
     seq_len = int(ids.shape[1])
     for n_tail in (1, 4, seq_len):
-        t_probs = session.forward_tail_probs(ids, n_tail=n_tail)
+        t_probs = session.probs_from_points(session.forward_tail_points(ids, n_tail=n_tail))
         t_lps = session.forward_tail_log_probs(ids, n_tail=n_tail)
         assert float((t_probs - ref_probs[:, -n_tail:]).abs().max().item()) <= prob_tol
         assert float((t_lps - ref_lps[:, -n_tail:]).abs().max().item()) <= lp_tol
@@ -161,7 +161,7 @@ def test_stage_b2_static_session_matrix_parity_fp64_and_fp32(name: str) -> None:
     sess32 = _assert_session_parity(m32, ids, tols=(1e-6, 2e-5, 5e-6))
 
     _, op_tail = audit_pure_forward_ops(
-        lambda: sess32.forward_tail_probs(ids, n_tail=4), expected_dtype=torch.float32
+        lambda: sess32.probs_from_points(sess32.forward_tail_points(ids, n_tail=4)), expected_dtype=torch.float32
     )
     assert op_tail.transcendental_ops == ()
     assert op_tail.unexpected_dtypes == ()
@@ -222,7 +222,7 @@ def test_static_session_small_batch_and_short_seq_strict_parity() -> None:
         for seq_len in (3, 8):
             ids = torch.randint(0, cfg.vocab_size, (bsz, seq_len), dtype=torch.long)
             ref_probs, ref_lps = _eager_probs_and_lps(model, ids)
-            got_p = sess.forward_tail_probs(ids, n_tail=1)
+            got_p = sess.probs_from_points(sess.forward_tail_points(ids, n_tail=1))
             got_lp = sess.forward_tail_log_probs(ids, n_tail=1)
             assert float((got_p - ref_probs[:, -1:]).abs().max().item()) <= 5e-6
             assert float((got_lp - ref_lps[:, -1:]).abs().max().item()) <= 1e-5
@@ -275,7 +275,7 @@ def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
     with torch.no_grad():
         _ = model.token_emb.add_(0.01)
     with pytest.raises(RuntimeError, match="Model parameters changed"):
-        _ = sess.forward_tail_probs(ids, n_tail=1)
+        _ = sess.probs_from_points(sess.forward_tail_points(ids, n_tail=1))
     with pytest.raises(RuntimeError, match="Model parameters changed"):
         _ = sess.prefill(ids[:, :4], max_capacity=8)
 
@@ -285,7 +285,7 @@ def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
         with pytest.raises(RuntimeError, match="reference mode"):
             _ = StaticInferenceSession(model)
         with pytest.raises(RuntimeError, match="reference mode"):
-            _ = fresh.forward_tail_probs(ids, n_tail=1)
+            _ = fresh.probs_from_points(fresh.forward_tail_points(ids, n_tail=1))
 
 
 def _eod_session(seed: int) -> tuple[AROLanguageModel, StaticInferenceSession]:
@@ -345,8 +345,8 @@ def test_forked_state_rows_decode_independently() -> None:
     forked = fork_state(base_st, 2)
     _ = sess.decode_step_probs(torch.tensor([[3], [7]], dtype=torch.long), forked)
     p_after = sess.decode_step_probs(torch.tensor([[5], [5]], dtype=torch.long), forked)
-    ref0 = sess.forward_tail_probs(torch.cat([ids[:1, :4], torch.tensor([[3, 5]])], dim=1), n_tail=1).squeeze(1)
-    ref1 = sess.forward_tail_probs(torch.cat([ids[:1, :4], torch.tensor([[7, 5]])], dim=1), n_tail=1).squeeze(1)
+    ref0 = sess.probs_from_points(sess.forward_tail_points(torch.cat([ids[:1, :4], torch.tensor([[3, 5]])], dim=1), n_tail=1)).squeeze(1)
+    ref1 = sess.probs_from_points(sess.forward_tail_points(torch.cat([ids[:1, :4], torch.tensor([[7, 5]])], dim=1), n_tail=1)).squeeze(1)
     torch.testing.assert_close(p_after[0:1], ref0, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(p_after[1:2], ref1, atol=1e-12, rtol=1e-12)
     with pytest.raises(ValueError, match="repeats"):

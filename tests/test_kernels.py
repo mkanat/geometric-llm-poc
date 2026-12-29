@@ -404,7 +404,7 @@ def test_static_session_exact_parity(mode: str, eod_token_id: int | None) -> Non
     with aro_runtime_mode(rt_mode):
         session = StaticInferenceSession(model)
         ref_p = model.forward_pure_probs(ids)
-        tail_p = session.forward_tail_probs(ids, n_tail=4)
+        tail_p = session.probs_from_points(session.forward_tail_points(ids, n_tail=4))
         assert float((tail_p - ref_p[:, -4:]).abs().max().item()) <= 1e-13
         tail_lp = session.forward_tail_log_probs(ids, n_tail=4)
         assert float((tail_lp - model.forward(ids)[:, -4:]).abs().max().item()) <= 1e-13

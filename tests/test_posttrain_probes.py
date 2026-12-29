@@ -86,7 +86,7 @@ def test_gap_mode_reload_and_generation(tmp_path: Path) -> None:
     expected = model.forward_pure_probs(x)
     torch.testing.assert_close(loaded.forward_pure_probs(x), expected, atol=0, rtol=0)
     session = StaticInferenceSession(loaded)
-    torch.testing.assert_close(session.forward_tail_probs(x, n_tail=3), expected[:, -3:])
+    torch.testing.assert_close(session.probs_from_points(session.forward_tail_points(x, n_tail=3)), expected[:, -3:])
     first, state = session.prefill(x[:, :-1], max_capacity=x.size(1))
     torch.testing.assert_close(first, expected[:, -2])
     torch.testing.assert_close(session.decode_step_probs(x[:, -1:], state), expected[:, -1])

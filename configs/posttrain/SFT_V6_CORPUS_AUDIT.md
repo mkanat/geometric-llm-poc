@@ -231,20 +231,25 @@ the fence's indentation before parsing the code.
 ## Checking for known failures in a rebuild
 
 The three reviews identified 136 distinct failed conversations. The
-[skill](https://github.com/mkanat/post-training-skills/blob/main/skills/sft-review/references/automatic-review.md#check-for-recurring-failures)
+[skill](https://github.com/mkanat/post-training-skills/blob/66a8fbf269c8dfd8f5e6eef02bfebab481cfef66/skills/sft-review/references/automatic-review.md#check-for-recurring-failures)
 can compare these with the actual packed output during the scan. It
 verifies the earlier decisions and examples, records the review hashes,
 and keeps these matches separate from benchmark overlap and new verdicts.
 In this example `V6`, `FIRST` and `SECOND` are the private audit directories
 from the earlier reviews. Use a fresh `AUDIT` directory and choose `SEED`
-before inspecting any new examples.
+before inspecting any new examples. These historical commands use the last
+revision with the ARO packed reader. Keep the same shell for the replay check.
 
 ```sh
 umask 077
+LEGACY_SFT=$(mktemp -d)
+git -C "$HOME/projects/post-training-skills" archive \
+  66a8fbf269c8dfd8f5e6eef02bfebab481cfef66 skills/sft-review | tar -x -C "$LEGACY_SFT"
+LEGACY_SFT="$LEGACY_SFT/skills/sft-review"
 V6=tmp/sft_v6_repairs/reproduced
 FIRST=tmp/sft_v6_repairs/audit2
 SECOND=tmp/sft_v6_repairs/audit7
-python3 -B -E "$HOME/.agents/skills/sft-review/scripts/audit_project.py" \
+python3 -B -E "$LEGACY_SFT/scripts/audit_project.py" \
   "$BUNDLE" --project-reader "$PWD" --out "$AUDIT" --seed "$SEED" \
   --prior-review "$V6" --prior-review "$FIRST" --prior-review "$SECOND"
 ```
@@ -457,19 +462,19 @@ establish a training gain.
    trial. It failed before publication. The mirror now includes 32 shards
    to accommodate the stricter tests and repetition limit.
 2. Keep the published artifacts, tokenizer and all authorized evaluation
-   splits together in a private [audit bundle](https://github.com/mkanat/post-training-skills/blob/main/skills/sft-review/references/aro-v5-corpus.md).
-   Run `$sft-review` on that bundle with the campaign and the
+   splits together in a private [audit bundle](https://github.com/mkanat/post-training-skills/blob/66a8fbf269c8dfd8f5e6eef02bfebab481cfef66/skills/sft-review/references/aro-v5-corpus.md).
+   Use the pinned reader above on that bundle with the campaign and the
    [previous reviews](#checking-for-known-failures-in-a-rebuild).
    The reviewer chooses a fresh seed before inspection and checks
    decoded masks, scheduled exposures, complete held-out targets, tools,
    generated references and blind and diagnostic samples separately.
-3. Use the [replay checker](https://github.com/mkanat/post-training-skills/blob/main/skills/sft-review/scripts/check_aro_repairs.py)
+3. Use the [replay checker](https://github.com/mkanat/post-training-skills/blob/66a8fbf269c8dfd8f5e6eef02bfebab481cfef66/skills/sft-review/scripts/check_aro_repairs.py)
    on the fresh audit directory. It needs the packed views and project
    libraries. With `AUDIT` pointing to the private review directory, run
 
    ```sh
    PYTHONPATH="$PWD/src:$PWD" .venv/bin/python -B \
-     "$HOME/.agents/skills/sft-review/scripts/check_aro_repairs.py" \
+     "$LEGACY_SFT/scripts/check_aro_repairs.py" \
      "$AUDIT/packed" --data-config configs/posttrain/data_v7.json --require-clean
    ```
 

@@ -602,3 +602,28 @@ In chat, missing facts fell from 24 draws to seven. The examples were part of th
 **Reproduction.** Use the [pilot walkthrough](POST_TRAINING.md#reproduce-the-frozen-v5-pilot) at `00133c7` with the same V5 checkpoint, release, sampling settings and one H100 as v6. Worker time was 212.997 s for 66,077 action tokens. Maximum first-batch replay ratio error was 5.50 × 10⁻⁵. The RL ledger charged $0.3028 including sandboxes, or $0.3114 with the existing build receipt. Total mixed groups per RL dollar fell from 224 to 208. No containers remained. No weight updates, promotion or held-out evaluation ran.
 
 Private files under `aro-runs:/posttrain/aro717_v5_c8_cd2_pt_v5_rl_v7_08738f7a/rl_pilot/` have SHA-256 `066830fcf3cd9216cfdaf2a34aa3abda051295861921bd97f5315e271cefb307` for `rl_pilot_report.json` and `6d479ab448d2bd18eca7477d7c7515f769344f9484f2f2c5cd4acd7cc7ce4127` for `rl_pilot_samples.json`. Local verification matched the report and 512 masks, rescored 352 non-Python draws and reproduced 83 successful warehouse calls. Python verdicts came from the original isolated sandboxes.
+
+## V5 focused RL checks (2026-12-29)
+
+**Use RL recipe v8 for the next Dr. GRPO experiment.** The frozen CPU check found mixed outcomes on 8/24 grounding prompts. V5 returned 55/96 correct answers, with 0 failures classified as invalid JSON and 4 invalid stops. The v7 H100 pilot had 2/24 mixed groups and 56 invalid JSON failures. Across the 32 grounding and warehouse slots, mixed groups rose from 3 to 10. Those groups contained 5,486 action tokens, up from 1,498. The prompts and hardware changed, and three warehouse slots now supply history. These counts measure available training feedback. V5 stayed frozen.
+
+| Training exercise | Correct draws | Mixed groups | All correct | All failed |
+| --- | ---: | ---: | ---: | ---: |
+| Matching price | 19/32 | 1/8 | 4 | 3 |
+| Missing price | 10/32 | 3/8 | 1 | 4 |
+| Separate price changes and reordered records | 26/32 | 4/8 | 4 | 0 |
+| Complete four-call quote | 7/8 | 1/2 | 1 | 0 |
+| Complete five- to seven-call quote | 0/12 | 0/3 | 0 | 3 |
+| Resume at shipping | 4/4 | 0/1 | 1 | 0 |
+| Next fallback only | 1/8 | 1/2 | 0 | 1 |
+| Total | 67/128 | 10/32 | 11 | 11 |
+
+The invoice problem illustrates the remaining gap. All four answers cited the right documents and reported the 8,880-credit subtotal. All omitted the 58-credit fee. The model completed a quote with the initial checks supplied. It failed every unassisted route longer than four calls. A separate check of the remaining six next-call exercises in the 512-prompt schedule gave 6/24 correct draws and two mixed groups. Across all eight next-call exercises V5 managed 7/32 correct and three mixed groups. The table excludes those six additional prompts.
+
+**What changed.** In the v7 pilot, V5 often emitted fenced JSON or prose and confused quantities and budgets. Recipe v8 keeps a common JSON output contract while varying the grounding questions and evidence. It asks for units explicitly. It preserves full warehouse routes alongside separate practice finishing a quote or selecting one fallback from real simulator history. Only actions taken by the model count toward the loss. Neither the development panel nor the locked panel changed.
+
+**Scope.** Revision `9741f3b` and [configuration](../../configs/posttrain/campaign_rl.json). The check used the same verified V5 checkpoint, tokenizer, release and 15,107 exclusions as the [v7 pilot](#v5-frozen-rl-pilot-with-broader-tasks-2026-12-29). The local diagnostic used CPU FP32 and readout v2 with ten PyTorch threads. It covered only grounding and warehouse tasks. It cannot substitute for a full H100 run or establish transfer. No additional Modal spend or weight updates.
+
+**Reproduction.** For each batch index 0 through 7, construct all 16 tasks with `_make_rl_task_batch` and shard them on one rank as in `_collect_rl_batch`. Keep slots 4, 8, 9 and 12 in their sharded order. Pass the original group indices and minibatch seed offsets (0 and 31) to `posttrain_rollouts.collect` with seed `42 + 997 × batch_idx`, policy version zero, four draws per prompt, temperature 1, full support and 1,024 action tokens. Use the original prompts, world states, strata and `score_task_ids`. All 512 planned prompts were distinct and passed the exclusion check. The 192 reference responses in the four revised domains passed their verifiers. All 32 deliberately broken programs failed. The 96 prompts outside the CPU subset in the first eight batches matched v7 token for token.
+
+Local replay checked all 152 sampled trajectories against their prompts, action masks, host replies and rewards. The first draw of each of 38 prompts covered 4,937 generated tokens. Maximum replay ratio error was 6.4e-05 against the 0.01 guard. Private records are in `tmp/rl-pilot-v8/cpu/` and `tmp/rl-pilot-v8/fallbacks/` with per-file hashes and replay errors in `tmp/rl-pilot-v8/replayed.json`.

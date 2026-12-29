@@ -583,7 +583,8 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     single_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
     tool_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
     for item in prepared:
-        if item[1].task_id in worlds or item[1].private_key.get("tool_kind") == "python_repl":
+        kind = item[1].private_key.get("tool_kind")
+        if kind == "python_repl" or (item[1].task_id in worlds and kind != "warehouse_next"):
             tool_items.append(item)
         else:
             single_items.append(item)
@@ -629,7 +630,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         behavior_log_probs=(*([0.0] * len(base_prompt)), *lps),
                         stop_reason=stop_r,
                         last_act=act,
-                        world_state=None,
+                        world_state=worlds.get(task.task_id),
                         preset_result=preset,
                     ),
                 )
@@ -641,7 +642,10 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         world_init = worlds.get(task.task_id)
         if world_init is None and sandbox_backend is None:
             raise ValueError(f"python_repl task {task.task_id!r} requires sandbox_backend")
-        eff_max_turns = (PYTHON_TOOL_MAX_TURNS if world_init is None else world_init.max_turns) + 1
+        remaining_calls = (
+            PYTHON_TOOL_MAX_TURNS if world_init is None else world_init.max_turns - len(world_init.transitions_done)
+        )
+        eff_max_turns = remaining_calls + 1
         cum_budget = (
             cumulative_action_budget
             if cumulative_action_budget is not None

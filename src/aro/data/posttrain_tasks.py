@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
-type GroundedRequest = Literal["cost", "order", "invoice", "balance"]
+type GroundedRequest = Literal["cost", "order", "subtotal", "invoice", "balance"]
 type TaskSplit = Literal["train", "dev", "locked"]
 type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
 type PrimitiveMathOp = Literal["mul", "add_sub", "div_reduce", "compare"]
@@ -1702,10 +1702,11 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         foil_cost = rng.randint(foil_lo, foil_hi)
     total = active_cost * units
 
+    price_record = f"Current unit cost for Project {project} at hub {city_a} is {active_cost} credits."
     facts: list[tuple[str, str]] = [
         ("fact_assign", f"Project {project} is assigned to lead {lead} at hub {city_a}."),
         ("fact_order", f"Hub {city_a} authorized {units} units for Project {project}."),
-        ("fact_price", f"Current unit cost for Project {project} at hub {city_a} is {active_cost} credits."),
+        ("fact_price", price_record),
     ]
     distractor = (
         "distractor",
@@ -1732,10 +1733,10 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rng_pos = _rng_for("grounded_reorder" if variant == "reordered" else "grounded_order", seed)
     rng_pos.shuffle(docs)
 
+    # Vary the request independently of the JSON contract, which is the same on both sides of a pair.
     question = (
         f"Using only the active records above, compute the total credit cost (units * unit cost) "
         f"for Project {project} led by {lead} at hub {city_a}. "
-        'Reply with JSON: {"answer": <int or "INSUFFICIENT_EVIDENCE">, "evidence_ids": [<DOC IDs>]}.'
     )
     extra_step = ""
     if request != "cost":
@@ -1751,23 +1752,20 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             query = f"How much of the {budget_limit} credit budget will remain after paying for the order?"
             extra_step = "\n" + render_sub_steps(budget_limit, total)
             total = budget_limit - total
+        elif request == "subtotal":
+            query = "What is the subtotal in credits for the authorized quantity?"
         else:
             query = "How many credits will we need for the entire order?"
-        question = (
-            f"Check {lead}'s order for Project {project} in {city_a}. {query} "
-            + "Cite the current assignment, quantity and price records. If any is missing, return "
-            + 'INSUFFICIENT_EVIDENCE with no citations. Use JSON {"answer": <int or string>, "evidence_ids": [<DOC IDs>]}.'
-        )
+        intro = "Check" if request == "subtotal" else "Using only the active records above, check"
+        question = f"{intro} {lead}'s order for Project {project} in {city_a}. {query} "
+    question += 'Reply with JSON: {"answer": <int or "INSUFFICIENT_EVIDENCE">, "evidence_ids": [<DOC IDs>]}.'
     # Build filler documents in O(N) time to scale cleanly to short / 4K / 8K budgets!
     target_prompt_tokens = int(budget * 0.72)
     max_prompt_tokens = budget - 96
     # Keep the same number and placement of fillers when the price record is changed.
     base_str = "\n".join(
         f"[DOC-{i + 1:03d}] "
-        + (
-            f"Current unit cost for Project {project} at hub {city_a} is {active_cost} credits."
-            if tag == "unrelated_price" and split == "train" and not train_easy else text
-        )
+        + (price_record if tag == "unrelated_price" and split == "train" and not train_easy else text)
         for i, (tag, text) in enumerate(docs)
     ) + "\n\n" + question
     est_tokens = len(encode_literal(tok, base_str))
@@ -2029,7 +2027,7 @@ def _world_to_task(
         if world.quote_style == "guided":
             route += " Count each fee once, including handling. An exact budget match is within budget."
         instructions = (
-            f"{prefix_ctx}Can we get {world.quantity} of {world.sku} delivered for at most "
+            f"{prefix_ctx}Can we get {world.quantity} units of {world.sku} delivered for at most "
             f"{world.budget_limit} credits? Quote only. {route} Reply"
         )
     user_turn = ChatTurn(

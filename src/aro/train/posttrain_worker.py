@@ -36,6 +36,7 @@ from aro.data.chat_format import (
     IM_END_ID,
     PAD_ID,
     ChatTurn,
+    ToolCall,
     encode_literal,
     parse_assistant_turn_ids,
     render_generation_prefix,
@@ -62,6 +63,8 @@ from aro.data.posttrain_eval_tasks import (
 from aro.data.posttrain_preferences import preference_generation_task, preference_panel
 from aro.data.posttrain_ranking_eval import make_ranking_eval
 from aro.data.posttrain_tasks import (
+    advance,
+    expected_next_call,
     make_broad_code,
     make_compositional_chat,
     make_grounded,
@@ -150,6 +153,7 @@ from aro.train.posttrain_retention import (
     validate_retention,
 )
 from aro.train.posttrain_rewards import (
+    check_tool_call,
     verify_grounded,
     verify_math,
     verify_tool_answer,
@@ -1005,7 +1009,9 @@ _RL_PREFIX_OCC: tuple[int, ...] = tuple(
 )
 # One family per category in the pilot, then the remaining ten during training.
 _RL_CODE_FAMILIES = (8, 10, 1, 3, 5, 7, 15, 16, 0, 2, 4, 6, 9, 11, 12, 13, 14, 17)
-_RL_GROUNDED_REQUESTS: tuple[GroundedRequest, ...] = ("cost", "order", "invoice", "balance")
+_RL_GROUNDED_REQUESTS: tuple[GroundedRequest, ...] = (
+    "cost", "order", "invoice", "subtotal", "order", "subtotal", "order", "balance",
+)
 _RL_GROUNDED_BUDGETS = (_SHORT_GROUNDED_BUDGET, _SHORT_GROUNDED_BUDGET, 4096, 7168)
 
 
@@ -1057,12 +1063,34 @@ def _rl_code(seed: int, occ: int) -> Task:
     )
 
 
-def _rl_warehouse(seed: int, occ: int, tok: Tokenizer, *, use_long: bool) -> ToolWorldState:
-    """Alternate explicit routing instructions with shorter requests on the same route lengths."""
+def _rl_warehouse(seed: int, occ: int, tok: Tokenizer, *, use_long: bool) -> tuple[Task, ToolWorldState, str]:
+    """Keep full routes and practice the decisions that the frozen actor rarely reaches."""
     turns = (4, 5, 6, 7, 4, 5, 6, 8 if use_long else 7)[occ % 8]
     context = (3072 if turns == 6 else 5632) if use_long and turns >= 6 else 0
     world = make_tool_world(seed, turns=turns, split="train", tok=tok, context_budget=context)
-    return replace(world, quote_style="guided" if occ % 8 < 4 else "concise")
+    world = replace(world, quote_style="guided" if occ % 8 < 4 else "concise")
+    task = world.to_task()
+    if world.quote_style == "concise" or turns == 4:
+        return task, world, "warehouse"
+
+    # Supply an authentic, unscored history. For five calls, resume at shipping
+    # and still require the complete quote. On longer routes isolate one fallback.
+    prefix_len = {5: 4, 6: 2, 7: 3}[turns]
+    history = list(task.prompt_turns)
+    for i, (_, name, args) in enumerate(world.required_call_sequence()[:prefix_len]):
+        call = ToolCall(id=f"c{i}", name=name, arguments=args)
+        history.append(ChatTurn(role="assistant", tool_calls=(call,)))
+        world, response = advance(world, [call])
+        history.append(response)
+    if turns == 5:
+        return replace(task, prompt_turns=tuple(history)), world, "warehouse_resume"
+    task = replace(
+        task,
+        prompt_turns=tuple(history),
+        private_key={"tool_kind": "warehouse_next", "canonical_key": world.canonical_key},
+        max_new_tokens=96,
+    )
+    return task, world, "warehouse_next"
 
 
 def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -1087,6 +1115,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     for i in range(prompts_per_batch):
         global_idx = batch_idx * prompts_per_batch + i
         kind, occ = _rl_slot_kind_and_occ(global_idx)
+        stratum: str = kind
         placed = False
         for attempt in range(32):
             cur_seed = base + i + attempt * 10_000_000
@@ -1120,13 +1149,13 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     t_g = make_grounded(
                         cur_seed, tok, budget,
                         variant="swapped" if occ % 2 == 0 else "reordered",
-                        split="train", request=_RL_GROUNDED_REQUESTS[(occ // 2) % 4],
+                        split="train", request=("order", "subtotal")[occ // 2 % 2],
                     )
                 else:
                     # Anchor both variants to the same position even across batch boundaries.
                     # Reject the whole pair if either prompt is held out.
                     pair_seed = cur_seed - global_idx % len(_RL_TASK_CYCLE) + _RL_TASK_CYCLE.index("grounded_answerable")
-                    request = _RL_GROUNDED_REQUESTS[occ % 4]
+                    request = _RL_GROUNDED_REQUESTS[occ % len(_RL_GROUNDED_REQUESTS)]
                     complete = make_grounded(pair_seed, tok, budget, split="train", request=request)
                     missing = make_grounded(
                         pair_seed, tok, budget, split="train", request=request, variant="missing"
@@ -1157,16 +1186,15 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 else:
                     cand = t_py
             else:
-                w = _rl_warehouse(cur_seed, occ, tok, use_long=use_long)
-                t = w.to_task()
+                t, w, stratum = _rl_warehouse(cur_seed, occ, tok, use_long=use_long)
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
                     # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has generous budget.
-                    tool_turn_reserve = w.max_turns * (64 + 96)
+                    tool_turn_reserve = (w.max_turns - len(w.transitions_done)) * (64 + 96)
                     safe_turn = min(
                         max_new_tokens,
-                        max(512, t.max_new_tokens),
+                        t.max_new_tokens,
                         max(64, model_max_seq_len - prompt_len - tool_turn_reserve),
                     )
                     cand = replace(t, max_new_tokens=safe_turn)
@@ -1180,7 +1208,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if prompt_ids_out is not None and cand_prefix is not None:
                     prompt_ids_out[cand.task_id] = (EOD_ID, *cand_prefix)
                 if strata_out is not None:
-                    strata_out[cand.task_id] = kind
+                    strata_out[cand.task_id] = stratum
                 placed = True
                 break
         if not placed:
@@ -1228,6 +1256,15 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
         )
         return out.reward, out.failure_reason
     if task.domain == "tools":
+        if pk.get("tool_kind") == "warehouse_next":
+            if world is None or (expected := expected_next_call(world)) is None:
+                raise ValueError("Next-call practice requires an unfinished warehouse history")
+            if len(p.tool_calls) != 1:
+                return 0.0, "expected_one_tool_call"
+            error = check_tool_call(
+                p.tool_calls[0], world.tools, prior_call_ids=world.used_call_ids, expected_call=expected
+            )
+            return float(error is None), error
         if pk.get("tool_kind") == "python_repl":
             if p.tool_calls:
                 return 0.0, "unfinished_python_tool_call"

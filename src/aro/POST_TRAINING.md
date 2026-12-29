@@ -199,7 +199,7 @@ For the [current recipe](../../configs/posttrain/rl.json), distinguish the pilot
 
 Compare `mixed_outcomes` with `mixed` in each stratum. The former counts variation in task success. The latter includes differences solely from a requested math trace bonus. The gate uses the unrounded aggregate fraction of mixed outcomes. Python tools alone occupy 32 of the 128 groups, so passing cannot establish useful signal elsewhere. Inspect successes, invalid stops, truncations and representative failures in each domain.
 
-The pilot and training call the same [task builder](train/posttrain_worker.py). Recipe v7 generates training tasks inside the worker from deterministic seeds. No public benchmark questions or private developer transcripts enter the prompts. Each batch of 16 has the following composition.
+The pilot and training call the same [task builder](train/posttrain_worker.py). Recipe v8 generates training tasks inside the worker from deterministic seeds. No public benchmark questions or private developer transcripts enter the prompts. Each batch of 16 has the following composition.
 
 | Prompts | Task | What to check |
 |---:|---|---|
@@ -207,10 +207,12 @@ The pilot and training call the same [task builder](train/posttrain_worker.py). 
 | 4 | Python tool use | Both a verified tool result and a correct final answer are required. |
 | 1 | Python programming | The first eight batches cover eight categories. The first 18 cover all 18 families. Require one Python block and passing hidden cases. |
 | 1 | Chat | Short rewrites can include an earlier worked example with a different subject and owner. Only the new answer is scored. Report this as assisted practice. |
-| 2 + 1 | Grounding | Slots 4 and 8 (zero-based) share a question. The second changes the price record to an unrelated one. Reject both if either is excluded. Slot 12 uses a separate price change or document order. Test cost, fees and remaining budget. |
-| 1 | Warehouse | At 2K, the first eight batches cover four through seven calls with both guided and concise requests. Check where a route first failed before attributing errors to arithmetic. |
+| 2 + 1 | Grounding | Slots 4 and 8 (zero-based) share a question. The second changes only the price record, often leaving either the project or the hub correct. Reject both if either is excluded. Slot 12 has its own price change or document order. The task wording varies while the JSON contract stays fixed. |
+| 1 | Warehouse | At 2K, each eight-batch cycle contains five full quotes covering four through seven calls, one resumed quote and two next-call exercises. Check the first failing transition before attributing errors to arithmetic. |
 
-Use the 80 math and Python-tool prompts across the eight batches as controls when comparing with [v6](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29), available at revision `3a8aeae`. Compare the remaining 48 prompts separately. Count the four draws for each prompt as one group, even when two prompts share a grounding scenario. More mixed outcomes indicate more opportunities for learning. Only evaluation of updated weights on independent tasks can establish transfer.
+Keep the warehouse results separate. `warehouse` requires the entire route. `warehouse_resume` supplies four calls and their results, then requires the model to obtain shipping and report the correct quote. `warehouse_next` scores one call after an offline warehouse observation. Check the exact action against the simulator state and reject reused call IDs. In both exercises, all supplied history must be outside the action mask. Only full quotes measure end-to-end success.
+
+Use the 80 math and Python-tool prompts as controls when comparing with [v6](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-2026-12-29) at revision `3a8aeae`. The [v7 pilot](EXPERIMENT_LEDGER.md#v5-frozen-rl-pilot-with-broader-tasks-2026-12-29) at `00133c7` also shares the programming and chat prompts with v8, giving 96 controls. Count the four draws for each prompt as one group, even when two prompts share a grounding scenario. More mixed outcomes indicate more opportunities for learning. Only evaluation of updated weights on independent tasks can establish transfer.
 
 #### Follow a trajectory
 

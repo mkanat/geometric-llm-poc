@@ -1344,15 +1344,72 @@ def test_rl_pilot_includes_broad_code_and_full_warehouse_routes_at_2k() -> None:
     assert len({str(t.private_key["category"]) for t in code}) == 8
     assert all(t.private_key["require_python_block"] and "one ```python``` block" in t.prompt_turns[0].content for t in code)
     worlds = [w for b in batches for w in b.worlds.values()]
+    assert Counter(b.strata[9] for b in batches) == {"warehouse": 5, "warehouse_resume": 1, "warehouse_next": 2}
+    assert {w.max_turns for w in worlds if not w.transitions_done} == {4, 5, 6, 7}
     assert {(w.max_turns, w.quote_style) for w in worlds} == {
         (n, style) for n in (4, 5, 6, 7) for style in ("concise", "guided")
     }
     for world in worlds:
         prompt = world.to_task().prompt_turns[-1].content
         assert "Quote only" in prompt
+        assert f"{world.quantity} units of {world.sku}" in prompt
         assert str(world.budget_limit) in prompt
         assert ("tariff before" in prompt) == (world.max_turns >= 6)
         assert ("carrier after" in prompt) == (world.max_turns >= 7)
+
+
+@pytest.mark.parametrize(("idx", "prefix_calls"), [(1, 4), (2, 2), (3, 3)])
+def test_rl_warehouse_history_is_unscored_and_controls_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, idx: int, prefix_calls: int
+) -> None:
+    from aro.data.posttrain_tasks import make_tool_world_reference_conversation  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import collect  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+
+    tok = train_tiny_tokenizer([_CORPUS_TEXT])
+    bt = token_id_byte_table(tok)
+    batch = _rl_batch(tok, idx, max_seq_len=4096)
+    task = batch.tasks[9]
+    world = batch.worlds[task.task_id]
+    reference = make_tool_world_reference_conversation(replace(world, transitions_done=(), used_call_ids=frozenset()))
+    assert task.prompt_turns == reference.turns[:2 + 2 * prefix_calls]
+    assert len(world.transitions_done) == prefix_calls
+    assert world.used_call_ids == {f"c{i}" for i in range(prefix_calls)}
+    prompt = batch.prompt_ids[task.task_id]
+    actions = _winning_warehouse_turns(tok, world)[prefix_calls:]
+    next_only = batch.strata[9] == "warehouse_next"
+    if next_only:
+        actions = actions[:1]
+    sampler = _ScriptedSampler({prompt: actions})
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", sampler)
+    model = _tiny_double_model(seed=42).eval()
+    model.cfg = replace(model.cfg, max_seq_len=4096)
+
+    def grade(t: Task, turn: tuple[int, ...], state: ToolWorldState | None) -> tuple[float, str | None]:
+        return posttrain_worker.score_task_ids(t, turn, state, byte_table=bt, sandbox_backend=SubprocessSandboxBackend())
+
+    (traj,) = collect(
+        StaticInferenceSession(model), [task], group_size=1, policy_version=0, tok=tok, byte_table=bt,
+        verifier=grade, tool_worlds=batch.worlds,
+    ).trajectories
+    assert (traj.reward, traj.failure_reason) == (1.0, None)
+    assert sampler.unused_turns == 0
+    assert traj.full_ids[:len(prompt)] == prompt
+    assert not any(traj.action_mask[:len(prompt)])
+    assert sum(traj.action_mask) == sum(map(len, actions))
+    assert grade(task, _winning_warehouse_turns(tok, world)[-1], world)[0] == pytest.approx(0.0)
+    if next_only:
+        _, name, args = world.required_call_sequence()[prefix_calls]
+        assert grade(task, _encode_call(tok, "c0", name, dict(args)), world) == (0.0, "reused_call_id")
+        assert grade(task, _encode_call(tok, "new", name, {"warehouse": world.primary_warehouse}), world) == (
+            0.0, "call_mismatch",
+        )
+        assert grade(task, actions[0][:-1], world) == (0.0, "bad_stop:max_tokens")
+        with pytest.raises(ValueError, match="unfinished warehouse"):
+            _ = grade(task, actions[0], None)
+    else:
+        assert grade(task, actions[0], world) == (0.0, "expected_final_answer")
 
 
 @pytest.mark.parametrize("exclude_slot", [4, 8])
@@ -1376,13 +1433,14 @@ def test_rl_grounding_requires_the_right_price_record_and_adjustment() -> None:
 
     tok = train_tiny_tokenizer([_CORPUS_TEXT])
     bt = token_id_byte_table(tok)
-    for i in range(4):
+    for i in range(8):
         batch = _rl_batch(tok, i)
         full, missing = batch.tasks[4], batch.tasks[8]
         assert full.group_id == missing.group_id
         assert full.task_id != missing.task_id
         lines = full.prompt_turns[-1].content.splitlines()
         other = missing.prompt_turns[-1].content.splitlines()
+        assert 'Reply with JSON: {"answer": <int or "INSUFFICIENT_EVIDENCE">' in lines[-1]
         changes = [(a, b) for a, b in zip(lines, other, strict=True) if a != b]
         assert len(changes) == 1
         assert all("Current unit cost" in line for line in changes[0])

@@ -12,6 +12,8 @@
 
 ## Post-training reviews
 
+Start SFT work with the [current decision and evidence guide](../../configs/posttrain/README.md). Check the selected parent and panel version before using historical walkthroughs or local transcripts.
+
 For SFT, preference training or RLVR reviews, see the [ARO review walkthroughs](POST_TRAINING.md#9-aro-review-walkthroughs) for the local code paths, stage-specific checks, test commands and global skill installation instructions.
 
 ## Bazel

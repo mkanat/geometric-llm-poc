@@ -1,10 +1,12 @@
 # Post-training ARO 717M c8
 
-**Start with Standard at 2K.** Use the 7B checkpoint to qualify the infrastructure while pretraining runs. Restart SFT from the cooled 21B weights. If 8K is a release requirement, take the Max branch **before SFT**, retaining the unextended checkpoint as a control. Promote the best passing stage, even if that is SFT.
+**[Current SFT decision and evidence](../../configs/posttrain/README.md)** · [Review walkthroughs](#9-aro-review-walkthroughs)
 
-This is an implementation plan against `92be322`. The commands below are proposed interfaces. Prices are planning estimates. No 21B post-training result or quality ranking is available.
+SFT is complete. V5 remains the preference parent after the [public comparison](../../configs/posttrain/SFT_PUBLIC_RESULTS.md). Neither model qualified for public release.
 
-For the implemented pipeline, see the [v7 audit and v8 SFT candidate](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) and [ARO review walkthroughs](#9-aro-review-walkthroughs).
+## Historical implementation plan
+
+Sections 1–8 record the proposal against `92be322`. Its commands, costs and launch recommendations are historical. Use the [public evaluation procedure](../../configs/posttrain/SFT_PUBLIC_EVAL.md) for the implemented comparison.
 
 ## 1. Spend and expected return
 
@@ -205,7 +207,7 @@ Use the walkthrough for the stage under review alongside the corresponding skill
 
 ### Supervised fine-tuning (`$sft-review`)
 
-Use the [v7 findings and v8 checks](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) for the current recipe. The data builder and trainer default to [data_v8.json](../../configs/posttrain/data_v8.json) and [campaign_v8.json](../../configs/posttrain/campaign_v8.json). Preserve earlier releases. Review the final candidate before calibration. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
+Begin with the [decision guide](../../configs/posttrain/README.md). Identify the checkpoint and panel under review before tracing the pipeline. The [v7 findings and v8 checks](../../configs/posttrain/SFT_V7_CORPUS_AUDIT.md) describe an earlier recipe. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
 
 Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.
 
@@ -216,7 +218,7 @@ Paths below are relative to the repository root. They are starting points for th
 5. **Check outcomes.** Compare development tasks in `src/aro/train/posttrain_eval.py` with `posttrain_public_eval.py`, the parser and `posttrain_sandbox.py`. Check prediction IDs, scorer version, visible output, stop and release gate. Inspect relevant `tests/test_posttrain_*.py` and their Bazel targets, including worker and public evaluation tests.
 6. **Select regression checks.** For example, for a scoring-only change start with `bazelisk test //tests:test_posttrain_public_eval`. For target accounting include data, losses, runner and worker targets. Check current target names and follow applicable repository validation instructions. A local fixture cannot certify a production GPU path.
 
-#### Three historical examples worth replaying
+#### Historical examples for targeted investigations
 
 - [SFT diagnosis](../../configs/posttrain/SFT_DIAGNOSIS.md) describes a missing EOD in development prompts. Compare parent and candidate under the corrected context. This defect alone could not explain a regression on a separate public path.
 - [v4 failure analysis](../../configs/posttrain/SFT_V4_FAILURE_REPORT.md) reports 128 correct tool calls across 32 warehouse cases. Correct intermediate actions did not guarantee correct arithmetic in the final answer. Score the stages independently before changing tool supervision.

@@ -123,9 +123,11 @@ def _compiled_code_fingerprint() -> str:
     aro_root = Path(__file__).resolve().parent.parent
     h = hashlib.sha256()
     for rel in _COMPILED_SOURCE_RELPATHS:
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update((aro_root / rel).read_bytes())
+        p = aro_root / rel
+        if p.is_file():  # Bazel stages only the sources the target depends on.
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
     return h.hexdigest()[:16]
 
 

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
-from aro.data.benchmark_registry import benchmark_registry_sha256
+from aro.data.benchmark_registry import benchmark_registry_sha256, stable_json_sha256
 from aro.data.chat_format import (
     EOD_ID,
     FORMATTER_VERSION,
@@ -34,6 +34,7 @@ from aro.data.chat_format import (
     EncodedStructuredRecord,
 )
 from aro.data.scaling_corpus import PackedSplitStats, atomic_write_json
+from aro.data.sota_corpus import exact_token_bytes
 from aro.data.v5_packer import (
     V5_UPDATE_TOKENS,
     V5_UPDATES_PER_FULL_BLOCK,
@@ -41,7 +42,6 @@ from aro.data.v5_packer import (
     PackableRecord,
     allocate_integer_quotas,
     compute_schedulable_atomic_capacity,
-    stable_pack_digest,
 )
 
 if TYPE_CHECKING:
@@ -355,7 +355,7 @@ class V5CorpusPreset:
             "raw_eval_ppm": V5_RAW_EVAL_PPM,
             "fit_bytes": V5_FIT_BYTES,
         }
-        return stable_pack_digest(payload)
+        return stable_json_sha256(payload)
 
 
 def build_v5_preset(name: Literal["smoke_v5", "sota_v5_21b"]) -> V5CorpusPreset:
@@ -456,7 +456,7 @@ class FeasibleQuotaPlan:
     supply_targets: dict[str, int]
     deviations: dict[str, int]
     class_fulfillment: dict[str, float]
-    long_raw_fulfillment: float = 1.0
+    long_raw_fulfillment: float
 
 
 def plan_feasible_phase_quotas(  # noqa: PLR0912, PLR0914, PLR0915
@@ -871,7 +871,6 @@ def write_v5_raw_eval_split(
     *,
     min_labels: int,
     byte_lengths: NDArray[np.uint16],
-    eod_id: int = EOD_ID,
 ) -> PackedSplitStats:
     """Write a raw-only v5 eval split (`dev.bin`/`final.bin`) closing strictly at whole documents.
 
@@ -882,7 +881,7 @@ def write_v5_raw_eval_split(
         raise ValueError("min_labels must be positive")
     path.parent.mkdir(parents=True, exist_ok=True)
     sha = hashlib.sha256()
-    seed_arr = np.asarray([eod_id], dtype="<u2")
+    seed_arr = np.asarray([EOD_ID], dtype="<u2")
     num_tokens = 1
     num_utf8_bytes = 0
     num_docs = 0
@@ -895,11 +894,7 @@ def write_v5_raw_eval_split(
         for doc in docs:
             if len(doc) == 0:
                 continue
-            body = (
-                np.ascontiguousarray(doc, dtype="<u2")
-                if isinstance(doc, np.ndarray)
-                else np.asarray(doc, dtype="<u2")
-            )
+            body = np.ascontiguousarray(doc, dtype="<u2")
             body_raw = memoryview(body).cast("B")
             _ = fh.write(body_raw)
             _ = fh.write(seed_raw)
@@ -908,7 +903,7 @@ def write_v5_raw_eval_split(
             doc_labels = len(body) + 1
             num_tokens += doc_labels
             labels_written += doc_labels
-            num_utf8_bytes += int(np.sum(byte_lengths[body], dtype=np.int64))
+            num_utf8_bytes += exact_token_bytes(body, byte_lengths)
             num_docs += 1
             if labels_written >= min_labels:
                 break
@@ -985,7 +980,7 @@ def write_v5_root_manifest(
     `verify_corpus_manifest(..., verify_train=True, require_complete=False)` readback, and then
     call `write_v5_complete_marker(...)` LAST.
     """
-    root_sha = stable_pack_digest(dict(manifest_fields))
+    root_sha = stable_json_sha256(dict(manifest_fields))
     _ = atomic_write_json(output_dir / "manifest.json", {**manifest_fields, "manifest_root_sha256": root_sha})
     return root_sha
 
@@ -1120,7 +1115,7 @@ def cooldown_v2_recipe_sha256(
         "max_cluster_uses_2": sorted(V5_MAX_CLUSTER_USES_2),
         "cooldown_v2_ppm": V5_COOLDOWN_V2_PPM,
     }
-    return stable_pack_digest(payload)
+    return stable_json_sha256(payload)
 
 
 def verify_cooldown_v2_tail_composition(  # noqa: PLR0912, PLR0914
@@ -1153,7 +1148,7 @@ def verify_cooldown_v2_tail_composition(  # noqa: PLR0912, PLR0914
     for blk in blocks_meta:
         tbs_raw = cast("Mapping[str, object]", blk["targets_by_source"])
         tbs = {str(k): int(str(v)) for k, v in tbs_raw.items()}
-        blk_total = int(str(blk["scored_targets"])) if "scored_targets" in blk else sum(tbs.values())
+        blk_total = int(str(blk["scored_targets"]))
         if blk_total <= 0:
             raise ValueError("Block scored_targets must be positive")
         blk_totals.append(blk_total)

@@ -294,11 +294,11 @@ class FirewallReport:
     checked_docs: int
     rejected_docs: int
     rejections_by_task: dict[str, int]
-    indexed_math_spans: int = 0
-    indexed_code_spans: int = 0
-    indexed_short_pairs: int = 0
-    indexed_spans: int = 0
-    discarded_spans: int = 0
+    indexed_math_spans: int
+    indexed_code_spans: int
+    indexed_short_pairs: int
+    indexed_spans: int
+    discarded_spans: int
 
 
 _NGRAM_ENTRY_DTYPE = np.dtype([("hi", "<u8"), ("lo", "<u8"), ("task", "<u2")])
@@ -635,7 +635,7 @@ class BenchmarkFirewall:
         return meta
 
     @classmethod
-    def load_binary(cls, index_dir: Path, *, verify_hashes: bool = False) -> BenchmarkFirewall:
+    def load_binary(cls, index_dir: Path, *, verify_hashes: bool) -> BenchmarkFirewall:
         """Load a persisted firewall index with read-only mmap arrays (~0 private RSS per worker)."""
         meta = cast(
             "dict[str, object]",
@@ -827,9 +827,6 @@ class ExactDocDeduplicator:
     def __init__(self) -> None:
         self._content_hashes: set[bytes] = set()
         self._url_hashes: set[bytes] = set()
-        self.seen_docs = 0
-        self.dropped_content = 0
-        self.dropped_url = 0
 
     @staticmethod
     def content_digest(text: str, *, preserve_code_format: bool = False) -> bytes:
@@ -839,13 +836,10 @@ class ExactDocDeduplicator:
 
     def accept_digest(self, digest: bytes, *, url_digest: bytes | None = None) -> bool:
         """Accept precomputed 16-byte content (and optional canonical-URL) digests."""
-        self.seen_docs += 1
         if digest in self._content_hashes:
-            self.dropped_content += 1
             return False
         if url_digest is not None:
             if url_digest in self._url_hashes:
-                self.dropped_url += 1
                 return False
             self._url_hashes.add(url_digest)
         self._content_hashes.add(digest)

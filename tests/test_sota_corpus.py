@@ -115,7 +115,6 @@ def test_exact_doc_deduplicator_drops_repeated_content_or_url() -> None:
     assert dd.accept_digest(d1, url_digest=u1) is True
     assert dd.accept_digest(d2, url_digest=u2) is False
     assert dd.accept_digest(d3, url_digest=u3) is False
-    assert (dd.seen_docs, dd.dropped_content, dd.dropped_url) == (3, 1, 1)
     # Code deduplication preserves case & indentation.
     dc1 = ExactDocDeduplicator.content_digest("def F():\n    return 1\n", preserve_code_format=True)
     dc2 = ExactDocDeduplicator.content_digest("def f():\n    return 1\n", preserve_code_format=True)

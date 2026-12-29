@@ -242,7 +242,7 @@ def write_verified_posttrain_suite(
     if task not in POSTTRAIN_BENCHMARK_SPECS_BY_TASK:
         raise ValueError(f"Unknown post-training public benchmark task {task!r}")
     spec = POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task]
-    item_list = [dict(item) for item in items]
+    item_list = list(items)
     sha = stable_json_sha256(item_list)
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_path = cache_dir / f"{task}.json"

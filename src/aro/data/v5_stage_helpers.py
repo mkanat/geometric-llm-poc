@@ -344,7 +344,7 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
     max_docs_per_source: int = 500_000,
     max_labels_by_source: Mapping[str, int],
     group_by_parent_id_out: dict[str, bytes],
-) -> tuple[LengthIndexedFillerPool, dict[str, int]]:
+) -> LengthIndexedFillerPool:
     """Reserve real raw filler docs WITHOUT consuming skipped/over-cap records.
 
     Respects per-source `max_labels_by_source` surplus caps (`P0-1`) and applies matching
@@ -443,7 +443,7 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
                         break
         return added
 
-    return LengthIndexedFillerPool(retained, refill_fn=_refill), reserved_by_source
+    return LengthIndexedFillerPool(retained, refill_fn=_refill)
 
 
 def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914

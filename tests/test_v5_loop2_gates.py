@@ -259,7 +259,7 @@ def test_p0_06_exact_17_doc_non_destructive_filler_reproduction(tmp_path: Path) 
     blocked_c = set(held_s.held_content)
     blocked_g = set(held_s.held_groups)
 
-    pool, reserved = build_non_destructive_filler_pool(
+    pool = build_non_destructive_filler_pool(
         {"fineweb": [sdir]},
         blocked_content=blocked_c,
         blocked_groups=blocked_g,
@@ -270,7 +270,6 @@ def test_p0_06_exact_17_doc_non_destructive_filler_reproduction(tmp_path: Path) 
         group_by_parent_id_out={},
     )
     assert pool.total_docs == 2
-    assert reserved["fineweb"] == 200
     # Critically: 15 of the 17 train docs MUST still be available for subsequent iteration!
     remaining = list(
         iter_staged_candidates(
@@ -1067,7 +1066,7 @@ def test_filler_pool_refills_from_stage_and_shares_the_blocked_set_with_the_iter
     _write_staged_shard(sdir, [_doc(f"rf_{i}", 99, token=40 + (i % 5)) for i in range(6)])
     bc: set[bytes] = set()
     bg: set[bytes] = set()
-    pool, _ = build_non_destructive_filler_pool(
+    pool = build_non_destructive_filler_pool(
         {"fw": [sdir]}, blocked_content=bc, blocked_groups=bg, min_label_len=65, max_label_len=150, per_len_cap=1,
         max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
@@ -1655,7 +1654,7 @@ def test_staged_readers_treat_empty_or_missing_shards_as_empty(tmp_path: Path, d
     assert census_staged_predicate([sdir], blocked_content=set(), blocked_groups=set()) == (0, 0)
     held = collect_held_out_summary([sdir])
     assert (held.held_content, held.held_groups) == (set(), set())
-    pool, _ = build_non_destructive_filler_pool(
+    pool = build_non_destructive_filler_pool(
         {"fw": [sdir]}, blocked_content=set(), blocked_groups=set(),
         max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
@@ -1690,7 +1689,7 @@ def test_staged_candidates_filter_by_group_split_kind_and_length(tmp_path: Path)
 def test_filler_pool_build_honours_document_caps(tmp_path: Path, per_len_cap: int, max_docs: int, expected_docs: int) -> None:
     sdir = tmp_path / "cap_s"
     _write_staged_shard(sdir, [_doc(f"f{i}", 10, token=40 + i) for i in range(4)])
-    pool, _ = build_non_destructive_filler_pool(
+    pool = build_non_destructive_filler_pool(
         {"fw": [sdir]}, blocked_content=set(), blocked_groups=set(),
         min_label_len=11, max_label_len=11, per_len_cap=per_len_cap, max_docs_per_source=max_docs,
         max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
@@ -2286,7 +2285,7 @@ def test_filler_reserve_respects_the_label_cap_and_leaves_fresh_supply(tmp_path:
     bg_sp: set[bytes] = set()
     grp_map: dict[str, bytes] = {}
     cap_reserve = 5_000
-    pool_sp, res_sp = build_non_destructive_filler_pool(
+    pool_sp = build_non_destructive_filler_pool(
         {"fineweb": [sparse_dir], "empty_src": [sparse_dir]},
         blocked_content=bc_sp,
         blocked_groups=bg_sp,
@@ -2296,8 +2295,6 @@ def test_filler_reserve_respects_the_label_cap_and_leaves_fresh_supply(tmp_path:
         max_labels_by_source={"fineweb": cap_reserve, "empty_src": 0},
         group_by_parent_id_out=grp_map,
     )
-    assert res_sp["empty_src"] == 0
-    assert 0 < res_sp["fineweb"] <= cap_reserve
     rem_labels, _ = census_staged_predicate(
         [sparse_dir], blocked_content=bc_sp, blocked_groups=bg_sp, dedup_group=True, min_label_len=513, max_label_len=4096
     )
@@ -2317,11 +2314,10 @@ def test_zero_cap_filler_pool_never_reserves_or_refills(tmp_path: Path) -> None:
     z_dir = tmp_path / "zero_cap_stage"
     _write_staged_shard(z_dir, [([40] * 255, _digest(f"z_{i}"), _digest(f"zg_{i}"), "train", "raw") for i in range(4)])
     z_bc: set[bytes] = set()
-    z_pool, z_res = build_non_destructive_filler_pool(
+    z_pool = build_non_destructive_filler_pool(
         {"fineweb": [z_dir]}, blocked_content=z_bc, blocked_groups=set(), min_label_len=65, max_label_len=512,
         per_len_cap=10, max_labels_by_source={"fineweb": 0}, group_by_parent_id_out={},
     )
-    assert z_res["fineweb"] == 0
     with pytest.raises(RuntimeError, match="No exact filler partition"):
         _ = z_pool.pop_exact(256)
     assert len(z_bc) == 0

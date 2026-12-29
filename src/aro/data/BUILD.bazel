@@ -308,6 +308,7 @@ py_library(
         ":benchmark_registry",
         ":chat_format",
         ":scaling_corpus",
+        ":sota_corpus",
         ":v5_packer",
         "@pypi//numpy",
     ],

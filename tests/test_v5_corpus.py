@@ -19,7 +19,7 @@ from tests.tiny_corpus import pack_block
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-from aro.data.benchmark_registry import benchmark_registry_sha256
+from aro.data.benchmark_registry import benchmark_registry_sha256, stable_json_sha256
 from aro.data.chat_format import (
     EOD_ID,
     FIM_MIDDLE_ID,
@@ -74,7 +74,6 @@ from aro.data.v5_packer import (
     ProportionalRawMixer,
     allocate_integer_quotas,
     schedule_atomic_updates_with_report,
-    stable_pack_digest,
     verify_atomic_block_invariants,
     write_v5_blocks_manifest,
 )
@@ -521,12 +520,11 @@ def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) ->
         provenance="unit_test",
         deduplication="exact",
     )
-    assert res.stored_ids == updates * streams * seq_len + 1
+    assert res.record.token_count == updates * streams * seq_len + 1
     assert res.scored_targets == updates * streams * seq_len
     assert sum(res.targets_by_source.values()) == res.scored_targets
-    assert res.record.token_count == res.stored_ids
     _ = write_v5_blocks_manifest(tmp_path, "main", [res])
-    assert stable_pack_digest({"ok": True, "a": [1]}) == hashlib.sha256(b'{"a":[1],"ok":true}').hexdigest()
+    assert stable_json_sha256({"ok": True, "a": [1]}) == hashlib.sha256(b'{"a":[1],"ok":true}').hexdigest()
 
     # Read back through the real production `StridedBlockReader`!
     manifest = load_block_manifest(tmp_path / "main" / "blocks.json")
@@ -729,7 +727,7 @@ def test_v5_recipe_quotas_routing_eval_writers_and_root_manifest(tmp_path: Path)
     root_fields: dict[str, object] = {"recipe_sha256": smoke.recipe_sha256(), "tokenizer_sha256": "a" * 64}
     root_sha = write_v5_root_manifest(tmp_path, root_fields)
     _ = write_v5_complete_marker(tmp_path, root_fields, root_sha)
-    assert root_sha == stable_pack_digest(root_fields)
+    assert root_sha == stable_json_sha256(root_fields)
     written_manifest = cast("dict[str, object]", json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8")))
     assert written_manifest == {**root_fields, "manifest_root_sha256": root_sha}
     complete = cast("dict[str, object]", json.loads((tmp_path / "COMPLETE.json").read_text(encoding="utf-8")))

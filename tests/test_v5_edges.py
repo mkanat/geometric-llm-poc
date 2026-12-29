@@ -566,7 +566,7 @@ def test_pack_places_adjacent_partial_atomics_and_fills_around_them(tmp_path: Pa
     body = np.full(5, 40, dtype="<u2")
     atomic = {u: [PackableRecord("chat", f"a{u}", body, atomic=True, kind="chat")] for u in (0, 1)}
     res = _pack(tmp_path, updates=4, atomic=atomic, fillers=_short_fillers())
-    assert res.stored_ids == 33
+    assert res.record.token_count == 33
     assert res.targets_by_source == {"chat": 12, "filler": 20}
     assert [(p.update_idx, p.parent_id, p.label_len) for p in res.placements] == [(0, "a0", 6), (1, "a1", 6)]
     for p in res.placements:
@@ -581,7 +581,7 @@ def test_pack_skips_an_oversized_raw_doc_and_uses_the_exact_fit(tmp_path: Path) 
         PackableRecord("raw", "exact", (50,) * 31, atomic=False),
     ]
     res = _pack(tmp_path, updates=4, atomic={}, raw=raw, fillers=_short_fillers())
-    assert res.stored_ids == 33
+    assert res.record.token_count == 33
     assert res.record.num_docs == 1
     assert res.targets_by_source == {"raw": 32}
 

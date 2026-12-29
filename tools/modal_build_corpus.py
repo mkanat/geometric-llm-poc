@@ -48,6 +48,7 @@ from aro.data.benchmark_registry import (
     PINNED_BENCHMARK_SPECS,
     benchmark_registry_sha256,
     extract_firewall_spans,
+    stable_json_sha256,
     validate_benchmark_rows,
 )
 from aro.data.chat_format import (
@@ -91,7 +92,6 @@ from aro.data.v5_packer import (
     compute_schedulable_atomic_capacity,
     pack_v5_block,
     schedule_atomic_updates_with_report,
-    stable_pack_digest,
     write_v5_blocks_manifest,
 )
 from aro.data.v5_recipe import (
@@ -499,7 +499,7 @@ def _iter_raw_source_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
 def _verify_or_init_build_spec(out_dir: Path, build_spec: Mapping[str, object]) -> str:
     """Bind a build directory immutably to one `build_spec_sha256` (refuse incompatible reuse)."""
-    spec_sha = stable_pack_digest(dict(build_spec))
+    spec_sha = stable_json_sha256(dict(build_spec))
     spec_path = out_dir / "build_spec.json"
     if spec_path.is_file():
         existing = cast("dict[str, object]", json.loads(spec_path.read_text(encoding="utf-8")))
@@ -597,7 +597,7 @@ def stage0_check_existing_complete(
     out_dir = Path(_REMOTE_DATA_MOUNT) / run_dir_rel
     if not (out_dir / "COMPLETE.json").is_file():
         return None
-    spec_sha = stable_pack_digest(dict(build_spec))
+    spec_sha = stable_json_sha256(dict(build_spec))
     spec_path = out_dir / "build_spec.json"
     if spec_path.is_file():
         existing = cast("dict[str, object]", json.loads(spec_path.read_text(encoding="utf-8")))
@@ -1110,7 +1110,7 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
 
     stage_dir = out_dir / "staging" / "raw" / src_name / f"shard_{shard_idx:03d}"
     done_marker = stage_dir / "done.json"
-    job_sha = stable_pack_digest(job)
+    job_sha = stable_json_sha256(job)
     upstream_hashes = {
         "job_sha256": job_sha,
         **_upstream_hashes_from(job),
@@ -1733,7 +1733,7 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
 
     stage_dir = out_dir / "staging" / "capability" / src_name / f"shard_{shard_idx:03d}"
     done_marker = stage_dir / "done.json"
-    job_sha = stable_pack_digest(job)
+    job_sha = stable_json_sha256(job)
     upstream_hashes = {
         "job_sha256": job_sha,
         **_upstream_hashes_from(job),
@@ -2252,7 +2252,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             sdir / "done.json",
             expected_build_spec_sha256=spec_sha,
             base_dir=sdir,
-            expected_upstream_hashes={**base_upstream, "job_sha256": stable_pack_digest(j)},
+            expected_upstream_hashes={**base_upstream, "job_sha256": stable_json_sha256(j)},
             expected_output_keys=_STAGE3_RAW_EXPECTED_OUTPUTS,
         )
         if valid_rec is None or valid_rec.get("required_quotas_met") is not True:
@@ -2266,7 +2266,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             sdir / "done.json",
             expected_build_spec_sha256=spec_sha,
             base_dir=sdir,
-            expected_upstream_hashes={**base_upstream, "job_sha256": stable_pack_digest(j)},
+            expected_upstream_hashes={**base_upstream, "job_sha256": stable_json_sha256(j)},
             expected_output_keys=_STAGE3_CAP_EXPECTED_OUTPUTS,
         )
         if valid_rec is None or valid_rec.get("required_quotas_met") is not True:
@@ -2679,7 +2679,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         u_per_blk = min(preset.phase_updates_per_block(phase_name), total_updates)
         plan_targets = plan_obj.feasible_targets
         filler_grp_map: dict[str, bytes] = {}
-        filler_pool, _ = build_non_destructive_filler_pool(
+        filler_pool = build_non_destructive_filler_pool(
             filler_sources,
             blocked_content=run_blocked_content,
             blocked_groups=run_blocked_groups,
@@ -3034,12 +3034,12 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         "extension_blocks_sha256": ext_blocks_sha,
         "extension_update_composition_sha256": ext_u_comp_sha,
         "main_tokens": sum(b.scored_targets for b in main_blocks),
-        "main_stored_ids": sum(b.stored_ids for b in main_blocks),
+        "main_stored_ids": sum(b.record.token_count for b in main_blocks),
         "main_replay_tokens": sum(b.replay_targets for b in main_blocks),
         "main_utf8_bytes": sum(b.record.utf8_bytes for b in main_blocks),
         "main_shards": len(main_blocks),
         "extension_tokens": sum(b.scored_targets for b in ext_blocks),
-        "extension_stored_ids": sum(b.stored_ids for b in ext_blocks),
+        "extension_stored_ids": sum(b.record.token_count for b in ext_blocks),
         "extension_replay_tokens": sum(b.replay_targets for b in ext_blocks),
         "extension_utf8_bytes": sum(b.record.utf8_bytes for b in ext_blocks),
         "extension_shards": len(ext_blocks),
@@ -3065,7 +3065,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         manifest_fields["long_extension_blocks_sha256"] = long_ext_blocks_sha
         manifest_fields["long_extension_update_composition_sha256"] = long_ext_u_comp_sha
         manifest_fields["long_extension_tokens"] = sum(b.scored_targets for b in long_ext_blocks)
-        manifest_fields["long_extension_stored_ids"] = sum(b.stored_ids for b in long_ext_blocks)
+        manifest_fields["long_extension_stored_ids"] = sum(b.record.token_count for b in long_ext_blocks)
         manifest_fields["long_extension_replay_tokens"] = sum(b.replay_targets for b in long_ext_blocks)
         manifest_fields["long_extension_utf8_bytes"] = sum(b.record.utf8_bytes for b in long_ext_blocks)
         manifest_fields["long_extension_shards"] = len(long_ext_blocks)
@@ -3750,7 +3750,7 @@ def stage0_cd2_prepare_from_parent(  # noqa: PLR0914
         "ext_targets": preset.ext_targets,
         "vocab_size": preset.vocab_size,
     }
-    spec_sha = stable_pack_digest(build_spec)
+    spec_sha = stable_json_sha256(build_spec)
 
     # 2. Fast-path return if child release is already complete and verified.
     if (out_dir / "COMPLETE.json").is_file():
@@ -3925,7 +3925,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
             sdir / "done.json",
             expected_build_spec_sha256=spec_sha,
             base_dir=sdir,
-            expected_upstream_hashes={**base_upstream, "job_sha256": stable_pack_digest(j)},
+            expected_upstream_hashes={**base_upstream, "job_sha256": stable_json_sha256(j)},
             expected_output_keys=_STAGE3_RAW_EXPECTED_OUTPUTS,
         )
         if valid_rec is None or valid_rec.get("required_quotas_met") is not True:
@@ -3939,7 +3939,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
             sdir / "done.json",
             expected_build_spec_sha256=spec_sha,
             base_dir=sdir,
-            expected_upstream_hashes={**base_upstream, "job_sha256": stable_pack_digest(j)},
+            expected_upstream_hashes={**base_upstream, "job_sha256": stable_json_sha256(j)},
             expected_output_keys=_STAGE3_CAP_EXPECTED_OUTPUTS,
         )
         if valid_rec is None or valid_rec.get("required_quotas_met") is not True:
@@ -4159,7 +4159,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
     # 5. Pack extension blocks.
     byte_lengths = np.frombuffer((out_dir / "token_byte_lengths.bin").read_bytes(), dtype="<u2")
     filler_grp_map: dict[str, bytes] = {}
-    filler_pool, _ = build_non_destructive_filler_pool(
+    filler_pool = build_non_destructive_filler_pool(
         filler_sources,
         blocked_content=blocked_content,
         blocked_groups=blocked_groups,
@@ -4431,7 +4431,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
         "extension_blocks_sha256": ext_blocks_sha,
         "extension_update_composition_sha256": ext_u_comp_sha,
         "extension_tokens": sum(b.scored_targets for b in ext_blocks),
-        "extension_stored_ids": sum(b.stored_ids for b in ext_blocks),
+        "extension_stored_ids": sum(b.record.token_count for b in ext_blocks),
         "extension_replay_tokens": sum(b.replay_targets for b in ext_blocks),
         "extension_utf8_bytes": sum(b.record.utf8_bytes for b in ext_blocks),
         "extension_shards": len(ext_blocks),
@@ -4574,7 +4574,7 @@ def main(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "long_ext_targets": cfg.long_ext_targets,
         "vocab_size": cfg.vocab_size,
     }
-    spec_sha = stable_pack_digest(build_spec)
+    spec_sha = stable_json_sha256(build_spec)
     _ = sys.stdout.write(f"[modal_build_v5] plan={json.dumps({**build_spec, 'build_spec_sha256': spec_sha})}\n")
     if dry_run:
         return

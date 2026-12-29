@@ -68,7 +68,7 @@ class PackedCorpusManifest:
     long_docs_filename: str
     long_docs_count: int
     long_docs_sha256: str
-    parent_manifest_root_sha256: str | None = None
+    parent_manifest_root_sha256: str | None
 
 
 def sha256_file(path: Path) -> str:
@@ -97,7 +97,7 @@ def atomic_write_json(path: Path, payload: object, *, indent: int = 2) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _parse_split_stats(raw: dict[str, object], *, prefix: str = "") -> PackedSplitStats:
+def _parse_split_stats(raw: dict[str, object], *, prefix: str) -> PackedSplitStats:
     return PackedSplitStats(
         filename=f"{prefix}{raw['filename']}",
         num_tokens=int(str(raw["num_tokens"])),
@@ -114,7 +114,7 @@ def _verify_sota_v5_manifest(
     *,
     verify_train: bool,
     require_complete: bool,
-) -> tuple[str, list[dict[str, object]]]:
+) -> list[dict[str, object]]:
     """Verify a `schema=='sota_v5'` release has its required files and matching SHA-256 digests."""
     if raw.get("schema") != "sota_v5":
         raise ValueError(f"Expected schema=='sota_v5', got {raw.get('schema')!r}")
@@ -142,14 +142,13 @@ def _verify_sota_v5_manifest(
                 raise ValueError(f"Size mismatch for {blk['filename']}")
             if sha256_file(bin_path) != str(blk["binary_sha256"]):
                 raise ValueError(f"Binary SHA-256 mismatch for {blk['filename']}")
-    return str(raw["manifest_root_sha256"]), blocks
+    return blocks
 
 
 def _load_sharded_manifest(
     raw: dict[str, object],
     phase: ShardedPhase,
     *,
-    verified_root_sha: str,
     blocks: list[dict[str, object]],
 ) -> PackedCorpusManifest:
     blocks_name = f"{phase}/blocks.json"
@@ -165,7 +164,7 @@ def _load_sharded_manifest(
             num_tokens=int(str(raw[f"{phase}_tokens"])),
             num_utf8_bytes=int(str(raw[f"{phase}_utf8_bytes"])),
             num_docs=0,  # not recorded for sharded splits
-            sha256=verified_root_sha,
+            sha256=str(raw["manifest_root_sha256"]),
         ),
         dev=_parse_split_stats(cast("dict[str, object]", raw["dev_stats"]), prefix="eval/"),
         final=_parse_split_stats(cast("dict[str, object]", raw["final_stats"]), prefix="eval/"),
@@ -201,7 +200,7 @@ def verify_corpus_manifest(
         json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")),
     )
     resolved_phase: ShardedPhase = "main" if phase == "auto" else phase
-    verified_root, verified_blocks = _verify_sota_v5_manifest(
+    verified_blocks = _verify_sota_v5_manifest(
         corpus_dir,
         raw,
         resolved_phase,
@@ -211,7 +210,6 @@ def verify_corpus_manifest(
     manifest = _load_sharded_manifest(
         raw,
         resolved_phase,
-        verified_root_sha=verified_root,
         blocks=verified_blocks,
     )
     if expected_tokenizer_sha256 is not None and manifest.tokenizer_sha256 != expected_tokenizer_sha256:

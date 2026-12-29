@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import bisect
 import hashlib
-import json
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -33,7 +32,7 @@ import numpy as np
 
 from aro.data.chat_format import EOD_ID, NUM_V5_SPECIAL_TOKENS
 from aro.data.scaling_corpus import atomic_write_json
-from aro.data.sota_corpus import SotaShardRecord
+from aro.data.sota_corpus import SotaShardRecord, exact_token_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -83,16 +82,13 @@ class PackedBlockResult:
     """Verified block payload and exact accounting ready for disk serialization."""
 
     record: SotaShardRecord
-    stored_ids: int
     scored_targets: int
-    seed_ids: int
     control_ids: int
-    payload_ids: int
     targets_by_source: dict[str, int]
     placements: tuple[AtomicPlacement, ...]
-    replay_targets: int = 0
-    replay_labels_by_update: tuple[int, ...] = ()
-    targets_by_source_by_update: tuple[dict[str, int], ...] = ()
+    replay_targets: int
+    replay_labels_by_update: tuple[int, ...]
+    targets_by_source_by_update: tuple[dict[str, int], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,8 +562,6 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     """
     rem = gap
     docs_written = 0
-    if rem == 0:
-        return pos, 0
 
     def _write_one(rec: PackableRecord) -> None:
         nonlocal pos, rem, docs_written
@@ -996,9 +990,8 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     _ = out_path.write_bytes(raw_bytes)
     binary_sha = hashlib.sha256(raw_bytes).hexdigest()
     labels = buf[1:]
-    utf8_bytes = int(np.sum(byte_lengths[labels], dtype=np.int64))
+    utf8_bytes = exact_token_bytes(labels, byte_lengths)
     control_ids = int(np.sum(labels < NUM_V5_SPECIAL_TOKENS, dtype=np.int64))
-    payload_ids = scored_targets - control_ids
 
     rec = SotaShardRecord(
         block_id=block_id,
@@ -1018,11 +1011,8 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     )
     return PackedBlockResult(
         record=rec,
-        stored_ids=stored_ids,
         scored_targets=scored_targets,
-        seed_ids=1,
         control_ids=control_ids,
-        payload_ids=payload_ids,
         targets_by_source=targets_by_source,
         placements=tuple(placements),
         replay_targets=replay_targets,
@@ -1049,11 +1039,11 @@ def write_v5_blocks_manifest(
             "deduplication": r.record.deduplication,
             "previous_manifest_sha256": r.record.previous_manifest_sha256,
             "token_count": r.record.token_count,
-            "stored_ids": r.stored_ids,
+            "stored_ids": r.record.token_count,
             "scored_targets": r.scored_targets,
-            "seed_ids": r.seed_ids,
+            "seed_ids": 1,
             "control_ids": r.control_ids,
-            "payload_ids": r.payload_ids,
+            "payload_ids": r.scored_targets - r.control_ids,
             "replay_targets": r.replay_targets,
             "unique_targets": r.scored_targets - r.replay_targets,
             "replay_by_update": {
@@ -1391,9 +1381,3 @@ def compute_schedulable_atomic_capacity(
         )
         out[src] = rep.total_labels_by_source.get(src, 0)
     return out
-
-
-def stable_pack_digest(obj: object) -> str:
-    """Compute a full 64-hex SHA-256 over a canonical JSON manifest payload."""
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()

@@ -541,6 +541,8 @@ def build_stage_worker_payload(  # noqa: PLR0913
         pub_examples = 0 if is_locked else plan.dev_public_examples
         eff_eval_stage = eval_stage or ("pref" if plan.targeted_preferences else "sft")
         is_sft_eval = eff_eval_stage == "sft"
+        if eff_eval_stage == "pref":
+            base["sft_probe_sha256"] = plan.sft_probe_sha256
         base.update(
             {
                 "eval_stage": eff_eval_stage,
@@ -1186,6 +1188,12 @@ def _bound_segment_budget(  # noqa: PLR0913
     else:
         timeout_s, liability = t_camp, liab_camp
 
+    if plan.targeted_preferences and timeout_s > 1_800:
+        timeout_s = 1_800
+        liability = segment_authorized_liability_usd(
+            timeout_s, gpu, world_size, shutdown_margin_s=DEFAULT_SHUTDOWN_MARGIN_SECONDS,
+            sandbox_allowance_usd=sandbox_allowance_usd,
+        )
     if timeout_s < MIN_SEGMENT_TIMEOUT_SECONDS:
         return 0, 0.0, f"budget_insufficient_for_{stage}_timeout"
     return timeout_s, liability, None

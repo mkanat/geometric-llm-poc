@@ -57,10 +57,13 @@ class Assessment:
         """Commit every milestone, including failures and timeouts, without overwriting prior probes."""
         entry: Record = {"status": status, "time": time.time(), "details": details}
         self.history.append(entry)
+        preference = self.payload.get("eval_stage") == "pref"
         record: Record = {
-            "schema": "cd2-eval-1", "attempt": self.payload["campaign_attempt"], "status": status,
+            "schema": "pref-eval-1" if preference else "cd2-eval-1",
+            "attempt": self.output.name if preference else self.payload["campaign_attempt"], "status": status,
             "request_sha256": stable_json_sha256(self.payload), "checkpoint_sha256": self.payload["parent_sha256"],
-            "approval_sha256": self.payload["approval_sha256"], "calibration": self.payload.get("calibration_sha256"),
+            "approval_sha256": None if preference else self.payload["approval_sha256"],
+            "calibration": self.payload.get("calibration_sha256"),
             "panel": self.payload.get("eval_panel", "calibration"), "panel_sha256": self.panel.digest(),
             "phase": "eval", "precision": "strict_fp32", "readout_gap_version": 2,
             "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",

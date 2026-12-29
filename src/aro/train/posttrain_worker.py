@@ -2913,7 +2913,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         allow_subprocess=not enforce_c8,
     )
     metered_backend = _MeteredSandboxBackend(raw_backend)
-    if payload.get("campaign_attempt"):
+    if assessment is not None:
         qualify_sandbox_backend(metered_backend)
     exclusions = _load_build_exclusions(
         build_dir,
@@ -3211,7 +3211,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         cache_file = output_root / "posttrain" / "eval_cache" / f"{cache_key}.json"
         cached_rep: StageEvalReport | None = None
         answers: list[dict[str, object]] = []
-        if ctx.is_primary and assessment is None and cache_file.is_file():
+        if ctx.is_primary and (assessment is None or export_dev_preferences) and cache_file.is_file():
             raw_cached = cast("dict[str, object]", json.loads(cache_file.read_text(encoding="utf-8")))
             if raw_cached.pop("cache_sha256", None) != stable_json_sha256(raw_cached):
                 raise ValueError("Evaluation cache digest mismatch")
@@ -3317,7 +3317,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     _ = atomic_write_json(attempt_dir / "eval_report.json", out)
                 return out
 
-        if assessment is not None and panel_kind == "dev":
+        if assessment is not None and panel_kind == "dev" and eval_stage_name == "sft":
             incumbent, _, _ = _eval_or_load_cached_checkpoint_report(
                 V5_PATH, expected_sha=V5_SHA, label="Dev incumbent", write_index=False,
             )
@@ -3369,8 +3369,9 @@ def _campaign_eval_scope(
         raise ValueError("CD2 evaluation requires strict FP32 masters on the approved device")
     model.cfg = replace(model.cfg, readout_gap_version=2)
     _ = model.eval()
+    workload = "eval_pref_v2" if payload.get("eval_stage") == "pref" else "eval_cd2_" + str(payload["approval_sha256"])
     tag = posttrain_compile_workload_tag(
-        "eval_cd2_" + str(payload["approval_sha256"]), asdict(model.cfg), dtype=str(model.token_emb.dtype),
+        workload, asdict(model.cfg), dtype=str(model.token_emb.dtype),
         fp8=False, bucket_lens=[512, 1024], microbatch_tokens=CD2_DECODE_ROWS,
     )
     with evaluation_numerics(dev), portable_compile_cache_scope_for_tag(
@@ -3598,7 +3599,9 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 stop_deadline_unix=stop_deadline_unix,
                 device_type=device_type,
             )
-        elif trial_mode == "eval" or (stage_str == "eval" and payload.get("campaign_attempt")):
+        elif trial_mode == "eval" or (stage_str == "eval" and (
+            payload.get("campaign_attempt") or (dev.type == "cuda" and payload.get("eval_stage") == "pref")
+        )):
             if tok_path is None or stop_deadline_unix is None or build_dir is None or manifest is None:
                 raise ValueError("Expected tokenizer, release and deadline for CD2 assessment")
             result = _run_cd2_assessment(

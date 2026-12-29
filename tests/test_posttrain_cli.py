@@ -3704,6 +3704,7 @@ def test_reference_checkpoint_is_sent_only_to_sft_evals() -> None:
         assert pref_ev["reference_checkpoint"] is None
         assert pref_ev["reference_sha256"] is None
         assert pref_ev["require_reference_report"] is False
+        assert pref_ev["sft_probe_sha256"] == ref_spec.sft_probe_sha256
 
 
 def test_preference_only_release(tmp_path: Path) -> None:

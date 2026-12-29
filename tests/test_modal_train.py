@@ -242,11 +242,13 @@ def test_posttrain_torchrun_worker_dispatch(
 
     seen_cmd: list[str] = []
     seen_spec: dict[str, object] = {}
+    seen_env: dict[str, str] = {}
 
     def _fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> None:
         assert check is True
         assert "OMP_NUM_THREADS" in env
         seen_cmd.extend(cmd)
+        seen_env.update(env)
         spec_p = Path(cmd[cmd.index("--spec") + 1])
         seen_spec.update(cast("dict[str, object]", json.loads(spec_p.read_text(encoding="utf-8"))))
         out_p = Path(cmd[cmd.index("--result-out") + 1])
@@ -267,6 +269,11 @@ def test_posttrain_torchrun_worker_dispatch(
     assert "--virtual-local-rank" not in seen_cmd
     assert seen_cmd[seen_cmd.index("--device-type") + 1] == "cpu"
     assert seen_spec == {"stage": "sft"}
+    _ = launch_torchrun_worker(
+        "aro.train.posttrain_worker", {"stage": "eval", "eval_stage": "pref"},
+        world_size=1, data_root=str(tmp_path), output_root=str(tmp_path), device_type="cuda",
+    )
+    assert seen_env["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
 
 
 def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(capsys: pytest.CaptureFixture[str]) -> None:

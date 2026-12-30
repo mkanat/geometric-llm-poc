@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1340" height="660" viewBox="0 0 1340 660" role="img" aria-labelledby="title desc">
+<title id="title">ARO and OLMo 3 after seven billion training tokens</title>
+<desc id="desc">OLMo leads by 1.52 points in public zero-shot accuracy. ARO has lower loss beyond 2K on the 29-book PG-19 panel.</desc>
+<rect width="1340" height="660" fill="#fff"/>
+<g font-family="DejaVu Sans, Arial, sans-serif">
+<text x="40" y="48" fill="#15273C" font-size="30" font-weight="700" text-anchor="start">ARO and OLMo 3 after 7 billion training tokens</text>
+<text x="40" y="80" fill="#54657A" font-size="16" font-weight="400" text-anchor="start">Base checkpoints   /   718M parameters each   /   Same training text, tokenizer and context schedule</text>
+<path d="M1062.0 52.0 L1088.0 52.0" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<circle cx="1075.0" cy="52.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>ARO</title></circle>
+<text x="1096" y="58" fill="#007D70" font-size="16" font-weight="700" text-anchor="start">ARO</text>
+<path d="M1160.0 52.0 L1186.0 52.0" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<circle cx="1173.0" cy="52.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>OLMo 3</title></circle>
+<text x="1194" y="58" fill="#3854B6" font-size="16" font-weight="700" text-anchor="start">OLMo 3</text>
+<path d="M40.0 106.0 L1300.0 106.0" stroke="#15273C" stroke-width="1" stroke-linecap="round"/>
+<text x="40" y="148" fill="#15273C" font-size="22" font-weight="700" text-anchor="start">Public zero-shot accuracy</text>
+<text x="706" y="148" fill="#15273C" font-size="22" font-weight="700" text-anchor="start">PG-19 continuation loss</text>
+<text x="40" y="178" fill="#54657A" font-size="15" font-weight="400" text-anchor="start">OLMo minus ARO in percentage points  ·  95% paired intervals</text>
+<text x="706" y="178" fill="#54657A" font-size="15" font-weight="400" text-anchor="start">Bits per byte on 29 fixed book endings  ·  Lower is better</text>
+<path d="M674.0 138.0 L674.0 572.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<rect x="32" y="511" width="620" height="39" rx="5" fill="#EFF3F8"/>
+<path d="M187.0 210.0 L187.0 545.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="187" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">-4</text>
+<path d="M261.0 210.0 L261.0 545.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="261" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">-2</text>
+<path d="M335.0 210.0 L335.0 545.0" stroke="#8596A6" stroke-width="1.4" stroke-linecap="round"/>
+<text x="335" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">0</text>
+<path d="M409.0 210.0 L409.0 545.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="409" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">+2</text>
+<path d="M483.0 210.0 L483.0 545.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="483" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">+4</text>
+<path d="M557.0 210.0 L557.0 545.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="557" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">+6</text>
+<text x="40" y="232" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">ARC-Easy</text>
+<path d="M430.0 227.0 L554.6 227.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M430.0 223.0 L430.0 231.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M554.6 223.0 L554.6 231.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="492.3" cy="227.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+4.25 [+2.57, +5.93]</title></circle>
+<text x="637" y="232" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+4.25</text>
+<text x="40" y="269" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">HellaSwag</text>
+<path d="M461.4 264.0 L508.5 264.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M461.4 260.0 L461.4 268.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M508.5 260.0 L508.5 268.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="485.0" cy="264.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+4.05 [+3.42, +4.69]</title></circle>
+<text x="637" y="269" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+4.05</text>
+<text x="40" y="306" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">PIQA</text>
+<path d="M357.1 301.0 L480.0 301.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M357.1 297.0 L357.1 305.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M480.0 297.0 L480.0 305.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="419.5" cy="301.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+2.29 [+0.60, +3.92]</title></circle>
+<text x="637" y="306" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+2.29</text>
+<text x="40" y="343" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">WinoGrande</text>
+<path d="M288.3 338.0 L533.6 338.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M288.3 334.0 L288.3 342.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M533.6 334.0 L533.6 342.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="410.9" cy="338.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+2.05 [-1.26, +5.37]</title></circle>
+<text x="637" y="343" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+2.05</text>
+<text x="40" y="380" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">ARC-Challenge</text>
+<path d="M322.4 375.0 L480.2 375.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M322.4 371.0 L322.4 379.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M480.2 371.0 L480.2 379.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="401.3" cy="375.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+1.79 [-0.34, +3.92]</title></circle>
+<text x="637" y="380" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+1.79</text>
+<text x="40" y="417" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">BoolQ</text>
+<path d="M306.7 412.0 L358.8 412.0" stroke="#007D70" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M306.7 408.0 L306.7 416.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M358.8 408.0 L358.8 416.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="332.7" cy="412.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>-0.06 [-0.76, +0.64]</title></circle>
+<text x="637" y="417" fill="#007D70" font-size="15" font-weight="700" text-anchor="end">-0.06</text>
+<text x="40" y="454" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">LAMBADA</text>
+<path d="M256.7 449.0 L342.2 449.0" stroke="#007D70" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M256.7 445.0 L256.7 453.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M342.2 445.0 L342.2 453.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="299.8" cy="449.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>-0.95 [-2.12, +0.19]</title></circle>
+<text x="637" y="454" fill="#007D70" font-size="15" font-weight="700" text-anchor="end">-0.95</text>
+<text x="40" y="491" fill="#15273C" font-size="15" font-weight="400" text-anchor="start">SciQ</text>
+<path d="M209.2 486.0 L364.6 486.0" stroke="#007D70" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M209.2 482.0 L209.2 490.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M364.6 482.0 L364.6 490.0" stroke="#007D70" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="286.9" cy="486.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>-1.30 [-3.40, +0.80]</title></circle>
+<text x="637" y="491" fill="#007D70" font-size="15" font-weight="700" text-anchor="end">-1.30</text>
+<text x="40" y="535" fill="#15273C" font-size="15" font-weight="700" text-anchor="start">Mean</text>
+<path d="M366.9 530.0 L415.4 530.0" stroke="#3854B6" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M366.9 526.0 L366.9 534.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M415.4 526.0 L415.4 534.0" stroke="#3854B6" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="391.1" cy="530.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>+1.52 [+0.86, +2.17]</title></circle>
+<text x="637" y="535" fill="#3854B6" font-size="15" font-weight="700" text-anchor="end">+1.52</text>
+<rect x="988.2" y="209" width="227.20000000000005" height="333" fill="#F1F5F8"/>
+<path d="M761.0 542.0 L1215.4 542.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="547.0" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">1.0</text>
+<path d="M761.0 475.4 L1215.4 475.4" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="480.4" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">1.2</text>
+<path d="M761.0 408.8 L1215.4 408.8" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="413.8" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">1.4</text>
+<path d="M761.0 342.2 L1215.4 342.2" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="347.2" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">1.6</text>
+<path d="M761.0 275.6 L1215.4 275.6" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="280.6" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">1.8</text>
+<path d="M761.0 209.0 L1215.4 209.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="749.0" y="214.0" fill="#54657A" font-size="14" font-weight="400" text-anchor="end">2.0</text>
+<path d="M988.2 209.0 L988.2 542.0" stroke="#8697AA" stroke-width="1.5" stroke-linecap="round"/>
+<text x="992" y="237" fill="#54657A" font-size="13" font-weight="700" text-anchor="start">Beyond training</text>
+<text x="992" y="257" fill="#54657A" font-size="13" font-weight="700" text-anchor="start">length</text>
+<text x="761.0" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">128</text>
+<text x="817.8" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">256</text>
+<text x="874.6" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">512</text>
+<text x="931.4" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">1K</text>
+<text x="988.2" y="569" fill="#54657A" font-size="14" font-weight="700" text-anchor="middle">2K</text>
+<text x="1045.0" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">4K</text>
+<text x="1101.8" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">8K</text>
+<text x="1158.6" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">16K</text>
+<text x="1215.4" y="569" fill="#54657A" font-size="14" font-weight="400" text-anchor="middle">32K</text>
+<path d="M761.0 500.1 L817.8 506.0" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M817.8 506.0 L874.6 515.1" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M874.6 515.1 L931.4 519.8" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M931.4 519.8 L988.2 522.9" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M988.2 522.9 L1045.0 451.4" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M1045.0 451.4 L1101.8 448.5" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M1101.8 448.5 L1158.6 373.4" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<path d="M1158.6 373.4 L1215.4 241.5" stroke="#3854B6" stroke-width="3" stroke-linecap="round"/>
+<circle cx="761.0" cy="500.1" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 128 · 1.12589 BPB</title></circle>
+<circle cx="817.8" cy="506.0" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 256 · 1.10810 BPB</title></circle>
+<circle cx="874.6" cy="515.1" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 512 · 1.08088 BPB</title></circle>
+<circle cx="931.4" cy="519.8" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 1K · 1.06681 BPB</title></circle>
+<circle cx="988.2" cy="522.9" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 2K · 1.05750 BPB</title></circle>
+<circle cx="1045.0" cy="451.4" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 4K · 1.27219 BPB</title></circle>
+<circle cx="1101.8" cy="448.5" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 8K · 1.28086 BPB</title></circle>
+<circle cx="1158.6" cy="373.4" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 16K · 1.50619 BPB</title></circle>
+<circle cx="1215.4" cy="241.5" r="5.2" stroke="white" stroke-width="1.5" fill="#3854B6"><title>olmo3 at 32K · 1.90238 BPB</title></circle>
+<text x="1226.4" y="246.5" fill="#3854B6" font-size="16" font-weight="700" text-anchor="start">1.902</text>
+<path d="M761.0 487.8 L817.8 494.1" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M817.8 494.1 L874.6 503.2" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M874.6 503.2 L931.4 510.0" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M931.4 510.0 L988.2 512.9" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M988.2 512.9 L1045.0 510.3" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M1045.0 510.3 L1101.8 505.5" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M1101.8 505.5 L1158.6 505.0" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<path d="M1158.6 505.0 L1215.4 504.8" stroke="#007D70" stroke-width="3" stroke-linecap="round"/>
+<circle cx="761.0" cy="487.8" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 128 · 1.16268 BPB</title></circle>
+<circle cx="817.8" cy="494.1" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 256 · 1.14381 BPB</title></circle>
+<circle cx="874.6" cy="503.2" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 512 · 1.11658 BPB</title></circle>
+<circle cx="931.4" cy="510.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 1K · 1.09623 BPB</title></circle>
+<circle cx="988.2" cy="512.9" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 2K · 1.08738 BPB</title></circle>
+<circle cx="1045.0" cy="510.3" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 4K · 1.09534 BPB</title></circle>
+<circle cx="1101.8" cy="505.5" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 8K · 1.10970 BPB</title></circle>
+<circle cx="1158.6" cy="505.0" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 16K · 1.11111 BPB</title></circle>
+<circle cx="1215.4" cy="504.8" r="5.2" stroke="white" stroke-width="1.5" fill="#007D70"><title>aro at 32K · 1.11160 BPB</title></circle>
+<text x="1226.4" y="509.8" fill="#007D70" font-size="16" font-weight="700" text-anchor="start">1.112</text>
+<path d="M40.0 592.0 L1300.0 592.0" stroke="#D4DEE8" stroke-width="1" stroke-linecap="round"/>
+<text x="40" y="622" fill="#54657A" font-size="15" font-weight="400" text-anchor="start">26,118 items across eight equally weighted tasks. Choices use log likelihood per byte. LAMBADA uses exact last-word prediction.</text>
+<text x="40" y="646" fill="#54657A" font-size="15" font-weight="400" text-anchor="start">PG-19 uses 5,709 matched target bytes. Each model sees the same text at every length. Neither model was adapted for extrapolation.</text>
+</g></svg>

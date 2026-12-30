@@ -1013,3 +1013,101 @@ ARO gained 0.12233 BPB during the phase change and OLMo gained 0.09719, narrowin
 The OLMo model plus optimizer checkpoint SHA-256 values are `b5662e562848053c802bf50cdc926e8af8f97bcadf4ebefc80cbe19ee4805d5b` for `step_048000.pt` and `60fe82bf7bb71f7d77c93ea76d2419e1491d5cc1149532e8380928c042773c4a` for `step_053400.pt`. Their sibling JSON receipts contain the complete history.
 
 Modal reported $108.54 across these eight apps, including $92.34 for main training and recovery, $11.20 for cooldown, $4.97 for LR selection and $0.03 for CPU checks. This excludes earlier throughput pilots and ongoing storage. No active containers remained.
+
+## ARO and OLMo 3 on public base-model benchmarks after 7B tokens (2026-12-30)
+
+![Paired zero-shot accuracy differences and PG-19 loss curves](aro_olmo_7b.svg)
+
+**OLMo leads by 1.52 percentage points on the eight-task mean** (paired 95% interval +0.86 to +2.17). The largest differences are on ARC-Easy and HellaSwag. Both models trained on the same token stream through 53,400 updates. This compares the two selected recipes at one seed each. The ARO CD2 column is a separate comparison at three times the exposure.
+
+| Zero-shot accuracy (%) | ARO 7B tokens | OLMo 7B tokens | ARO CD2 21B tokens |
+| --- | ---: | ---: | ---: |
+| ARC-Challenge | 27.13 | 28.92 | 27.82 |
+| ARC-Easy | 47.94 | 52.19 | 51.98 |
+| BoolQ | 61.74 | 61.68 | 61.41 |
+| HellaSwag | 37.43 | 41.49 | 42.49 |
+| LAMBADA OpenAI | 42.93 | 41.98 | 43.64 |
+| PIQA | 65.40 | 67.68 | 67.79 |
+| SciQ | 77.70 | 76.40 | 83.60 |
+| WinoGrande | 50.91 | 52.96 | 52.96 |
+| Equal-weight mean | 51.40 | 52.91 | 53.96 |
+| Equal-weight mean with raw likelihood | 51.63 | 52.78 | 53.66 |
+
+Used the repository's zero-shot v2 prompts and byte-normalized choice likelihood (including the delimiter), with greedy exact final-word accuracy on LAMBADA. Raw likelihood gives an OLMo lead of 1.14 points [+0.47, +1.82]. BoolQ is weak evidence here. With normalization both 7B models chose yes 3,188 times in 3,270 cases. Always answering yes scores 62.17%. The predictions agree on input and scoring exposure across 26,118 accuracy items and 58 WikiText-103 documents. The [paired results](../../configs/public_b01_7b.json) include model, dataset and prediction hashes, discordant counts and percentile intervals from 50,000 within-task paired bootstrap draws (NumPy seed 42). Intervals reflect example variation conditional on these tasks and checkpoints.
+
+| WikiText-103 prefix | ARO 7B PPL | OLMo 7B PPL |
+| ---: | ---: | ---: |
+| 128 | 28.61 | 25.62 |
+| 256 | 23.27 | 21.22 |
+| 512 | 19.88 | 18.46 |
+| 1,024 | 15.66 | 15.24 |
+
+WikiText measures the same 32-token ending per document at all lengths, 1,856 targets over 8,022 bytes. The 1,024-token difference of −0.027 nats/token for OLMo has a paired 95% interval of [−0.077, +0.021]. These are fixed endings rather than whole-corpus perplexities.
+
+From 128 to 1,024 prefix tokens, ARO improved by 0.08287 nats/token more than OLMo [0.05045, 0.11588]. This resembles the archived 150M difference of 0.087 on the same benchmark. The present OLMo uses full attention throughout. The 150M run used a different tokenizer and a different architecture. The larger gain here starts from worse short-context scores.
+
+The [OLMo evaluation](https://modal.com/apps/avatraxiom/main/ap-pAGQEWpIdFyruEZGAPxVTf) took 301 seconds including loading on one H100. Verified the saved ARO checkpoint hashes locally and reused both full ARO prediction files. For fresh measurements, run the following from the repo root with the existing Modal volumes. Omit the first command when the ARO files are already present.
+
+```bash
+export PYTHONPATH=src:.
+.venv/bin/modal run -m aro.train.public_eval \
+    --checkpoint aro717_v5_c8_7b_ext/step_053400.pt \
+    --checkpoint-sha256 14a8232b2daae3f66df9c1d7b6b0d894ebc40d8290b60956468a16f301d87dcb \
+    --tokenizer scaling_v5/sota_v5_21b/b01/tokenizer.json \
+    --tasks lambada_openai,hellaswag,piqa,arc_easy,arc_challenge,sciq,winogrande,wikitext103,boolq \
+    --run-id aro717_v5_c8_7b_cooled --save-predictions
+.venv/bin/modal run -m tools.modal_olmo_public
+.venv/bin/python tools/compare_base_evals.py \
+    results/public_evals/aro717_v5_c8_7b_cooled results/public_evals/olmo3_718m_b01_7b_cooled
+```
+
+### Matched PG-19 comparison through 32K
+
+**ARO has lower BPB on all 29 books at every tested length above 2K.** It also loses predictive accuracy relative to its own rolling 2K baseline. In these runs the practical advantage is a much smaller penalty from excess context. OLMo has lower aggregate loss throughout the training range. The 128-to-2K gain is 0.07531 for ARO and 0.06839 for OLMo. Their difference of +0.00692 BPB has a paired 95% interval of [−0.00556, +0.01831].
+
+The [two checkpoints](../../configs/context_b01_7b_pg19.json) use 717,923,913 and 717,758,720 parameters respectively, with 512-token main training and a 2,048-token extension. The earlier pinned PG-19 panel supplies the same 29 validation books, 1,454 scored tokens and 5,709 target bytes. Both models see identical B01 IDs and predict the same continuation within each book. Lengths are nominal, as in the CD2 comparison. The 2K row fits the entire scored forward pass inside 2,048 positions. Other labels refer to approximate prefix lengths before the continuation. Longer rows test the original weights and positional settings without adaptation.
+
+| Nominal length | ARO BPB ↓ | OLMo BPB ↓ | Books with lower ARO loss |
+| ---: | ---: | ---: | ---: |
+| 128 | 1.16268 | 1.12589 | 6 |
+| 256 | 1.14381 | 1.10810 | 5 |
+| 512 | 1.11658 | 1.08088 | 7 |
+| 1,024 | 1.09623 | 1.06681 | 8 |
+| 2,048 | 1.08738 | 1.05750 | 9 |
+| 4,096 | 1.09534 | 1.27219 | 29 |
+| 8,192 | 1.10970 | 1.28086 | 29 |
+| 16,384 | 1.11111 | 1.50619 | 29 |
+| 32,768 | 1.11160 | 1.90238 | 29 |
+
+**Rolling baseline.** Predict every target using exactly the previous 2,048 tokens. ARO scored 1.08734 BPB, OLMo 1.05751. Extending to 32K raises ARO loss by 0.02426 [0.01582, 0.03319] and OLMo loss by 0.84487 [0.73784, 0.99579]. ARO improves on two books and OLMo on zero. Dropping any single book leaves both losses higher. The 32K difference between the systems is 0.79078 [0.68288, 0.94534] BPB. Intervals use 50,000 paired book resamples, recomputing total NLL over total bytes each time.
+
+**Older-text control.** Keep the target and most recent half of each prefix fixed. Replace the oldest half, rounded down, with the same number of tokens from the start of the next book's window, wrapping at the end. Report replacement loss minus intact loss in BPB. Positive values mean the correct older text helped at that length. Intervals are conditional on this donor assignment.
+
+| Prefix | ARO benefit [95% interval] | OLMo benefit [95% interval] |
+| ---: | ---: | ---: |
+| 2K | +0.01253 [0.00518, 0.02124] | +0.01554 [0.00580, 0.02674] |
+| 4K | +0.00339 [0.00152, 0.00546] | +0.01652 [−0.01947, 0.05606] |
+| 8K | −0.00006 [−0.00053, 0.00039] | +0.01617 [0.00690, 0.02566] |
+
+At 8K OLMo benefits from real distant text compared with unrelated text, yet discarding that text and limiting the input to 2K works much better. ARO is nearly insensitive to that swap. This experiment measures continuation prediction. It leaves explicit retrieval, generation quality, other position encodings and independent seeds open. ARO 7B also beats the earlier 21B CD2 checkpoint on this particular panel at every length, despite CD2's stronger general development scores. Data mixtures and cooldowns differ between those two ARO runs.
+
+### Verification and replay
+
+The [intact comparison](https://modal.com/apps/avatraxiom/main/ap-rfhWsFDDRDNi0lwwWR8reb) and [controls](https://modal.com/apps/avatraxiom/main/ap-fUHi7yOU0NJDLBneFEX0zo) reproduced the same 2K scores for every book. On the first book, the FP32 CPU target loss sums were 159.133098 and 160.358746 nats at 2K, versus 159.1334 and 160.3599 on GPU. The [OLMo CPU check](https://modal.com/apps/avatraxiom/main/ap-zu4NYIWt9YPL2YLhIVX0Ef) also reproduced the unpadded 32K loss (284.37509 vs 284.37525 nats). Each CUDA graph passed its eager replay check. The ARO 32K path reused a graph per layer across books with 128-query tiles. The full prefix remained visible.
+
+Use the existing cached windows and checkpoints for a fresh measurement. For local analysis the second command reads only the committed loss archive.
+
+```bash
+export PYTHONPATH=src:.
+.venv/bin/modal run -m tools.modal_context_eval --matched --root tmp/pg19-b01-7b
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+from tools.modal_context_eval import paired_bpb
+
+data = json.loads(Path("configs/context_b01_7b_pg19.json").read_bytes())
+print(json.dumps(paired_bpb(data), indent=2))
+PY
+```
+
+Modal reported $2.49 for the four evaluation apps, including CPU verification and controls. No active containers remained.

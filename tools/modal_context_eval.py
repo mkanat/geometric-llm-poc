@@ -1,4 +1,4 @@
-"""Score the pinned matched PG-19 panel on three independent, short-lived H100 workers."""
+"""Score the pinned matched PG-19 panel on short-lived H100 workers. Use --matched for the B01 7B pair."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from aro.inference import StaticInferenceSession
 from aro.nn_utils import configure_highest_precision
 from aro.train import modal_train as mt
 from aro.train.public_eval import load_strict_fp32_master
+from tools import olmo_observe
 from tools.build_context_panel import BOOKS_SHA, LEVELS, TOKENIZERS
 
 if TYPE_CHECKING:
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
 
 PANEL = "cec8d11787809fae67a49b2611821e32d033fa21fdcbfedd85176425c06f0776"
 NAMES = tuple(TOKENIZERS)
+MATCHED = ("aro-7b", "olmo3-7b")
+MODELS = (*NAMES, *MATCHED)
+WINDOWS = (*NAMES, NAMES[0], NAMES[0])
 WEIGHTS = (
     {"aro717_v5_c8_cd2_21b_ext/step_160000.pt": "c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200"},
     {
@@ -47,6 +51,8 @@ WEIGHTS = (
         "model.safetensors.index.json": "ce9a885efdf27d3664fdef5d512ad365216f1074051ef840c7cd8e5431495d0a",
         "model.safetensors-00001-of-00001.safetensors": "c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c",
     },
+    {"aro717_v5_c8_7b_ext/step_053400.pt": "14a8232b2daae3f66df9c1d7b6b0d894ebc40d8290b60956468a16f301d87dcb"},
+    {olmo_observe.COOLED: olmo_observe.COOLED_SHA},
 )
 DIGESTS = (
     "579ea551ad6623dc6c4eceddd53bad3efa0416652ac007373c9035418a93cfe8",
@@ -54,11 +60,13 @@ DIGESTS = (
     "8e6a113b16987051d303986bb0dfffc75244e044abf901870c80205c0e955c83",
 )
 CACHE = "eval_cache/context_cd2_v1"
-REFERENCE = (192.291918, 158.215770, 167.865945)
+REFERENCE = (192.291918, 158.215770, 167.865945, 159.133098, 160.358746)
 type Row = tuple[int, list[int], int]
+type Measurement = int | str
+CONTROLS = ("swap-2048", "swap-4096", "swap-8192", "rolling-2048")
 type Forward = Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
 app = modal.App("aro-context-cd2")
-image = mt.build_modal_image(("transformers==5.27.1", "tokenizers==0.23.3"))
+image = mt.build_modal_image(("transformers==5.27.1", "tokenizers==0.23.3")).add_local_python_source("tools")
 
 
 class _Span(Protocol):
@@ -127,12 +135,23 @@ def prepare(root: Path, tokenizer: Path) -> None:  # noqa: PLR0914
         _ = (root / f"{name}.z").write_bytes(zlib.compress(payload, 2))
 
 
+def _digest(i: int) -> str:
+    return DIGESTS[NAMES.index(WINDOWS[i])]
+
+
 def _disable_gqa(*_args: object) -> bool:
     return False
 
 
 def _load(i: int) -> Forward | StaticInferenceSession:
-    if i == 0:
+    if MODELS[i] == "olmo3-7b":
+        olmo = olmo_observe.load_cooled()
+
+        def olmo_forward(ids: torch.Tensor, positions: torch.Tensor, _width: int) -> torch.Tensor:
+            return olmo_observe.contiguous_log_probs(olmo, ids, positions)
+
+        return olmo_forward
+    if WINDOWS[i] == "aro":
         file, digest = next(iter(WEIGHTS[i].items()))
         model, _ = load_strict_fp32_master(Path("/runs") / file, digest, torch.device("cuda"))
         return StaticInferenceSession(model.eval())
@@ -267,21 +286,59 @@ def _bucket(forward: Forward | StaticInferenceSession, rows: list[Row]) -> list[
     return [float(scores[j, 0, :k].sum()) for j, (_, _, k) in enumerate(rows)]
 
 
+def swap_prefix(rows: list[Row]) -> list[Row]:
+    """Replace the oldest half of the context with as many tokens from the next book."""
+    swapped: list[Row] = []
+    for j, (book, ids, k) in enumerate(rows):
+        other, donor, targets = rows[(j + 1) % len(rows)]
+        cut = (len(ids) - k) // 2
+        if book == other or cut < 1 or cut > len(donor) - targets:
+            raise ValueError("Need another book with sufficient preceding context")
+        swapped.append((book, donor[:cut] + ids[cut:], k))
+    return swapped
+
+
+def rolling_rows(rows: list[Row], window: int) -> list[Row]:
+    """Predict each label using exactly the previous window tokens, without padding."""
+    windows: list[Row] = []
+    for book, ids, k in rows:
+        if not 0 < window <= len(ids) - k or k < 1:
+            raise ValueError("Insufficient context for rolling evaluation")
+        windows.extend((book, ids[j - window:j + 1], 1) for j in range(len(ids) - k, len(ids)))
+    return windows
+
+
+def _measure(
+    forward: Forward | StaticInferenceSession, rows: dict[str, list[Row]], n: Measurement,
+) -> tuple[list[Row], list[float]]:
+    if n == "rolling-2048":
+        batch = rows["4096"]
+        scores = iter(_bucket(forward, rolling_rows(batch, 2048)))
+        return batch, [math.fsum(next(scores) for _ in range(k)) for _, _, k in batch]
+    if isinstance(n, str):
+        batch = swap_prefix(rows[n.removeprefix("swap-")])
+    else:
+        batch = rows[str(n)]
+    return batch, _bucket(forward, batch)
+
+
 @app.function(
-    image=image, gpu=mt.DEFAULT_MODAL_GPU, timeout=1250, min_containers=0,
+    image=image, gpu=mt.DEFAULT_MODAL_GPU, timeout=1800, min_containers=0,
     max_containers=3, scaledown_window=2, cpu=4, memory=16384,
     volumes={
         "/runs": modal.Volume.from_name("aro-runs", version=2).with_mount_options(read_only=True),
         "/data": modal.Volume.from_name("aro-data", version=2).with_mount_options(read_only=True),
     },
 )
-def worker(i: int, payload: bytes, levels: list[int]) -> Iterator[dict[str, object]]:
+def worker(i: int, payload: bytes, levels: list[Measurement]) -> Iterator[dict[str, object]]:
     """Qualify the pinned native case first. Stream each completed bucket for recovery."""
     start = time.monotonic()
     raw = zlib.decompress(payload)
-    if hashlib.sha256(raw).hexdigest() != DIGESTS[i]:
+    if hashlib.sha256(raw).hexdigest() != _digest(i):
         raise ValueError("Panel mismatch")
     rows = cast("dict[str, list[Row]]", json.loads(raw))
+    if MODELS[i] == "olmo3-7b" and any(0 in ids for batch in rows.values() for _, ids, _ in batch):
+        raise ValueError("Expected contiguous book excerpts")
     if i == 2:
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     torch.use_deterministic_algorithms(mode=i == 2)
@@ -295,14 +352,13 @@ def worker(i: int, payload: bytes, levels: list[int]) -> Iterator[dict[str, obje
     stream.wait_stream(torch.cuda.current_stream())
     for n in dict.fromkeys([2048, *levels]):
         t = time.monotonic()
-        batch = rows[str(n)]
         with torch.inference_mode(), torch.cuda.stream(stream), sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-            scores = _bucket(forward, batch)
+            batch, scores = _measure(forward, rows, n)
         if n == 2048 and abs(scores[0] - REFERENCE[i]) > 0.02:
             raise ValueError(f"CPU reference mismatch {scores[0]}")
         elapsed = time.monotonic() - start
         yield {
-            "panel": PANEL, "name": NAMES[i], "level": n, "payload": DIGESTS[i],
+            "panel": PANEL, "name": MODELS[i], "level": n, "payload": _digest(i),
             "weights": WEIGHTS[i], "gpu": gpu, "torch": str(torch.__version__),
             "elapsed": elapsed, "bucket_s": time.monotonic() - t,
             "peak_bytes": torch.cuda.max_memory_allocated(),
@@ -312,10 +368,10 @@ def worker(i: int, payload: bytes, levels: list[int]) -> Iterator[dict[str, obje
         torch.cuda.empty_cache()
 
 
-def _read_bucket(path: Path, i: int, level: int, order: list[int]) -> list[float]:
+def _read_bucket(path: Path, i: int, level: Measurement, order: list[int]) -> list[float]:
     record = cast("dict[str, object]", json.loads(path.read_bytes()))
     expected = {
-        "name": NAMES[i], "weights": WEIGHTS[i], "payload": DIGESTS[i], "panel": PANEL,
+        "name": MODELS[i], "weights": WEIGHTS[i], "payload": _digest(i), "panel": PANEL,
         "ids": order, "level": level,
     }
     if any(record.get(k) != value for k, value in expected.items()):
@@ -328,7 +384,7 @@ def _read_bucket(path: Path, i: int, level: int, order: list[int]) -> list[float
     return values
 
 
-def collect(root: Path) -> dict[str, object]:
+def collect(root: Path, *, matched: bool = False) -> dict[str, object]:
     """Produce a small, text-free score archive in panel order, verifying all receipts."""
     path = root / "pinned.json"
     if sha256_file(path) != PANEL:
@@ -338,15 +394,59 @@ def collect(root: Path) -> dict[str, object]:
     sizes = [panel.books[j].target.utf8_bytes for j in order]
     if len(order) != 29 or sum(sizes) != 5709:
         raise ValueError("Unexpected panel exposure")
+    names = MATCHED if matched else NAMES
+    indices = [MODELS.index(name) for name in names]
     scores = {
         name: [
             _read_bucket(root / "results" / f"{name}-{n}.json", i, n, order) for n in LEVELS
         ]
-        for i, name in enumerate(NAMES)
+        for i, name in zip(indices, names, strict=True)
+    }
+    controls = {
+        name: {n: _read_bucket(root / "results" / f"{name}-{n}.json", i, n, order) for n in CONTROLS}
+        for i, name in zip(indices, names, strict=True) if matched
     }
     return {
-        "panel_sha256": PANEL, "models": NAMES, "levels": LEVELS, "books": order,
-        "target_bytes": sizes, "nll": scores, "weights": WEIGHTS, "payload_sha256": DIGESTS,
+        **({
+            "controls": controls, "training_seq_len": 2048,
+            "target_tokens": [panel.books[j].target.tokens[0] for j in order],
+            "target_sha256": [panel.books[j].target.sha256 for j in order],
+        } if matched else {}),
+        "panel_sha256": PANEL, "models": names, "levels": LEVELS, "books": order,
+        "target_bytes": sizes, "nll": scores, "weights": [WEIGHTS[i] for i in indices], "payload_sha256": [_digest(i) for i in indices],
+    }
+
+
+def _matched_effects(
+    archive: dict[str, object], losses: NDArray[np.float64], sizes: NDArray[np.float64], counts: NDArray[np.int64],
+) -> dict[str, object]:
+    """Pair by book, preserving the full denominator in every resample."""
+    controls = cast("dict[str, dict[str, list[float]]]", archive["controls"])
+    table = np.asarray([[controls[m][k] for k in CONTROLS] for m in MATCHED], dtype=np.float64)
+    if table.shape != (2, len(CONTROLS), sizes.size) or not np.isfinite(table).all() or np.any(table < 0):
+        raise ValueError("Invalid matched controls")
+
+    def effect(delta: NDArray[np.float64]) -> dict[str, object]:
+        values = cast("NDArray[np.float64]", (delta @ counts.T) / (np.log(2) * (counts @ sizes)))
+        point = cast("NDArray[np.float64]", delta.sum(axis=-1) / (np.log(2) * sizes.sum()))
+        return {
+            "bpb": point.tolist(),
+            "ci95": np.moveaxis(np.percentile(values, [2.5, 97.5], axis=-1), 0, -1).tolist(),
+            "positive_books": (delta > 0).sum(axis=-1).tolist(),
+        }
+
+    swap_levels = [int(n.removeprefix("swap-")) for n in CONTROLS[:-1]]
+    swaps = table[:, :-1] - losses[:, [LEVELS.index(n) for n in swap_levels]]
+    rolling = table[:, -1:]
+    head_to_head = cast("NDArray[np.float64]", losses[1] - losses[0])
+    baseline = cast("NDArray[np.float64]", rolling[:, 0].sum(axis=-1) / (np.log(2) * sizes.sum()))
+    return {
+        "olmo_minus_aro": effect(head_to_head),
+        "aro_minus_olmo_gain_from_128": effect(head_to_head - head_to_head[:1]),
+        "rolling_bpb": baseline.tolist(),
+        "rolling_minus_intact": effect(rolling - losses),
+        "swap_levels": swap_levels,
+        "swapped_minus_intact": effect(swaps),
     }
 
 
@@ -354,9 +454,14 @@ def paired_bpb(archive: dict[str, object]) -> dict[str, object]:
     """Resample books together, including the byte denominator in each replicate."""
     sizes = np.asarray(archive["target_bytes"], dtype=np.float64)
     table = cast("dict[str, list[list[float]]]", archive["nll"])
-    losses = np.asarray([table[name] for name in NAMES], dtype=np.float64)
-    if losses.shape != (len(NAMES), len(LEVELS), sizes.size) or not np.all(sizes > 0):
+    names = tuple(cast("list[str]", archive.get("models", NAMES)))
+    if names not in {NAMES, MATCHED} or set(table) != set(names):
+        raise ValueError("Unexpected model comparison")
+    losses = np.asarray([table[name] for name in names], dtype=np.float64)
+    if losses.shape != (len(names), len(LEVELS), sizes.size) or not np.all(np.isfinite(sizes) & (sizes > 0)):
         raise ValueError("Wrong dimensions or empty targets")
+    if tuple(cast("list[int]", archive.get("levels", LEVELS))) != LEVELS:
+        raise ValueError("Unexpected context levels")
     if not np.isfinite(losses).all() or np.any(losses < 0):
         raise ValueError("Invalid NLL")
     rng = np.random.default_rng(42)
@@ -366,11 +471,13 @@ def paired_bpb(archive: dict[str, object]) -> dict[str, object]:
     base = LEVELS.index(2048)
     gain = point[:, base] - point[:, -1]
     gain_draws = draws[:, base] - draws[:, -1]
+    contrast = "aro_minus_olmo_gain" if names == MATCHED else "aro_minus_qwen_gain"
     return {
+        **(_matched_effects(archive, losses, sizes, counts) if names == MATCHED else {}),
         "bpb": point.tolist(),
         "gain_2k_to_32k": gain.tolist(),
         "gain_ci95": np.percentile(gain_draws, [2.5, 97.5], axis=1).T.tolist(),
-        "aro_minus_qwen_gain": (gain[:1] - gain[1:]).tolist(),
+        contrast: (gain[:1] - gain[1:]).tolist(),
         "difference_ci95": np.percentile(
             gain_draws[:1] - gain_draws[1:], [2.5, 97.5], axis=1,
         ).T.tolist(),
@@ -394,11 +501,11 @@ def _cached(root: Path, file: str, digest: str, *, compressed: bool = False) -> 
     return payload
 
 
-def _launch(root: Path, i: int, order: list[int]) -> None:
-    name = NAMES[i]
+def _launch(root: Path, i: int, order: list[int], requested: tuple[Measurement, ...]) -> None:
+    name = MODELS[i]
     dest = root / "results"
-    levels: list[int] = []
-    for n in LEVELS:
+    levels: list[Measurement] = []
+    for n in requested:
         path = dest / f"{name}-{n}.json"
         if path.exists():
             _ = _read_bucket(path, i, n, order)
@@ -406,9 +513,9 @@ def _launch(root: Path, i: int, order: list[int]) -> None:
             levels.append(n)
     if not levels:
         return
-    payload = _cached(root, f"{name}.z", DIGESTS[i], compressed=True)
+    payload = _cached(root, f"{WINDOWS[i]}.z", _digest(i), compressed=True)
     for report in cast("Iterator[dict[str, object]]", worker.remote_gen(i, payload, levels)):
-        level = cast("int", report["level"])
+        level = cast("Measurement", report["level"])
         print(name, level, report["bucket_s"], report["peak_bytes"], flush=True)  # noqa: T201
         output = dest / f"{name}-{level}.json"
         temp = output.with_suffix(".partial")
@@ -418,22 +525,39 @@ def _launch(root: Path, i: int, order: list[int]) -> None:
             _ = temp.rename(output)
         elif _read_bucket(output, i, level, order) != report["nll"]:
             raise ValueError("Native score changed during recovery")
+        else:
+            temp.unlink()
 
 
 @app.local_entrypoint()
-def main(root: str, only: str = "") -> None:
+def main(root: str, only: str = "", *, matched: bool = False) -> None:
     """Run the pinned comparison or resume missing levels. Use a fresh root for new measurements."""
     directory = Path(root)
     dest = directory / "results"
     dest.mkdir(parents=True, exist_ok=True)
     raw = _cached(directory, "pinned.json", PANEL)
     order = cast("dict[str, list[int]]", json.loads(raw))["complete_indices"]
-    indices = [NAMES.index(only)] if only and only != "qwen" else list(range(1 if only else 0, 3))
+    names = MATCHED if matched else NAMES
+    # Leave the layerwise 32K capture last. It reduces the query tile size on this worker.
+    complete: tuple[Measurement, ...] = (*CONTROLS, *LEVELS) if matched else LEVELS
+    requested = complete
+    if only == "controls" and matched:
+        indices = [MODELS.index(name) for name in names]
+        requested = CONTROLS
+    elif only == "qwen" and not matched:
+        indices = [1, 2]
+    elif only:
+        if only not in names:
+            raise ValueError(f"Expected one of {names}")
+        indices = [MODELS.index(only)]
+    else:
+        indices = [MODELS.index(name) for name in names]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = [pool.submit(_launch, directory, i, order) for i in indices]
+        futures = [pool.submit(_launch, directory, i, order, requested) for i in indices]
         for future in futures:
             _ = future.result()
-    if not only or all((dest / f"{name}-{n}.json").exists() for name in NAMES for n in LEVELS):
-        data = collect(directory)
-        _ = (directory / "scores.json").write_text(json.dumps(data), encoding="utf-8")
-        _ = (directory / "summary.json").write_text(json.dumps(paired_bpb(data), indent=2), encoding="utf-8")
+    if not only or all((dest / f"{name}-{n}.json").exists() for name in names for n in complete):
+        data = collect(directory, matched=matched)
+        prefix = "matched-" if matched else ""
+        _ = (directory / f"{prefix}scores.json").write_text(json.dumps(data), encoding="utf-8")
+        _ = (directory / f"{prefix}summary.json").write_text(json.dumps(paired_bpb(data), indent=2), encoding="utf-8")

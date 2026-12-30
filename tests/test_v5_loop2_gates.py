@@ -147,10 +147,10 @@ from aro.train.public_eval import (
     _load_or_cache_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     _load_verified_tokenizer,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     _require_cuda,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    _score_single_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     evaluate_capability_panel,
     evaluate_lambada,
     load_pg19_eval,
+    score_public_task,
 )
 from aro.train.scaling_runner import (
     ScalingJobSpec,
@@ -2662,7 +2662,7 @@ def test_lambada_task_scoring_matches_evaluate_lambada() -> None:
     tok = train_tiny_v5_tokenizer(384)
     items: list[dict[str, object]] = [{"prompt": "hello world", "target": " test"}, {"prompt": "The quick brown", "target": " fox"}]
     direct = evaluate_lambada(model, tok, [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items])
-    scored = _score_single_task(model, tok, "lambada_openai", items)
+    scored = score_public_task(model, tok, "lambada_openai", items)
     assert scored == direct
     assert (scored["n_examples"], scored["target_utf8_bytes"]) == (2, 9)
 

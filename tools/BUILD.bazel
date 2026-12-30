@@ -39,6 +39,13 @@ py_library(
 )
 
 py_library(
+    name = "compare_base_evals",
+    srcs = ["compare_base_evals.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = ["@pypi//numpy"],
+)
+
+py_library(
     name = "eval_developer_sft",
     srcs = ["eval_developer_sft.py"],
     visibility = ["//tests:__pkg__"],
@@ -124,6 +131,7 @@ py_library(
     visibility = ["//tests:__pkg__"],
     deps = [
         ":build_context_panel",
+        ":olmo_observe",
         "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro/data:scaling_corpus",
@@ -144,6 +152,21 @@ py_library(
         "//src/aro/data:scaling_corpus",
         "//src/aro/train:modal_train",
         "//src/aro/train:train_lm",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "modal_olmo_public",
+    srcs = ["modal_olmo_public.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":modal_olmo_pilot",
+        ":olmo_observe",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:public_eval",
         "@pypi//modal",
         "@pypi//torch",
     ],
@@ -221,6 +244,7 @@ py_library(
     deps = [
         ":modal_olmo_pilot",
         "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
         "@pypi//torch",
     ],
 )
@@ -299,12 +323,14 @@ pyright_test(
         ":basedpyright_cli",
         ":build_context_panel",
         ":build_developer_sft",
+        ":compare_base_evals",
         ":eval_developer_sft",
         ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_cd2_sft",
         ":modal_context_eval",
         ":modal_olmo_pilot",
+        ":modal_olmo_public",
         ":modal_olmo_train",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",

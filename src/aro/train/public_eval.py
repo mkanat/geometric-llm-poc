@@ -25,7 +25,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import modal
 import numpy as np
@@ -51,7 +51,7 @@ from aro.data.scaling_corpus import (
 )
 from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
-from aro.models.aro_lm import lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import highest_precision_scope, module_device, uncapped_ppl
 from aro.train import modal_train as mt
@@ -63,9 +63,23 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
     from torch import Tensor
 
-    from aro.models.aro_lm import AROLanguageModel
-
 type JsonObject = dict[str, object]
+
+
+class TailPredictor(Protocol):
+    """Strict FP32 predictor of the last n next-token distributions in each row."""
+
+    @property
+    def emb(self) -> Tensor:
+        """Locate the scoring device."""
+        ...
+
+    def forward_tail_log_probs(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
+        """Return log probabilities in [batch, tail, vocabulary] order."""
+        ...
+
+
+type PublicModel = AROLanguageModel | TailPredictor
 
 # The installed preference-review skill imports this name from here.
 stable_digest = stable_json_sha256
@@ -112,7 +126,7 @@ def _target_nll_sums(lp: Tensor, targets: Tensor) -> NDArray[np.float64]:
 
 @torch.no_grad()
 def score_long_context(  # noqa: PLR0913
-    session: StaticInferenceSession,
+    session: TailPredictor,
     docs: Sequence[Sequence[int]],
     context_lens: Sequence[int],
     target_window: int,
@@ -162,6 +176,7 @@ def score_long_context(  # noqa: PLR0913
 
 
 DEFAULT_TOKENIZER_REL = "scaling_v5/sota_v5_21b/b01/tokenizer.json"
+BASE_PROTOCOL = "zero-shot-v2; acc_norm uses UTF-8 bytes including delimiter"
 DEFAULT_TASKS: tuple[str, ...] = (
     "lambada_openai",
     "hellaswag",
@@ -301,8 +316,13 @@ def load_strict_fp32_master(
     return model, meta
 
 
-def _model_log_probs(model: AROLanguageModel, x: torch.Tensor) -> torch.Tensor:
-    lp = lm_log_probs(model, x)
+def _model_log_probs(model: PublicModel, x: Tensor, first: int) -> Tensor:
+    if isinstance(model, AROLanguageModel):
+        lp = lm_log_probs(model, x)[:, first:]
+    else:
+        lp = model.forward_tail_log_probs(x, n_tail=x.size(1) - first)
+    if lp.shape[:2] != (x.size(0), x.size(1) - first):
+        raise ValueError("Predictor returned the wrong number of positions")
     if lp.dtype != torch.float32:
         msg = f"expected FP32 log-probs, got {lp.dtype}"
         raise ValueError(msg)
@@ -339,7 +359,7 @@ def encode_predictions_jsonl_gz(rows: Sequence[JsonObject]) -> bytes:
 
 
 def _score_batch(  # noqa: PLR0914
-    model: AROLanguageModel,
+    model: PublicModel,
     batch: Sequence[_PreparedSpan],
     device: torch.device,
     *,
@@ -349,11 +369,12 @@ def _score_batch(  # noqa: PLR0914
     x = torch.nn.utils.rnn.pad_sequence(xs, batch_first=True, padding_value=0).to(
         device
     )
-    lp = _model_log_probs(model, x)
+    first = min(item.start for item in batch) - 1
+    lp = _model_log_probs(model, x, first)
     rows: list[tuple[int, float, bool, _SpanDetail | None]] = []
     for row_i, item in enumerate(batch):
         targets = item.full_ids[item.start :]
-        pos_start = item.start - 1
+        pos_start = item.start - 1 - first
         slice_lp = lp[row_i, pos_start : pos_start + len(targets)]
         tgt = torch.tensor(targets, dtype=torch.long, device=device)
         total_lp = float(
@@ -383,7 +404,7 @@ def _score_batch(  # noqa: PLR0914
 
 @torch.no_grad()
 def score_token_spans(  # noqa: PLR0913
-    model: AROLanguageModel,
+    model: PublicModel,
     spans: Sequence[tuple[list[int], int]],
     *,
     max_batch_tokens: int = 16_384,
@@ -399,7 +420,7 @@ def score_token_spans(  # noqa: PLR0913
         raise ValueError(msg)
     if not spans:
         return [], []
-    device = module_device(model)
+    device = module_device(model) if isinstance(model, AROLanguageModel) else model.emb.device
     prepared = _prepare_spans(spans, max_context_tokens)
     sums_out = [0.0] * len(spans)
     exact_out = [False] * len(spans)
@@ -436,7 +457,7 @@ def score_token_spans(  # noqa: PLR0913
 
 @torch.no_grad()
 def evaluate_choice_task(  # noqa: PLR0913, PLR0914
-    model: AROLanguageModel,
+    model: PublicModel,
     tok: Tokenizer,
     examples: Sequence[ChoiceExample],
     *,
@@ -523,7 +544,7 @@ def evaluate_choice_task(  # noqa: PLR0913, PLR0914
 
 @torch.no_grad()
 def evaluate_lambada(  # noqa: PLR0913
-    model: AROLanguageModel,
+    model: PublicModel,
     tok: Tokenizer,
     examples: Sequence[LambadaExample],
     *,
@@ -616,7 +637,7 @@ def _long_length_metrics(
 
 @torch.no_grad()
 def evaluate_long_lm_texts(  # noqa: PLR0913
-    model: AROLanguageModel,
+    model: PublicModel,
     tok: Tokenizer,
     texts: Sequence[str],
     *,
@@ -641,7 +662,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
 
 
 def _evaluate_long_ids(  # noqa: PLR0913
-    model: AROLanguageModel,
+    model: PublicModel,
     tok: Tokenizer,
     documents: Iterable[list[int]],
     lengths: tuple[int, ...],
@@ -670,7 +691,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
     total_bytes = sum(byte_lengths[i] for span in eligible for i in span[-tail_tokens:])
     truncated_flags: list[bool] = []
     scored = score_long_context(
-        StaticInferenceSession(model),
+        StaticInferenceSession(model) if isinstance(model, AROLanguageModel) else model,
         eligible,
         input_lens,
         tail_tokens,
@@ -989,6 +1010,13 @@ _TASK_FETCHERS: dict[str, Callable[[], list[JsonObject]]] = {
 }
 
 
+def cached_task(task: str) -> tuple[list[JsonObject], str]:
+    """Require the pinned benchmark to be available offline."""
+    if not (CACHE_DIR / f"{task}.json").is_file():
+        raise FileNotFoundError("Populate caches with tools.modal_posttrain_public_eval --cache-only")
+    return _load_or_cache_task(task, CACHE_DIR)
+
+
 def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], str]:
     """Download once from Hugging Face and cache immutably on the Modal volume."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1040,14 +1068,15 @@ def _require_cuda() -> torch.device:
     return torch.device("cuda")
 
 
-def _score_single_task(
-    model: AROLanguageModel,
+def score_public_task(
+    model: PublicModel,
     tok: Tokenizer,
     task: str,
     items: Sequence[JsonObject],
     *,
     predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
+    """Use the same continuation spans and reductions for every base model."""
     if task == "lambada_openai":
         lambada_exs = [
             LambadaExample(str(r["prompt"]), str(r["target"])) for r in items
@@ -1182,12 +1211,10 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
                 results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
                 continue
             else:
-                if not (CACHE_DIR / f"{task}.json").is_file():
-                    raise FileNotFoundError("Populate caches with tools.modal_posttrain_public_eval --cache-only")
-                items, sha = _load_or_cache_task(task, CACHE_DIR)
+                items, sha = cached_task(task)
             task_shas[task] = sha
             subset = items[:max_examples] if max_examples > 0 else items
-            results[task] = _score_single_task(
+            results[task] = score_public_task(
                 model, tok, task, subset, predictions_out=all_preds
             )
             results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
@@ -1200,7 +1227,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         "model": model_meta,
         "tokenizer": tokenizer_rel,
         "tokenizer_sha256": tok_sha,
-        "protocol": "zero-shot-v2; acc_norm uses UTF-8 bytes including delimiter",
+        "protocol": BASE_PROTOCOL,
         "task_shas": task_shas,
         "max_examples": max_examples,
         "results": results,

@@ -18,6 +18,7 @@ from tools.modal_olmo_pilot import (
     pilot_batch,
     project,
 )
+from tools.modal_olmo_public import OlmoPredictor
 from tools.modal_olmo_train import metrics, schedule, validate_history
 
 if TYPE_CHECKING:
@@ -138,3 +139,29 @@ def test_matched_checkpoint_replay() -> None:
     history[-1]["extension_steps"] = 53400
     with pytest.raises(ValueError, match="cooldown"):
         validate_history(history, 53400)
+
+
+def test_public_graph_keeps_target_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reuse a padded graph across different widths and read only the requested positions."""
+    class Replay:
+        def __init__(self, _net: torch.nn.Module, ids: torch.Tensor, width: int) -> None:
+            self.ids: torch.Tensor = ids
+            self.width: int = width
+            self.values: torch.Tensor = ids[:, -width:].unsqueeze(-1)
+
+        def replay(self, ids: torch.Tensor) -> None:
+            _ = self.ids.copy_(ids)
+
+    monkeypatch.setattr("tools.modal_olmo_public._Replay", Replay)
+    net = torch.nn.Module()
+    base = torch.nn.Module()
+    base.add_module("embed_tokens", torch.nn.Embedding(256, 2))
+    net.add_module("model", base)
+    predictor = OlmoPredictor(net)
+    for length, count in ((81, 3), (96, 17), (94, 85), (17, 1)):
+        ids = torch.arange(1, length * 2 + 1).view(2, length)
+        ids[(1, -1)] = 0
+        actual = predictor.forward_tail_log_probs(ids, n_tail=count)
+        assert torch.equal(actual.squeeze(-1), ids[:, -count:])
+    with pytest.raises(ValueError, match="boundary"):
+        _ = predictor.forward_tail_log_probs(torch.tensor([[1, 0, 3]]), n_tail=1)

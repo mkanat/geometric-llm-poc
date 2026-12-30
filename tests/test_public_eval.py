@@ -20,14 +20,20 @@ from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
 from tools.build_context_panel import LEVELS, checked_span
-from tools.modal_context_eval import NAMES, paired_bpb
+from tools.compare_base_evals import verify_pairs
+from tools.modal_context_eval import (
+    MATCHED,
+    NAMES,
+    paired_bpb,
+    rolling_rows,
+    swap_prefix,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
 
-_score_single_task = pe._score_single_task  # pyright: ignore[reportPrivateUsage]
 _TASK_FETCHERS = pe._TASK_FETCHERS  # pyright: ignore[reportPrivateUsage]
 _load_or_cache_task = pe._load_or_cache_task  # pyright: ignore[reportPrivateUsage]
 
@@ -63,6 +69,51 @@ def test_context_scores_use_paired_books_and_total_bytes() -> None:
     assert result["books_improved"] == [1, 1, 1]
     with pytest.raises(ValueError, match="dimensions"):
         _ = paired_bpb({"target_bytes": [1], "nll": scores})
+
+
+def test_matched_context_deltas() -> None:
+    """Positive context gain means a lower loss with the real long prefix."""
+    base = [math.log(2), math.log(2) * 3]
+    scores = {key: [base for _ in LEVELS] for key in MATCHED}
+    scores[MATCHED[1]][-1] = [math.log(2) * 2, math.log(2) * 6]
+    controls = {
+        name: {"rolling-2048": base, "swap-2048": base, "swap-4096": base, "swap-8192": base}
+        for name in MATCHED
+    }
+    report = paired_bpb({"models": MATCHED, "target_bytes": [1, 3], "nll": scores, "controls": controls})
+    assert report["aro_minus_olmo_gain"] == pytest.approx([1])
+    assert cast("list[list[float]]", report["difference_ci95"])[0] == pytest.approx([1, 1])
+    effect = cast("dict[str, list[list[float]]]", report["rolling_minus_intact"])
+    assert effect["bpb"][1][-1] == pytest.approx(-1)
+    assert effect["bpb"][0][-1] == pytest.approx(0)
+    controls[MATCHED[0]]["swap-2048"] = [float("nan"), 0]
+    with pytest.raises(ValueError, match="controls"):
+        _ = paired_bpb({"models": MATCHED, "target_bytes": [1, 3], "nll": scores, "controls": controls})
+
+
+def test_matched_prefix_controls() -> None:
+    """Book swaps preserve recent tokens, target positions and variable target lengths."""
+    rows = [(5, [1, 2, 3, 4, 5, 6], 2), (17, [7, 8, 9, 10, 11, 12], 1)]
+    assert swap_prefix(rows) == [(5, [7, 8, 3, 4, 5, 6], 2), (17, [1, 2, 9, 10, 11, 12], 1)]
+    assert rolling_rows(rows, 4) == [
+        (5, [1, 2, 3, 4, 5], 1), (5, [2, 3, 4, 5, 6], 1), (17, [8, 9, 10, 11, 12], 1),
+    ]
+    with pytest.raises(ValueError, match="Insufficient"):
+        _ = rolling_rows(rows, 5)
+    with pytest.raises(ValueError, match="another book"):
+        _ = swap_prefix(rows[:1])
+
+
+def test_public_comparison_requires_identical_examples() -> None:
+    """A shared item number alone cannot establish matching."""
+    row: pe.JsonObject = {"kind": "choice", "prompt": "Who", "choices": ["a", "b"], "answer": 0,
+                          "suffix": " ran", "bytes": [4, 4], "correct_raw": True}
+    original = {"winogrande": {0: row}}
+    verify_pairs(original, {"winogrande": {0: {**row, "correct_raw": False}}})
+    with pytest.raises(ValueError, match="Mismatched inputs"):
+        verify_pairs(original, {"winogrande": {0: {**row, "suffix": " ate"}}})
+    with pytest.raises(ValueError, match="indices"):
+        verify_pairs(original, {"winogrande": {1: row}})
 
 
 def test_matched_context_boundaries() -> None:
@@ -177,6 +228,10 @@ def test_batched_score_token_spans_matches_serial_batch1(
         model, spans, max_batch_tokens=100, max_batch_size=1
     )
     assert batched_ex == serial_ex
+    # Exercise the external-model path on the same weights and unevenly padded rows.
+    tail_lp, tail_ex = pe.score_token_spans(StaticInferenceSession(model), spans)
+    assert tail_lp == pytest.approx(serial_lp, abs=1e-5)
+    assert tail_ex == serial_ex
     for a, b in zip(batched_lp, serial_lp, strict=True):
         assert math.isclose(a, b, rel_tol=0.0, abs_tol=1e-5)
 
@@ -398,7 +453,7 @@ def test_pg19_documents_reject_special_tokens(model: AROLanguageModel) -> None:
     clean = tok.encode("abcdefgh").ids
     for bad in (eod, -1):
         with pytest.raises(ValueError, match="invalid or special token"):
-            _ = _score_single_task(
+            _ = pe.score_public_task(
                 model, tok, "pg19", [{"token_ids": [*clean[:3], bad, *clean[3:]] * 300}]
             )
 
@@ -466,7 +521,7 @@ def test_winogrande_scores_shared_suffix_only(
     }
     items = _fetch(monkeypatch, "winogrande", [row] * 1_200)[:1]
     tok = _byte_level()
-    result = _score_single_task(model, tok, "winogrande", items)
+    result = pe.score_public_task(model, tok, "winogrande", items)
     suffix = " went home."
     scores, _ = pe.score_token_spans(
         model,
@@ -567,7 +622,7 @@ def test_wikitext_articles_split_on_top_level_headings(
         {"text": "".join(lines[:4]).strip()},
         {"text": "".join(lines[4:]).strip()},
     ]
-    result = _score_single_task(model, _byte_level(), "wikitext103", items)
+    result = pe.score_public_task(model, _byte_level(), "wikitext103", items)
     # Only the first article is long enough for the 1024-token context plus the 32-token tail.
     assert result["n_docs"] == 1
     assert result["total_utf8_bytes"] == result["total_targets"] == 32

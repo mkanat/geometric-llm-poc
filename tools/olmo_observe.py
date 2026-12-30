@@ -4,16 +4,49 @@ from __future__ import annotations
 
 import hashlib
 import math
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 lazy from torch import nn
 
+from aro.data.scaling_corpus import sha256_file
 from aro.nn_utils import highest_precision_scope
 from tools import modal_olmo_pilot as pilot
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+COOLED = "olmo3_718m_b01_7b_ext_v1/step_053400.pt"
+COOLED_SHA = "60fe82bf7bb71f7d77c93ea76d2419e1491d5cc1149532e8380928c042773c4a"
+
+
+def load_cooled() -> nn.Module:
+    """Verify and restore the exact B01 7B base model in FP32 for both evaluations."""
+    path = Path("/runs") / COOLED
+    if sha256_file(path) != COOLED_SHA:
+        raise ValueError("Incorrect OLMo 7B checkpoint")
+    raw = cast("dict[str, object]", torch.load(path, map_location="cpu", weights_only=True, mmap=True))
+    if raw["tokenizer"] != pilot.TOKENIZER or raw["step"] != 53400 or raw["params"] != pilot.PARAMS:
+        raise ValueError("OLMo provenance mismatch")
+    state = cast("dict[str, Tensor]", raw["model"])
+    if any(p.dtype != torch.float32 or not torch.isfinite(p).all() for p in state.values()):
+        raise ValueError("Expected finite FP32 weights")
+    net = pilot.build_model("sdpa")
+    _ = net.load_state_dict(state, strict=True)
+    return net.eval().cuda()
+
+
+def contiguous_log_probs(net: nn.Module, ids: Tensor, positions: Tensor | int) -> Tensor:
+    """Causal SDPA on one uninterrupted text per row. Only right padding is permitted."""
+    output = cast(
+        "_Output",
+        net(input_ids=ids, attention_mask={"full_attention": None}, use_cache=False, logits_to_keep=positions),
+    )
+    if output.logits.dtype != torch.float32:
+        raise ValueError("Expected FP32 logits")
+    return output.logits.log_softmax(-1)
 
 
 class _Output(Protocol):

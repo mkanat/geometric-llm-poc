@@ -291,6 +291,7 @@ py_test(
     deps = [
         "//src/aro/train:train_lm",
         "//tools:modal_olmo_pilot",
+        "//tools:modal_olmo_public",
         "//tools:modal_olmo_train",
         "@pypi//pytest",
         "@pypi//torch",
@@ -904,6 +905,7 @@ py_test(
         "//src/aro/train:posttrain_worker",
         "//src/aro/train:public_eval",
         "//tools:build_context_panel",
+        "//tools:compare_base_evals",
         "//tools:modal_context_eval",
         "@pypi//pytest",
         "@pypi//tokenizers",

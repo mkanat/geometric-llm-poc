@@ -53,9 +53,9 @@ from aro.train.public_eval import (
     DEFAULT_TOKENIZER_REL,
     RESULTS_DIR,
     _load_or_cache_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
-    _score_single_task,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     encode_predictions_jsonl_gz,
     load_strict_fp32_master,
+    score_public_task,
 )
 from aro.train.public_eval import runs_vol as _runs_vol
 
@@ -506,7 +506,7 @@ def run_posttrain_public_eval_remote(  # noqa: PLR0914
             )
         )
         for task in BASE_HASHES:
-            retention[task] = _score_single_task(
+            retention[task] = score_public_task(
                 model,
                 tok,
                 task,

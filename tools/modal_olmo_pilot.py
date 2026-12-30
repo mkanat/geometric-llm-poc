@@ -129,7 +129,8 @@ def _flash(
     return cast("Tensor", result).reshape(batch, length, q.size(1), q.size(3)), None
 
 
-def _model() -> nn.Module:
+def build_model(backend: str = "b01_packed") -> nn.Module:
+    """Construct the upstream tied OLMo model with the specified attention backend."""
     hf = importlib.import_module("transformers")
     cast("_Registration", hf.AttentionInterface).register("b01_packed", _flash)
     config = cast("Callable[..., object]", hf.Olmo3Config)(
@@ -145,7 +146,7 @@ def _model() -> nn.Module:
         pad_token_id=None,
         eos_token_id=None,
         use_cache=False,
-        attn_implementation="b01_packed",
+        attn_implementation=backend,
     )
     model = cast("Callable[[object], nn.Module]", hf.Olmo3ForCausalLM)(config)
     if sum(p.numel() for p in model.parameters()) != PARAMS:
@@ -164,7 +165,8 @@ def packed_positions(x: Tensor, slots: int = 128) -> tuple[Tensor, Tensor]:
     return pos, nn.functional.pad(starts, (0, slots + 1 - len(starts)), value=x.numel())
 
 
-def _logits(model: nn.Module, x: Tensor, pos: Tensor, offsets: Tensor) -> Tensor:
+def logits_for(model: nn.Module, x: Tensor, pos: Tensor, offsets: Tensor) -> Tensor:
+    """Pass an explicit mask or packed offsets to the upstream model."""
     return cast("_Output", model(input_ids=x, position_ids=pos, attention_mask={"full_attention": offsets})).logits
 
 
@@ -187,7 +189,8 @@ def _capacity(reader: StridedBlockReader, updates: int) -> int:
     return 32 * math.ceil(peak / 32)
 
 
-def _ce(logits: Tensor, targets: Tensor) -> Tensor:
+def train_ce(logits: Tensor, targets: Tensor) -> Tensor:
+    """Return the full shifted-token training loss."""
     return nn.functional.cross_entropy(logits.flatten(0, 1).float(), targets.flatten())
 
 
@@ -209,7 +212,7 @@ class _Timer:
         return result
 
 
-def _step(  # noqa: PLR0913, PLR0917
+def train_step(  # noqa: PLR0913, PLR0917
     model: DistributedDataParallel,
     opt: torch.optim.Optimizer,
     reader: StridedBlockReader,
@@ -219,6 +222,7 @@ def _step(  # noqa: PLR0913, PLR0917
     slots: int,
     timer: _Timer | None = None,
 ) -> Tensor:
+    """Take one globally normalized update with gradient clipping."""
     if timer:
         timer.mark("start")
     opt.zero_grad(set_to_none=True)
@@ -232,7 +236,7 @@ def _step(  # noqa: PLR0913, PLR0917
                 x, y, pos, offsets = x.cuda(), y.cuda(), pos.cuda(), offsets.cuda()
                 if timer:
                     timer.mark("input")
-                logits = _logits(model, x, pos, offsets)
+                logits = logits_for(model, x, pos, offsets)
                 if timer:
                     timer.mark("forward")
                 loss = ce(logits, y) / accum
@@ -293,7 +297,7 @@ def _phase(  # noqa: PLR0913, PLR0914, PLR0917
     torch.cuda.reset_peak_memory_stats()
     timer = _Timer()
     for i in range(6):
-        stats.append(_step(model, opt, reader, ce, i, accum, slots, timer if i == 5 else None))
+        stats.append(train_step(model, opt, reader, ce, i, accum, slots, timer if i == 5 else None))
     warm = _sync()
     if dist.get_rank() == 0:
         print(phase, "warm", warm - loaded, stats[-1], flush=True)  # noqa: T201
@@ -301,7 +305,7 @@ def _phase(  # noqa: PLR0913, PLR0914, PLR0917
     for j in range(3):
         t = _sync()
         for i in range(6 + j * steps, 6 + (j + 1) * steps):
-            stats.append(_step(model, opt, reader, ce, i, accum, slots))
+            stats.append(train_step(model, opt, reader, ce, i, accum, slots))
         windows.append(_sync() - t)
     summary = torch.stack(stats)
     _ = dist.all_reduce(summary)
@@ -312,10 +316,10 @@ def _phase(  # noqa: PLR0913, PLR0914, PLR0917
         pos, offsets = packed_positions(x, slots)
         tokens, pos, offsets = x.cuda(), pos.cuda(), offsets.cuda()
         for _ in range(2):
-            _ = ce(_logits(model.get_submodule("module"), tokens, pos, offsets), tokens)
+            _ = ce(logits_for(model.get_submodule("module"), tokens, pos, offsets), tokens)
         t = _sync()
         for _ in range(8):
-            _ = ce(_logits(model.get_submodule("module"), tokens, pos, offsets), tokens)
+            _ = ce(logits_for(model.get_submodule("module"), tokens, pos, offsets), tokens)
         eval_s = (_sync() - t) / 8
     result: dict[str, object] = {
         "offset_slots": slots,
@@ -342,7 +346,7 @@ def _phase(  # noqa: PLR0913, PLR0914, PLR0917
     return result
 
 
-def _check_attention() -> None:
+def check_attention() -> None:
     """Qualify the packing adapter and its gradient against explicit causal masks."""
     for length in (512, 2048):
         x = torch.ones((2, length), dtype=torch.long)
@@ -382,11 +386,11 @@ def _run() -> None:
         gpu = torch.cuda.get_device_name()
         if world not in {4, 8} or "H100" not in gpu:
             raise ValueError((world, gpu))
-        _check_attention()
-        model = _model().cuda()
+        check_attention()
+        model = build_model().cuda()
         for layer in model.get_submodule("model.layers").children():
             layer.compile(dynamic=False, fullgraph=True)  # pyright: ignore[reportUnknownMemberType]
-        ce = torch.compile(_ce, dynamic=False, fullgraph=True)
+        ce = torch.compile(train_ce, dynamic=False, fullgraph=True)
         ddp = DistributedDataParallel(model, device_ids=[rank], gradient_as_bucket_view=True, bucket_cap_mb=64)
         opt = torch.optim.AdamW(ddp.parameters(), lr=0.0001, betas=(0.9, 0.95), fused=True)
         results = [_phase(ddp, opt, ce, name, length, 16) for name, length, _ in PHASES]

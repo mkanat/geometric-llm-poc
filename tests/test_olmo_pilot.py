@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,6 +18,7 @@ from tools.modal_olmo_pilot import (
     pilot_batch,
     project,
 )
+from tools.modal_olmo_train import metrics, validate_history
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -88,3 +90,27 @@ def test_project_uses_wall_time() -> None:
     phases[1]["manifest"] = RELEASES["main"][1]
     with pytest.raises(ValueError, match="phase"):
         _ = project(phases, 4, 32768)
+
+
+def test_matched_checkpoint_replay() -> None:
+    result = metrics(math.log(2) * 523769, 523769, 2407955)
+    assert result["bpb"] == pytest.approx(523769 / 2407955)
+    assert result["nll"] == pytest.approx(math.log(2))
+    assert result["ppl"] == pytest.approx(2)
+    with pytest.raises(ValueError, match="Invalid dev"):
+        _ = metrics(1, 523768, 2407955)
+    history: list[dict[str, object]] = []
+    previous = 0
+    for step in (1, 100, 250, 500, 750, *range(1000, 48001, 250)):
+        entry: dict[str, object] = {"step": step, "interval": step - previous, "tokens": step * 131072, "peak": 0.0006}
+        if step in {1, 750} or step % 500 == 0:
+            entry.update(result)
+        history.append(entry)
+        previous = step
+        if step == 750 or step % 4000 == 0:
+            validate_history(history, step)
+    history[-1]["ppl"] = 0
+    with pytest.raises(ValueError, match="Inconsistent"):
+        validate_history(history, 48000)
+    with pytest.raises(ValueError, match="cadence"):
+        validate_history(history[1:], 48000)

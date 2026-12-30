@@ -150,6 +150,22 @@ py_library(
 )
 
 py_library(
+    name = "modal_olmo_train",
+    srcs = ["modal_olmo_train.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":modal_olmo_pilot",
+        ":olmo_observe",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:train_lm",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_posttrain",
     srcs = ["modal_posttrain.py"],
     visibility = ["//tests:__pkg__"],
@@ -195,6 +211,16 @@ py_library(
         "//src/aro/train:scaling_runner",
         "//src/aro/train:sota_717m",
         "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "olmo_observe",
+    srcs = ["olmo_observe.py"],
+    deps = [
+        ":modal_olmo_pilot",
+        "//src/aro:nn_utils",
         "@pypi//torch",
     ],
 )
@@ -279,9 +305,11 @@ pyright_test(
         ":modal_cd2_sft",
         ":modal_context_eval",
         ":modal_olmo_pilot",
+        ":modal_olmo_train",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
         ":modal_train_sota",
+        ":olmo_observe",
         ":recover_sft",
         ":replay_sft_preview",
         ":review_sft",

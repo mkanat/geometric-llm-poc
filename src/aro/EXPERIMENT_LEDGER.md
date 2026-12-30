@@ -964,3 +964,17 @@ To repeat the bounded measurements on Modal, use fresh output filenames.
 PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_pilot --world 4 --micro 32768 --output four.json
 PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_pilot --world 8 --micro 16384 --output eight.json
 ```
+
+## OLMo 3 at ARO 717M main checkpoints (2026-12-29)
+
+The [bounded trainer](../../tools/modal_olmo_train.py) uses the pilot architecture and B01 main batches. [Scanned](https://modal.com/apps/avatraxiom/main/ap-I2crSCOyC3mPB7FFnvpCEl) all 24 input shards, verifying SHA-256 and vocabulary range. For each batch slice, count row starts, EODs, and tokens immediately after EODs once each. Across 192,000 microbatches the maximum was 220. Use a 224-entry table for the continuation. The initial sweep used 512 slots. Both preserve every document boundary. Four H100s each process 64 rows of length 512 per step. The first 48,000 steps consume 6,291,456,000 positions. Stop at the shared branch point with no cooldown.
+
+[Learning-rate selection](https://modal.com/apps/avatraxiom/main/ap-2MTSQVNbymEym0IQmKxA5O) used the same initial weights (seed 717), exact same first 750 updates and fresh optimizer state per candidate. Fused AdamW with betas 0.9 and 0.95, clip 1, weight decay 0.1 for non-embedding matrices and zero for tied embeddings and norms. Linear warmup through step 500 then constant. BF16 autocast under FP32 master weights. Minimize dev NLL at step 750, choosing 0.0012. No clipping in steps 501–750 for any candidate.
+
+| Peak LR | BPB | PPL | NLL |
+| ---: | ---: | ---: | ---: |
+| 0.0003 | 1.39686 | 85.738 | 4.45130 |
+| 0.0006 | 1.32287 | 67.730 | 4.21552 |
+| 0.0012 | 1.30211 | 63.394 | 4.14937 |
+
+The selected step 750 checkpoint reproduced the scores exactly after reload. Its SHA-256 is `0f0742dcf880c74471683d3a42354780e681bf1f26ddf55e2a743434ac8bedcc`. Use `PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_train --goal 48000` to continue the same run from its last committed receipt. Checkpoints include optimizer state and live under `aro-runs:/olmo3_718m_b01_main_48k_v1/`. Evaluation uses 1,024 contiguous rows of 512 shifted target tokens, full FP32 SDPA with an explicit causal document mask and a checked CUDA graph, FP64 accumulation and identical byte accounting to CD2. Excluding EOD and zero-byte targets leaves 523,769 predictions covering 2,407,955 bytes. BPB, PPL and NLL summarize the same losses. This is a development comparison, with LR selected on the development panel.

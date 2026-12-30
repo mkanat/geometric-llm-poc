@@ -869,3 +869,54 @@ The expected digest is `cec8d11787809fae67a49b2611821e32d033fa21fdcbfedd85176425
 - Book 3 at the native reference has 7,743 context bytes and a 200-byte target with SHA-256 `892d89e8ea388ba8f7229471c5a7d2c812344c891ee874e2a536949a49a3b146`. The three systems in manifest order had 2,048 / 2,046 / 2,099 input positions and 60 / 58 / 60 labels. FP32 target NLL sums were 192.291918 / 158.215770 / 167.865945. These are single-example replay checks. No model ranking or inference about architectural quality.
 - The longest matched prefix on book 3 spans 132,011 bytes. The Qwen3 and Qwen3.5 CPU checks produced finite normalized distributions on 32,591 and 33,307 input positions respectively. The context before the first target accounts for 32,534 and 33,248 tokens. Both loaded without missing, extra or mismatched weights. The SHA-256 digests of the safetensors files are `cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba` and `c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c`.
 - Separately tested ARO with one intact B01 development document. Read `eval/dev.bin` (SHA-256 `d636bf1e2429250497aff9c368563ead23929ecd770682fd9eccd1a6574768d1`) as little-endian uint16 and split at EOD 0. Keep the longest span (34,661 tokens). Fix its final 32 targets. For each L in 2,048, 4,096, 8,192, 16,384 and 32,768 use `StaticInferenceSession.forward_tail_log_probs` on `ids[:, -L-32:-1]` with `n_tail=32`. All distributions were finite, with maximum absolute log normalizer below 0.000004 on FP64 readback. Mean total variation across the 32 predictions was 0.00387 between 16K and 32K. The 32K probe took 1,519 s on 12 CPU threads and peak process RSS reached 11.1 GiB. These checks demonstrate execution and sensitivity on one document. They do not establish gains from long context, GPU throughput or long-form generation quality. No paid runs.
+
+## Matched 717M pretrain comparison on PG-19 (2026-12-29)
+
+Used the 29 books eligible at every length, one fixed continuation per book. All 783 scores cover the same 5,709 unique target bytes. Lower bits per byte (BPB) means better prediction. The length labels refer to ARO input budgets. Each model sees the same text with its own tokenizer.
+
+| ARO positions (nominal) | ARO 717M CD2 | Qwen3 0.6B Base | Qwen3.5 0.8B Base |
+| ---: | ---: | ---: | ---: |
+| 128 | 1.25039 | 1.15311 | 1.16805 |
+| 256 | 1.22876 | 1.12907 | 1.14486 |
+| 512 | 1.19165 | 1.09899 | 1.10893 |
+| 1,024 | 1.16651 | 1.07270 | 1.08136 |
+| 2,048 | 1.16038 | 1.06258 | 1.07118 |
+| 4,096 | 1.17461 | 1.05424 | 1.06208 |
+| 8,192 | 1.18564 | 1.04590 | 1.05302 |
+| 16,384 | 1.18695 | 1.04116 | 1.04699 |
+| 32,768 | 1.18793 | 1.03608 | 1.04234 |
+
+All three checkpoints gained similarly from 128 to 2,048 positions (0.0900, 0.0905 and 0.0969 BPB respectively). ARO had higher loss at every length. From 2K to 32K ARO worsened on 26 books and improved on three. Each Qwen improved on 25 books. Positive gains mean lower loss. Paired 95% percentile intervals from 50,000 whole-book bootstrap samples (seed 42) give
+
+| Checkpoint | Gain from 2K to 32K | 95% interval |
+| --- | ---: | ---: |
+| ARO CD2 | −0.0276 | [−0.0391, −0.0173] |
+| Qwen3 | +0.0265 | [+0.0152, +0.0397] |
+| Qwen3.5 | +0.0288 | [+0.0156, +0.0438] |
+
+The loss gap widened by 0.0541 [0.0366, 0.0750] and 0.0564 [0.0379, 0.0783] BPB respectively. Removing any single book preserved both directions. This is evidence about these checkpoints on this panel. CD2 extrapolates to 16 times its trained length while the Qwen checkpoints stay inside their configured limits. Training budgets, data and potential overlap also differ. A controlled follow-up would match training length, tokens and corpus between ARO and a Transformer before comparing extrapolation.
+
+### Replay
+
+The [loss archive](../../configs/context_cd2_pg19.json) stores summed target NLL in nats per book, in model, length and book order, plus byte counts and input and weight digests. Recompute the table and paired intervals locally without a GPU or remote calls.
+
+```bash
+PYTHONPATH=src:. .venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+from tools.modal_context_eval import paired_bpb
+
+scores = json.loads(Path("configs/context_cd2_pg19.json").read_bytes())
+print(json.dumps(paired_bpb(scores), indent=2))
+PY
+```
+
+To remeasure on Modal, run `PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_context_eval --root tmp/pg19-new`. A fresh directory scores all models. Reusing a directory validates receipts and runs missing lengths with a 2K reference check. The [runner](../../tools/modal_context_eval.py) uses read-only volumes. CD2 comes from `aro-runs:/aro717_v5_c8_cd2_21b_ext/step_160000.pt`. The Qwen weight directories and `windows/{pinned.json,*.z}` live under `aro-data:/eval_cache/context_cd2_v1/`. To regenerate the windows, place the panel above as `pinned.json` alongside `books.json` and the two Qwen tokenizers in their model-named subdirectories, then call `prepare(root, aro_tokenizer_path)` with Path arguments. All three decompressed token arrays must match their pinned digests.
+
+### Numerical checks and recovery
+
+Used NVIDIA H100 80GB, PyTorch 2.16.0+cu132, FP32, batch one, causal right padding and no KV cache. Verified normalized distributions and exact eager versus graph replay on the first book of each bucket. The 2K GPU reference sums were 192.290034, 158.216618 and 167.868557 nats, within 0.003 nats of the CPU anchors above.
+
+- ARO saved through 16K in [A1](https://modal.com/apps/avatraxiom/main/ap-BShGFzOtMHvANTOqvQt5yS). At 32K, CUDA graph capture ran out of memory with full, segmented ([A2](https://modal.com/apps/avatraxiom/main/ap-B844843g4QHJ3wmWilBsjU)) and single-layer ([A3](https://modal.com/apps/avatraxiom/main/ap-zIST26o7yqEm3Ed3roYnDC)) capture. [A4](https://modal.com/apps/avatraxiom/main/ap-4QS85NDBWgczSiH3pRloiA) reused one layer graph across all books with 128-query tiles, retaining the full prefix. Its first book matched eager log probabilities across the vocabulary.
+- [Q1](https://modal.com/apps/avatraxiom/main/ap-wTJ6H7gtXrKdPZgLrp6niO) saved all nine Qwen3 receipts. Qwen3.5 failed replay there and again with deterministic algorithms in [Q2](https://modal.com/apps/avatraxiom/main/ap-ygnxzcYwmVhtXjJiWqjBeD) (maximum discrepancy 0.0000248). Explicit single-sequence attention and positions in [Q3](https://modal.com/apps/avatraxiom/main/ap-IrQfILmDzuBQdYD90k0vw2) passed, avoiding automatic mask selection during capture.
+- Modal reported $1.90 across all seven apps including failed attempts. Confirmed zero active containers after completion.

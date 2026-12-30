@@ -19,7 +19,8 @@ from aro.data.benchmark_registry import BENCHMARK_SPECS_BY_TASK, stable_json_sha
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
-from tools.build_context_panel import checked_span
+from tools.build_context_panel import LEVELS, checked_span
+from tools.modal_context_eval import NAMES, paired_bpb
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -48,6 +49,20 @@ def _byte_level() -> Tokenizer:
     tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     return tok
+
+
+def test_context_scores_use_paired_books_and_total_bytes() -> None:
+    """Unequal sizes distinguish a ratio of sums from an unweighted mean."""
+    baseline = [math.log(2) * 2, math.log(2) * 3]
+    curve = [baseline for _ in LEVELS]
+    curve[-1] = [math.log(2), math.log(2) * 3]
+    scores = dict.fromkeys(NAMES, curve)
+    result = paired_bpb({"target_bytes": [1, 3], "nll": scores})
+    assert result["gain_2k_to_32k"] == pytest.approx([0.25] * 3)
+    assert result["difference_ci95"] == [[0, 0], [0, 0]]
+    assert result["books_improved"] == [1, 1, 1]
+    with pytest.raises(ValueError, match="dimensions"):
+        _ = paired_bpb({"target_bytes": [1], "nll": scores})
 
 
 def test_matched_context_boundaries() -> None:

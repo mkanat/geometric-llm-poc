@@ -119,6 +119,23 @@ py_library(
 )
 
 py_library(
+    name = "modal_context_eval",
+    srcs = ["modal_context_eval.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":build_context_panel",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:public_eval",
+        "@pypi//modal",
+        "@pypi//numpy",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_posttrain",
     srcs = ["modal_posttrain.py"],
     visibility = ["//tests:__pkg__"],
@@ -246,6 +263,7 @@ pyright_test(
         ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_cd2_sft",
+        ":modal_context_eval",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
         ":modal_train_sota",

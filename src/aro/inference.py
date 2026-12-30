@@ -485,6 +485,10 @@ class StaticInferenceSession:
         x, s = self._run_backbone_full(
             token_ids, None if self.eod_token_id is None else starts
         )
+        return self.tail_points_from_states(x, s, starts, n_tail=n_tail)
+
+    def tail_points_from_states(self, x: Tensor, s: Tensor, starts: Tensor, *, n_tail: int) -> Tensor:
+        """Apply the identical causal readout to states computed in layer-major order."""
         x_centered = document_center(x, starts)
         return self.model.readout_centered(
             x_centered[:, -n_tail:],

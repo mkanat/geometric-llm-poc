@@ -116,6 +116,7 @@ py_library(
     visibility = [
         "//src/aro:__subpackages__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":_triton_ops",

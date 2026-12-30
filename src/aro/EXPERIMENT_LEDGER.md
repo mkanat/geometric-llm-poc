@@ -984,3 +984,32 @@ The selected step 750 checkpoint reproduced the scores exactly after reload. Its
 Preserve step 48,000. Run `PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_train --goal 53400` for the separate `aro-runs:/olmo3_718m_b01_7b_ext_v1/` branch. The reference is ARO's `aro717_v5_c8_7b_ext_segment_result_step_053400.json`. Use B01's own extension with cursor zero, retaining the optimizer and global step. CD2's later extension belongs to the 21B run. The [shard audit](https://modal.com/apps/avatraxiom/main/ap-1Xgo2si0mZmE3eneyRb1rG) verified SHA-256 and vocabulary range on all three required shards, with at most 98 segments per microbatch. The [reader check](https://modal.com/apps/avatraxiom/main/ap-0aJYLOkdYW9vrT8TyeOFUb) exercised shard boundaries and both ends of the range and confirmed identical flattened inputs, targets and byte weights across evaluation lengths.
 
 Use 64 rows of 2,048 tokens globally and 5,400 steps of linear decay to 10% of each model's peak LR. This adds 707,788,800 positions for a total of 6,999,244,800. ARO reports 6,999,232,092 distinct tokens. Score both lengths for OLMo at both endpoints, comparing against ARO at 512 for the main branch and 2,048 after cooldown. Keep diagnostic probes fixed at 512.
+
+### OLMo 3 vs ARO 717M at matched exposure (2026-12-30)
+
+[Main training](https://modal.com/apps/avatraxiom/main/ap-8s0rM0wPLonrPtZizgEYXz) lost the Modal connection near 29,000. [Recovery](https://modal.com/apps/avatraxiom/main/ap-k1nfvKPMWXkvgHiWN6wJyV) restored the last committed step 28,000 with identical dev loss sum. [Cooldown](https://modal.com/apps/avatraxiom/main/ap-NTI2lwqgw2BTbFYPK19rA7) reproduced step 48,000 exactly. The matched ARO 7B receipt contains both phases. The last column is 100 × (1 − OLMo BPB / ARO BPB). Context is 512 through step 48,000 and 2,048 thereafter.
+
+| Step | OLMo BPB | PPL | NLL | ARO BPB | PPL | NLL | OLMo BPB reduction |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,000 | 1.08909 | 32.154 | 3.47053 | 1.09894 | 33.180 | 3.50194 | 0.90% |
+| 8,000 | 1.03543 | 27.100 | 3.29954 | 1.06617 | 29.890 | 3.39752 | 2.88% |
+| 12,000 | 1.00748 | 24.791 | 3.21049 | 1.04819 | 28.225 | 3.34021 | 3.88% |
+| 16,000 | 0.99687 | 23.967 | 3.17669 | 1.04390 | 27.842 | 3.32653 | 4.50% |
+| 20,000 | 0.98972 | 23.427 | 3.15388 | 1.04014 | 27.510 | 3.31457 | 4.85% |
+| 24,000 | 0.97992 | 22.706 | 3.12264 | 1.03318 | 26.907 | 3.29239 | 5.16% |
+| 28,000 | 0.97283 | 22.199 | 3.10006 | 1.02828 | 26.490 | 3.27676 | 5.39% |
+| 32,000 | 0.97114 | 22.080 | 3.09468 | 1.02902 | 26.552 | 3.27912 | 5.62% |
+| 36,000 | 0.96532 | 21.674 | 3.07612 | 1.02432 | 26.158 | 3.26414 | 5.76% |
+| 40,000 | 0.96309 | 21.521 | 3.06903 | 1.02365 | 26.102 | 3.26201 | 5.92% |
+| 44,000 | 0.96134 | 21.401 | 3.06344 | 1.02288 | 26.038 | 3.25955 | 6.02% |
+| 48,000 | 0.96220 | 21.460 | 3.06619 | 1.02628 | 26.322 | 3.27039 | 6.24% |
+| 52,000 | 0.88361 | 16.706 | 2.81575 | 0.93459 | 19.652 | 2.97819 | 5.45% |
+| 53,400 | 0.86502 | 15.745 | 2.75650 | 0.90395 | 17.824 | 2.88056 | 4.31% |
+
+At fixed 512 context OLMo improved from 0.96220 to 0.90156 BPB across the extension. At fixed 2,048 context the same endpoints scored 1.42281 and 0.86502. The 512-trained model initially struggled beyond position 512. An [independent CPU check](https://modal.com/apps/avatraxiom/main/ap-y3gZGGW17OIaUT41yDJAnF) used upstream SDPA on the first eight complete 2,048-token dev rows without EOD or excluded targets. Mean NLL by successive 512-token quarters was 3.79, 6.15, 7.44, 7.55 with full context and 3.79, 3.64, 3.80, 3.77 with resets. Explicit causal masking reproduced default logits on the first row. After 500 extension steps, full-panel 2,048 BPB had recovered to 0.93265.
+
+ARO gained 0.12233 BPB during the phase change and OLMo gained 0.09719, narrowing the absolute gap from 0.06408 to 0.03893. These are single-run development results for two training recipes. The phase change bundles LR decay, new data and longer sequences. Model-specific rates, optimizer choices and tuning histories limit architectural conclusions. ARO's 21B CD2 result of 0.85279 has different exposure.
+
+The OLMo model plus optimizer checkpoint SHA-256 values are `b5662e562848053c802bf50cdc926e8af8f97bcadf4ebefc80cbe19ee4805d5b` for `step_048000.pt` and `60fe82bf7bb71f7d77c93ea76d2419e1491d5cc1149532e8380928c042773c4a` for `step_053400.pt`. Their sibling JSON receipts contain the complete history.
+
+Modal reported $108.54 across these eight apps, including $92.34 for main training and recovery, $11.20 for cooldown, $4.97 for LR selection and $0.03 for CPU checks. This excludes earlier throughput pilots and ongoing storage. No active containers remained.

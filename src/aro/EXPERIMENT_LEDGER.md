@@ -920,3 +920,47 @@ Used NVIDIA H100 80GB, PyTorch 2.16.0+cu132, FP32, batch one, causal right paddi
 - ARO saved through 16K in [A1](https://modal.com/apps/avatraxiom/main/ap-BShGFzOtMHvANTOqvQt5yS). At 32K, CUDA graph capture ran out of memory with full, segmented ([A2](https://modal.com/apps/avatraxiom/main/ap-B844843g4QHJ3wmWilBsjU)) and single-layer ([A3](https://modal.com/apps/avatraxiom/main/ap-zIST26o7yqEm3Ed3roYnDC)) capture. [A4](https://modal.com/apps/avatraxiom/main/ap-4QS85NDBWgczSiH3pRloiA) reused one layer graph across all books with 128-query tiles, retaining the full prefix. Its first book matched eager log probabilities across the vocabulary.
 - [Q1](https://modal.com/apps/avatraxiom/main/ap-wTJ6H7gtXrKdPZgLrp6niO) saved all nine Qwen3 receipts. Qwen3.5 failed replay there and again with deterministic algorithms in [Q2](https://modal.com/apps/avatraxiom/main/ap-ygnxzcYwmVhtXjJiWqjBeD) (maximum discrepancy 0.0000248). Explicit single-sequence attention and positions in [Q3](https://modal.com/apps/avatraxiom/main/ap-IrQfILmDzuBQdYD90k0vw2) passed, avoiding automatic mask selection during capture.
 - Modal reported $1.90 across all seven apps including failed attempts. Confirmed zero active containers after completion.
+
+## OLMo 3 matched pretraining cost pilot (2026-12-29)
+
+**Scope.** Speed and cost only. Upstream Hugging Face Transformers 5.27.1 `Olmo3ForCausalLM`, 27 full-attention layers, width 1,280, 10 query and KV heads, SwiGLU width 4,608 and tied 49,152-token vocabulary. This gives 717,758,720 total and 654,844,160 body parameters vs 717,923,913 and 667,592,265 for CD2. The full 2,048-token window is available to every layer. No sliding-window restriction. The pilot used FP32 weights, BF16 autocast, compiled decoder layers and cross-entropy, PyTorch variable-length causal attention via the HF attention interface, NCCL DDP and fused AdamW at a fixed 0.0001 LR. The optimizer and LR measure cost only. A full quality comparison still needs Transformer LR selection, the warmup and cooldown schedule and durable resume.
+
+**Exposure.** Main uses 144,000 updates of 131,072 tokens from `b01/main` at 512. The last 16,000 updates use `cd2_01/extension` at 2,048. The CD2 manifest root matches the ARO checkpoint and binds the B01 parent and main blocks. Its 30,462,376 replay positions explain the difference between 20,971,520,000 total and 20,941,057,624 distinct tokens. The [pilot](../../tools/modal_olmo_pilot.py) pins both roots and block-list digests, checks the accessed shard digests, uses the ARO strided reader and isolates EOD and document starts. The attention adapter checks outputs and Q/K/V gradients against an explicit mask at both lengths. Each pilot used six warmup and 48 timed updates per phase, beginning at that phase's first block. No weights retained.
+
+| GPUs | Tokens per GPU | 512 tok/s | 2,048 tok/s | Train hours | Train USD | Total hours | Total USD |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 32,768 | 368,043 | 349,147 | 15.91 | 290.30 | 16.87 | 307.81 |
+| 8 | 16,384 | 685,524 | 648,973 | 8.55 | 311.78 | 9.51 | 347.09 |
+
+Prefer [four H100s](https://modal.com/apps/avatraxiom/main/ap-qcAqEFvxIslMfFEp1UWifo) for lower cost. [Eight H100s](https://modal.com/apps/avatraxiom/main/ap-FJUP3OTE2bvPxrmK05oJOP) delivered 1.86× throughput. Both runs used identical first input digests per phase, the same global batch and matched initial mean NLL within 0.000001. Timings include data reads from the opened shard, ranks synchronizing, clipping and optimizer steps. The final warmup step on four GPUs at 512 took 0.28 ms for input, 102.61 ms forward, 1.11 ms loss, 233.61 ms backward including synchronization, 3.04 ms clipping and 7.02 ms optimizer. This is one short run per topology, with no claim of maximum hardware utilization.
+
+At [Modal list prices](https://modal.com/pricing) the hourly cost per H100 plus three cores and 16 GiB host RAM is $4.56. Total estimates assume a 524,288-token distributed forward timing proxy every 500 updates, one initial shard read and one synchronous save per 2,000 updates, plus one minute of startup per three hours. Each 8.61 GB local save took about 4.9 s. **Remote transfer was unmeasured.** At 30 s extra per upload, use the totals above. Varying upload time from 10 to 60 s yields $300–320 with four and $331–371 with eight. These scenarios exclude LR selection, failures, storage and final independent evaluation. Modal billed $4.36 for the six pilot and profiling workers together. Confirmed no active containers.
+
+### Profiling and discarded measurements
+
+The initial tests used the correct B01 main phase but the original B01 extension. Their 2K data are excluded from the CD2 forecast. Main throughput went from 342,558 tokens/s on [4 × 16,384 with two accumulation passes](https://modal.com/apps/avatraxiom/main/ap-VIIOjXcBN7zWLRv1oturO1) to 362,425 on [4 × 32,768](https://modal.com/apps/avatraxiom/main/ap-v8VLlsaCmCszokmP0pP7P8). Each used three 16-step timing windows. Stopped the [queued eight-GPU version](https://modal.com/apps/avatraxiom/main/ap-5mBR4HOmucq9B29OqaasWA) before allocation.
+
+A [four-H100 diagnostic](https://modal.com/apps/avatraxiom/main/ap-CroLlki3p5fEUcVNe9NIpS) recorded a rank-zero PyTorch Profiler trace at both lengths, with 16,384 tokens per GPU per forward pass. GPU activity occupied 366.9 of 386.5 ms at 512 and 435.2 of 446.9 ms at 2K. NCCL alone occupied 2.22 and 2.10 ms after excluding overlaps. One cuDNN ragged backward dot-product kernel grew from 11.3 to 43.5 ms. CUDA graph replay gained only 0.8% and 1.8% over compiled execution in this short trial. Keep the simpler compiled path. A [smaller document offset table](https://modal.com/apps/avatraxiom/main/ap-KCM4rwoqmD3307KWAzXuGq) changed shape during training, with one slow 8.43 s window vs 5.63 and 5.67 s. The corrected pilot sizes its table before compilation. For a sustained run, compute the worst-case capacity for each length ahead of time across all shards.
+
+### Reproduction
+
+Recalculate from the [small receipts](../../configs/olmo_cd2_pilot.json) offline.
+
+```bash
+PYTHONPATH=src:. .venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+from tools.modal_olmo_pilot import forecast
+
+for receipt in json.loads(Path("configs/olmo_cd2_pilot.json").read_bytes()):
+    for upload in (10, 30, 60):
+        print(receipt["world"], upload, forecast(receipt, upload))
+PY
+```
+
+To repeat the bounded measurements on Modal, use fresh output filenames.
+
+```bash
+PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_pilot --world 4 --micro 32768 --output four.json
+PYTHONPATH=src:. .venv/bin/modal run -m tools.modal_olmo_pilot --world 8 --micro 16384 --output eight.json
+```

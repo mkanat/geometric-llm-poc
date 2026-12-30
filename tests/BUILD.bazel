@@ -285,6 +285,18 @@ py_test(
 )
 
 py_test(
+    name = "test_olmo_pilot",
+    size = "small",
+    srcs = ["test_olmo_pilot.py"],
+    deps = [
+        "//src/aro/train:train_lm",
+        "//tools:modal_olmo_pilot",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_packed_eod",
     size = "small",
     srcs = ["test_packed_eod.py"],
@@ -1168,6 +1180,7 @@ pyright_test(
         ":test_modal_cd2_sft",
         ":test_modal_train",
         ":test_observer_index",
+        ":test_olmo_pilot",
         ":test_packed_eod",
         ":test_phase3_core",
         ":test_posttrain_admission",

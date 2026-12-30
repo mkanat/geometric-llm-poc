@@ -136,6 +136,20 @@ py_library(
 )
 
 py_library(
+    name = "modal_olmo_pilot",
+    srcs = ["modal_olmo_pilot.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:train_lm",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_posttrain",
     srcs = ["modal_posttrain.py"],
     visibility = ["//tests:__pkg__"],
@@ -264,6 +278,7 @@ pyright_test(
         ":modal_build_posttrain",
         ":modal_cd2_sft",
         ":modal_context_eval",
+        ":modal_olmo_pilot",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
         ":modal_train_sota",

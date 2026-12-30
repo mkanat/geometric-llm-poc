@@ -1,0 +1,150 @@
+[
+  {
+    "params": 717758720,
+    "micro": 32768,
+    "world": 4,
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "torch": "2.16.0+cu132",
+    "phases": [
+      {
+        "offset_slots": 288,
+        "manifest": "8b8671d7fd5beb4611ca4384c1e6a2f34e0884fc59525ddc8f58bbc04d9d38ac",
+        "blocks": "0617eac603cbfb238e887d19dae838b2ed564051bb47fef3b69cd0f68a67295a",
+        "rank0_warm_step_ms": {
+          "input": 0.28009599447250366,
+          "forward": 102.60873413085938,
+          "cross_entropy": 1.1124160289764404,
+          "backward_and_sync": 233.6135711669922,
+          "clip": 3.0382399559020996,
+          "optimizer": 7.021984100341797
+        },
+        "phase": "main",
+        "length": 512,
+        "first_x": "8f87dd1512a104e5825cf7ca1149fc6e223aafead30c2855a190648a12fd3679",
+        "block": "2516f0b42e987c1d0631c71b3c9d8eecc85c4aaaaecf134fca9ad24e698ccfdc",
+        "load_s": 2.0230169179999997,
+        "warm_s": 20.349094178999998,
+        "window_s": [
+          5.651347117,
+          5.708192789999998,
+          5.7347950879999985
+        ],
+        "steps_per_window": 16,
+        "tok_s": 368043.33142179664,
+        "eval_micro_s": 0.10934234149999966,
+        "peak_gib": 62.6248197555542,
+        "first_loss": 11.0554780960083,
+        "last_loss": 7.303995609283447,
+        "max_norm": 5.203428745269775
+      },
+      {
+        "offset_slots": 96,
+        "manifest": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+        "blocks": "a8f7e61e0ceacdb210ecace1250a2f048945c922a5911095210f7321c6d5d4e3",
+        "rank0_warm_step_ms": {
+          "input": 0.28415998816490173,
+          "forward": 110.1956787109375,
+          "cross_entropy": 1.2311040163040161,
+          "backward_and_sync": 267.52496337890625,
+          "clip": 3.035968065261841,
+          "optimizer": 7.032063961029053
+        },
+        "phase": "extension",
+        "length": 2048,
+        "first_x": "26f3539cd7a1afb6724a453fd5db3a666d6d27c9b0554559f05783823a66a474",
+        "block": "a1351d8420025cb27e4e81bdd1d6b45e2ca65cd197e46204b7e7285e7b898f71",
+        "load_s": 2.0729029170000075,
+        "warm_s": 6.992889204999997,
+        "window_s": [
+          5.992470089999998,
+          6.008920310000008,
+          6.018089926999991
+        ],
+        "steps_per_window": 16,
+        "tok_s": 349147.47183763224,
+        "eval_micro_s": 0.11083520737500052,
+        "peak_gib": 62.62481880187988,
+        "first_loss": 7.396284103393555,
+        "last_loss": 6.938954830169678,
+        "max_norm": 1.4187476634979248
+      }
+    ],
+    "checkpoint_bytes": 8613463487,
+    "local_save_s": 4.859521341999994,
+    "worker_s": 113.28992881900001
+  },
+  {
+    "params": 717758720,
+    "micro": 16384,
+    "world": 8,
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "torch": "2.16.0+cu132",
+    "phases": [
+      {
+        "offset_slots": 160,
+        "manifest": "8b8671d7fd5beb4611ca4384c1e6a2f34e0884fc59525ddc8f58bbc04d9d38ac",
+        "blocks": "0617eac603cbfb238e887d19dae838b2ed564051bb47fef3b69cd0f68a67295a",
+        "rank0_warm_step_ms": {
+          "input": 0.20364800095558167,
+          "forward": 53.899742126464844,
+          "cross_entropy": 0.5645440220832825,
+          "backward_and_sync": 131.61141967773438,
+          "clip": 3.041856050491333,
+          "optimizer": 7.030816078186035
+        },
+        "phase": "main",
+        "length": 512,
+        "first_x": "8f87dd1512a104e5825cf7ca1149fc6e223aafead30c2855a190648a12fd3679",
+        "block": "2516f0b42e987c1d0631c71b3c9d8eecc85c4aaaaecf134fca9ad24e698ccfdc",
+        "load_s": 5.535037870000004,
+        "warm_s": 16.019053606999996,
+        "window_s": [
+          3.0431966889999984,
+          3.0576508669999996,
+          3.076740794999999
+        ],
+        "steps_per_window": 16,
+        "tok_s": 685523.8826782287,
+        "eval_micro_s": 0.05402461262499969,
+        "peak_gib": 37.39893102645874,
+        "first_loss": 11.055477142333984,
+        "last_loss": 7.306405544281006,
+        "max_norm": 5.2044453620910645
+      },
+      {
+        "offset_slots": 64,
+        "manifest": "c313e31bd6e6c913ecfb23d397fb5bb9f103dbcaa7f36cd25c12a1e575986b7d",
+        "blocks": "a8f7e61e0ceacdb210ecace1250a2f048945c922a5911095210f7321c6d5d4e3",
+        "rank0_warm_step_ms": {
+          "input": 0.15593600273132324,
+          "forward": 59.43529510498047,
+          "cross_entropy": 0.6074240207672119,
+          "backward_and_sync": 137.66079711914062,
+          "clip": 3.0248000621795654,
+          "optimizer": 7.032095909118652
+        },
+        "phase": "extension",
+        "length": 2048,
+        "first_x": "26f3539cd7a1afb6724a453fd5db3a666d6d27c9b0554559f05783823a66a474",
+        "block": "a1351d8420025cb27e4e81bdd1d6b45e2ca65cd197e46204b7e7285e7b898f71",
+        "load_s": 2.1343675589999975,
+        "warm_s": 5.234379915999995,
+        "window_s": [
+          3.228113394999994,
+          3.233168624000001,
+          3.2332046949999977
+        ],
+        "steps_per_window": 16,
+        "tok_s": 648972.5743720282,
+        "eval_micro_s": 0.055784666750000156,
+        "peak_gib": 37.39893054962158,
+        "first_loss": 7.410979270935059,
+        "last_loss": 6.941870212554932,
+        "max_norm": 1.0309237241744995
+      }
+    ],
+    "checkpoint_bytes": 8613463487,
+    "local_save_s": 4.892563436000003,
+    "worker_s": 91.285944077
+  }
+]

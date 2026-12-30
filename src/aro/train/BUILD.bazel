@@ -571,6 +571,7 @@ py_library(
     imports = ["../.."],
     visibility = [
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         "//src/aro:geometry",

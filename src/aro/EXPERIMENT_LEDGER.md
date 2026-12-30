@@ -1008,7 +1008,7 @@ Use 64 rows of 2,048 tokens globally and 5,400 steps of linear decay to 10% of e
 
 At fixed 512 context OLMo improved from 0.96220 to 0.90156 BPB across the extension. At fixed 2,048 context the same endpoints scored 1.42281 and 0.86502. The 512-trained model initially struggled beyond position 512. An [independent CPU check](https://modal.com/apps/avatraxiom/main/ap-y3gZGGW17OIaUT41yDJAnF) used upstream SDPA on the first eight complete 2,048-token dev rows without EOD or excluded targets. Mean NLL by successive 512-token quarters was 3.79, 6.15, 7.44, 7.55 with full context and 3.79, 3.64, 3.80, 3.77 with resets. Explicit causal masking reproduced default logits on the first row. After 500 extension steps, full-panel 2,048 BPB had recovered to 0.93265.
 
-ARO gained 0.12233 BPB during the phase change and OLMo gained 0.09719, narrowing the absolute gap from 0.06408 to 0.03893. These are single-run development results for two training recipes. The phase change bundles LR decay, new data and longer sequences. Model-specific rates, optimizer choices and tuning histories limit architectural conclusions. ARO's 21B CD2 result of 0.85279 has different exposure.
+ARO gained 0.12233 BPB during the phase change and OLMo gained 0.09719, narrowing the absolute gap from 0.06408 to 0.03893. These are single-run development results for two training recipes. The phase change bundles LR decay, new data and longer sequences. Model-specific rates, optimizer choices and tuning histories limit architectural conclusions. ARO reached 0.85279 BPB after 21 billion training tokens. OLMo training ended at 7 billion tokens.
 
 The OLMo model plus optimizer checkpoint SHA-256 values are `b5662e562848053c802bf50cdc926e8af8f97bcadf4ebefc80cbe19ee4805d5b` for `step_048000.pt` and `60fe82bf7bb71f7d77c93ea76d2419e1491d5cc1149532e8380928c042773c4a` for `step_053400.pt`. Their sibling JSON receipts contain the complete history.
 
@@ -1018,9 +1018,9 @@ Modal reported $108.54 across these eight apps, including $92.34 for main traini
 
 ![Paired zero-shot accuracy differences and PG-19 loss curves](aro_olmo_7b.svg)
 
-**OLMo leads by 1.52 percentage points on the eight-task mean** (paired 95% interval +0.86 to +2.17). The largest differences are on ARC-Easy and HellaSwag. Both models trained on the same token stream through 53,400 updates. This compares the two selected recipes at one seed each. The ARO CD2 column is a separate comparison at three times the exposure.
+**OLMo leads by 1.52 percentage points on the eight-task mean** (paired 95% interval +0.86 to +2.17). The largest differences are on ARC-Easy and HellaSwag. Both models trained on the same token stream through 53,400 updates. This compares the two selected recipes at one seed each. The last column shows the final ARO model at three times the exposure.
 
-| Zero-shot accuracy (%) | ARO 7B tokens | OLMo 7B tokens | ARO CD2 21B tokens |
+| Zero-shot accuracy (%) | ARO 7B tokens | OLMo 7B tokens | ARO 21B tokens |
 | --- | ---: | ---: | ---: |
 | ARC-Challenge | 27.13 | 28.92 | 27.82 |
 | ARC-Easy | 47.94 | 52.19 | 51.98 |
@@ -1035,7 +1035,7 @@ Modal reported $108.54 across these eight apps, including $92.34 for main traini
 
 Used the repository's zero-shot v2 prompts and byte-normalized choice likelihood (including the delimiter), with greedy exact final-word accuracy on LAMBADA. Raw likelihood gives an OLMo lead of 1.14 points [+0.47, +1.82]. BoolQ is weak evidence here. With normalization both 7B models chose yes 3,188 times in 3,270 cases. Always answering yes scores 62.17%. The predictions agree on input and scoring exposure across 26,118 accuracy items and 58 WikiText-103 documents. The [paired results](../../configs/public_b01_7b.json) include model, dataset and prediction hashes, discordant counts and percentile intervals from 50,000 within-task paired bootstrap draws (NumPy seed 42). Intervals reflect example variation conditional on these tasks and checkpoints.
 
-| WikiText-103 prefix | ARO 7B PPL | OLMo 7B PPL |
+| WikiText-103 prefix | ARO, 7B training tokens (PPL) | OLMo, 7B training tokens (PPL) |
 | ---: | ---: | ---: |
 | 128 | 28.61 | 25.62 |
 | 256 | 23.27 | 21.22 |
@@ -1060,6 +1060,22 @@ export PYTHONPATH=src:.
 .venv/bin/python tools/compare_base_evals.py \
     results/public_evals/aro717_v5_c8_7b_cooled results/public_evals/olmo3_718m_b01_7b_cooled
 ```
+
+### Archived ARO run at 21 billion training tokens
+
+Both ARO runs started their final 16,000 updates from the same checkpoint at step 144,000 and finished at 20,971,520,000 training positions. The data mixture and learning-rate schedule changed together, so the comparison cannot isolate either effect.
+
+| ARO run | Learning rate in the last 16,000 steps | Dev BPB | Dev PPL | Dev NLL | Eight-task mean | Raw mean |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Archived | Linear decay from 0.01 to 0.001 | 0.88445 | 16.751 | 2.81843 | 52.59% | 52.60% |
+| Used for post-training | Square-root decay from 0.01 to 0.00001 | 0.85279 | 15.143 | 2.71755 | 53.96% | 53.66% |
+
+The archived model scored 27.13% on ARC-Challenge, 47.60% on ARC-Easy, 62.17% on BoolQ, 39.24% on HellaSwag, 46.65% on LAMBADA, 66.43% on PIQA, 78.60% on SciQ and 52.88% on WinoGrande. WikiText-103 perplexity was 26.92, 21.71, 18.54 and 14.68 at prefixes of 128, 256, 512 and 1,024 tokens respectively.
+
+The public evaluation command above takes the following checkpoint paths, SHA-256 digests and run IDs.
+
+- Archived — `aro717_v5_c8_7b_rewind_048000_ext/step_160000.pt`, `eb4eb9ff22602e0c862846abc7c6580cf8213a506d3bad93131ab00473165a9f`, `aro717_v5_c8_21b_cooled`.
+- Used for post-training — `aro717_v5_c8_cd2_21b_ext/step_160000.pt`, `c7e1e0e1fa39a738b2562cd28a4344b3d0af946580fab5d6875d50f0389f8200`, `aro717_v5_c8_cd2_21b_cooled`.
 
 ### Matched PG-19 comparison through 32K
 

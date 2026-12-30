@@ -1,4 +1,4 @@
-"""Run upstream OLMo 3 on the exact first 48,000 updates of the ARO B01 main phase."""
+"""Run upstream OLMo 3 on ARO's B01 main phase and optional 7B cooldown."""
 
 from __future__ import annotations
 
@@ -29,8 +29,10 @@ from aro.nn_utils import highest_precision_scope
 from aro.train import modal_train as mt
 from aro.train.train_lm import (
     StridedBlockReader,
+    WsdSchedule,
     load_block_manifest,
     load_token_tensor,
+    wsd_lr,
 )
 from tools import modal_olmo_pilot as pilot
 from tools import olmo_observe
@@ -49,23 +51,49 @@ BYTES = "28e7c0a3599ae02dd893aba02af64c5bbbd38a954a591a54a63f6666d3b0f04d"
 RATES = (0.0003, 0.0006, 0.0012)
 SLOTS = 224  # Exact 24-shard scan, max 220 document segments per 32K microbatch.
 TRIAL = 750
-GOALS = (TRIAL, 12000, 24000, 36000, 48000)
+FORK = 48000
+END = 53400
+COOLED = OUT.with_name("olmo3_718m_b01_7b_ext_v1")
+EXTENSION = ("b01", pilot.RELEASES["main"][1], "2e3b88360c1c6208715910ddd15d7fd4d08f2248247156af7016f26346823279")
+GOALS = (TRIAL, 12000, 24000, 36000, FORK, END)
+CHECKPOINTS = (TRIAL, *range(4000, END, 4000), END)
 app = modal.App("olmo3-718m-main")
 runs = modal.Volume.from_name("aro-runs", version=2)
 
 
-def _data() -> StridedBlockReader:
-    manifest = verify_corpus_manifest(DATA, phase="main", expected_tokenizer_sha256=pilot.TOKENIZER, verify_train=False)
+def _root(step: int) -> Path:
+    return COOLED if step > FORK else OUT
+
+
+def _release(step: int) -> tuple[str, str, str]:
+    return EXTENSION if step > FORK else pilot.RELEASES["main"]
+
+
+def _slots(step: int) -> int:
+    return 128 if step > FORK else SLOTS  # B01 extension scan peaked at 98.
+
+
+def schedule(peak: float) -> WsdSchedule:
+    """Retain the selected peak and match ARO's relative linear decay."""
+    return WsdSchedule(peak, peak * 0.1, 500, FORK, END - FORK)
+
+
+def _data(goal: int) -> StridedBlockReader:
+    ext = goal > FORK
+    streams, length, n = (32, 2048, 3) if ext else (128, 512, 24)
+    manifest = verify_corpus_manifest(
+        DATA, phase="extension" if ext else "main", expected_tokenizer_sha256=pilot.TOKENIZER, verify_train=False
+    )
     blocks = DATA / manifest.train.filename
-    if (manifest.train.sha256, sha256_file(blocks)) != pilot.RELEASES["main"][1:] or manifest.eod_token_id != 0:
-        raise ValueError("Wrong main stream")
+    if (manifest.train.sha256, sha256_file(blocks)) != _release(goal)[1:] or manifest.eod_token_id != 0:
+        raise ValueError("Wrong B01 stream")
     reader = StridedBlockReader(DATA, load_block_manifest(blocks))
-    if any((b.streams, b.seq_len, b.usable_updates) != (128, 512, 4000) for b in reader.manifest.blocks[:24]):
+    if any((b.streams, b.seq_len, b.usable_updates) != (streams, length, 4000) for b in reader.manifest.blocks[:n]):
         raise ValueError("Bad B01 geometry")
     return reader
 
 
-def dev_panel(data: Path) -> tuple[Tensor, Tensor, Tensor]:
+def dev_panel(data: Path, length: int = 512) -> tuple[Tensor, Tensor, Tensor]:
     """Pin the contiguous prefix and exclusion rule used by ARO exact_masked_text_bpb."""
     path, table = data / "eval/dev.bin", data / "token_byte_lengths.bin"
     if sha256_file(path) != DEV or sha256_file(table) != BYTES:
@@ -73,7 +101,7 @@ def dev_panel(data: Path) -> tuple[Tensor, Tensor, Tensor]:
     ids = load_token_tensor(path)[:524289].long()
     lut = load_token_tensor(table).long()
     lut[0] = 0
-    x, y = ids[:-1].view(-1, 512), ids[1:].view(-1, 512)
+    x, y = ids[:-1].view(-1, length), ids[1:].view(-1, length)
     lengths = lut[y]
     if (int((lengths > 0).sum()), int(lengths.sum())) != (523769, 2407955):
         raise ValueError("Dev accounting mismatch")
@@ -97,17 +125,18 @@ def metrics(total: float, count: int, size: int) -> Record:
 class _Evaluation:
     """An independent FP32 upstream SDPA model sharing the training parameter storage."""
 
-    def __init__(self, net: nn.Module) -> None:
+    def __init__(self, net: nn.Module, length: int = 512) -> None:
         self.model: nn.Module = olmo_observe.reference(net, "sdpa")
-        ids, targets, sizes = dev_panel(DATA)
+        ids, targets, sizes = dev_panel(DATA, length)
+        rows = 8192 // length
         self.frequency: Tensor = torch.bincount(ids.flatten(), minlength=49152).cuda()
         self.rows: list[tuple[Tensor, ...]] = []
-        for i in range(16 * dist.get_rank(), 1024, 64):
-            x = ids[i : i + 16]
+        for i in range(rows * dist.get_rank(), ids.size(0), rows * 4):
+            x = ids[i : i + rows]
             pos, _ = pilot.packed_positions(x, 8192)
-            starts = torch.arange(512) - pos
+            starts = torch.arange(length) - pos
             mask = (starts[:, :, None] == starts[:, None, :]).tril().unsqueeze(1)
-            self.rows.append(tuple(t.cuda() for t in (x, targets[i : i + 16], sizes[i : i + 16], pos, mask)))
+            self.rows.append(tuple(t.cuda() for t in (x, targets[i : i + rows], sizes[i : i + rows], pos, mask)))
         self.static: tuple[Tensor, ...] = tuple(t.clone() for t in self.rows[0])
         with torch.no_grad(), highest_precision_scope(), sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
             reference = self._losses()
@@ -140,7 +169,9 @@ class _Evaluation:
 def validate_history(history: list[Record], step: int) -> None:
     """Reject missing intervals, mismatched exposures and inconsistent derived metrics."""
     expected = [1, 100, 250, 500, TRIAL, *range(1000, step + 1, 250)]
-    if step not in {TRIAL, *range(4000, 48001, 4000)} or [r["step"] for r in history] != expected:
+    if step == END:
+        expected.append(END)
+    if step not in CHECKPOINTS or [r["step"] for r in history] != expected:
         raise ValueError("Invalid evaluation cadence")
     prev = 0
     for item, current in zip(history, expected, strict=True):
@@ -148,7 +179,11 @@ def validate_history(history: list[Record], step: int) -> None:
             raise ValueError("Exposure mismatch")
         if item["peak"] != history[0]["peak"] or item["peak"] not in RATES:
             raise ValueError("Unexpected change in learning rate")
-        if current in {1, TRIAL} or current % 500 == 0:
+        if current > FORK:
+            rate = wsd_lr(current - 1, schedule(float(str(item["peak"]))))
+            if item["lr"] != rate or item["extension_steps"] != current - FORK:
+                raise ValueError("Incorrect cooldown")
+        if current in {1, TRIAL, END} or current % 500 == 0:
             values = metrics(float(str(item["nll_sum"])), int(str(item["targets"])), int(str(item["bytes"])))
             if any(not math.isclose(float(str(item[k])), float(str(v)), rel_tol=1e-10) for k, v in values.items()):
                 raise ValueError("Inconsistent metrics")
@@ -159,14 +194,21 @@ def _committed() -> int:
     """Verify the parent chain before allocating training state."""
     prev = "init-717"
     last = 0
-    for step in (TRIAL, *range(4000, 48001, 4000)):
-        path = OUT / f"step_{step:06d}.json"
+    for step in CHECKPOINTS:
+        path = _root(step) / f"step_{step:06d}.json"
         if not path.exists():
             continue
         r = cast("Record", json.loads(path.read_bytes()))
         if r["step"] != step or r["parent"] != prev or path.with_suffix(".pt").stat().st_size != r["bytes"]:
             raise ValueError(f"Broken checkpoint chain at {step}")
-        if r["name"] != RUN or r["dev"] != DEV or r["byte_table"] != BYTES or r["tokenizer"] != pilot.TOKENIZER:
+        if r["manifest"] != list(_release(step)):
+            raise ValueError("Wrong B01 release")
+        if (
+            r["name"] != _root(step).name
+            or r["dev"] != DEV
+            or r["byte_table"] != BYTES
+            or r["tokenizer"] != pilot.TOKENIZER
+        ):
             raise ValueError("Wrong run or panel")
         validate_history(cast("list[Record]", r["history"]), step)
         prev, last = str(r["sha256"]), step
@@ -197,11 +239,12 @@ def _optimizer(net: nn.Module) -> torch.optim.AdamW:
 class _Trainer:
     """No dropout or stochastic reader. Cursor is two immutable reader updates per step."""
 
-    def __init__(self) -> None:
-        self.reader: StridedBlockReader = _data()
+    def __init__(self, goal: int) -> None:
+        self.reader: StridedBlockReader = _data(goal)
         pilot.check_attention()
         self.net: nn.Module = pilot.build_model().cuda()
-        self.dev: _Evaluation = _Evaluation(self.net)
+        self.short: _Evaluation = _Evaluation(self.net)
+        self.dev: _Evaluation = _Evaluation(self.net, 2048) if goal > FORK else self.short
         for layer in self.net.get_submodule("model.layers").children():
             layer.compile(dynamic=False, fullgraph=True)  # pyright: ignore[reportUnknownMemberType]
         self.ddp: DistributedDataParallel = DistributedDataParallel(
@@ -218,14 +261,16 @@ class _Trainer:
         previous = self.step
         rows: list[Tensor] = []
         before: list[Tensor] = []
-        measure = end % 4000 == 0 and dist.get_rank() == 0
+        sched = schedule(self.peak)
+        offset = FORK if end > FORK else 0
+        measure = end in CHECKPOINTS and end != TRIAL and dist.get_rank() == 0
         while self.step < end:
-            lr = self.peak * min(1.0, (self.step + 1) / 500)
+            lr = wsd_lr(self.step, sched)
             for group in self.opt.param_groups:
                 group["lr"] = lr
             if measure and self.step + 1 == end:
                 before = [p.detach().clone() for p in self.net.parameters()]
-            rows.append(pilot.train_step(self.ddp, self.opt, self.reader, self.ce, self.step, 1, SLOTS))
+            rows.append(pilot.train_step(self.ddp, self.opt, self.reader, self.ce, self.step - offset, 1, _slots(end)))
             self.step += 1
             if (self.step == 1 or self.step % 50 == 0) and not torch.isfinite(torch.stack(rows[-50:])).all():
                 raise FloatingPointError(f"Nonfinite at {self.step}")
@@ -245,17 +290,25 @@ class _Trainer:
             "clipped": int((stats[:, 1] > 1).sum()),
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
         }
-        if end == 1 or end % 500 == 0 or end == TRIAL:
+        if end > FORK:
+            record.update(lr=wsd_lr(end - 1, sched), extension_steps=end - FORK)
+        if end == END:
+            record["dev_512"] = self.short.score()
+        if end in {1, TRIAL, END} or end % 500 == 0:
             record.update(self.dev.score())
         if measure:
             t = time.monotonic()
-            diagnostics = olmo_observe.probe(self.dev.model, self.dev.rows[0], self.dev.frequency)
+            diagnostics = olmo_observe.probe(self.short.model, self.short.rows[0], self.short.frequency)
             diagnostics["sampled_step"] = end
             diagnostics["conditioning"] = olmo_observe.conditioning(
-                self.net, before, float(stats[(-1, 1)]), self.peak, end
+                self.net,
+                before,
+                float(stats[(-1, 1)]),
+                wsd_lr(end - 1, sched),
+                math.prod(1 - 0.1 * wsd_lr(i, sched) for i in range(end)),
             )
             diagnostics["elapsed_s"] = time.monotonic() - t
-            record["diagnostic_sha256"] = atomic_write_json(OUT / f"probe_{end:06d}.json", diagnostics)
+            record["diagnostic_sha256"] = atomic_write_json(_root(end) / f"probe_{end:06d}.json", diagnostics)
             record["parity_max"] = diagnostics["parity_max"]
         self.history.append(record)
         _log(record)
@@ -265,13 +318,13 @@ class _Trainer:
             tmp = path.with_suffix(".partial")
             torch.save(
                 {
-                    "name": RUN,
+                    "name": _root(self.step).name,
                     "step": self.step,
                     "peak": self.peak,
                     "history": self.history,
                     "model": self.net.state_dict(),
                     "optimizer": self.opt.state_dict(),
-                    "manifest": pilot.RELEASES["main"],
+                    "manifest": _release(self.step),
                     "tokenizer": pilot.TOKENIZER,
                     "architecture": "Olmo3ForCausalLM",
                     "params": pilot.PARAMS,
@@ -283,7 +336,8 @@ class _Trainer:
 
     def restore(self, path: Path) -> None:
         raw = cast("Record", torch.load(path, weights_only=True, map_location="cpu", mmap=True))
-        if raw["name"] != RUN or raw["manifest"] != pilot.RELEASES["main"] or raw["tokenizer"] != pilot.TOKENIZER:
+        step = int(str(raw["step"]))
+        if raw["name"] != _root(step).name or raw["manifest"] != _release(step) or raw["tokenizer"] != pilot.TOKENIZER:
             raise ValueError("Wrong checkpoint lineage")
         _ = self.net.load_state_dict(cast("dict[str, Tensor]", raw["model"]), strict=True)
         self.opt.load_state_dict(cast("Record", raw["optimizer"]))
@@ -292,13 +346,17 @@ class _Trainer:
             float(str(raw["peak"])),
             cast("list[Record]", raw["history"]),
         )
-        score = self.dev.score()
+        score = (self.short if step <= FORK else self.dev).score()
         if (
             self.step != self.history[-1]["step"]
             or abs(float(str(score["nll"])) - float(str(self.history[-1]["nll"]))) > 0.00001
         ):
             raise ValueError("Restored validation differs")
         _log({"restored": self.step, **score})
+        if step == FORK and self.dev is not self.short:
+            long_score = self.dev.score()
+            self.history[-1]["dev_2048"] = long_score
+            _log({"baseline_2048": step, **long_score})
 
 
 def _sweep(trainer: _Trainer) -> list[Record]:
@@ -326,13 +384,13 @@ def _sweep(trainer: _Trainer) -> list[Record]:
 def _persist(trainer: _Trainer, parent: str, trials: list[Record]) -> str:
     step = trainer.step
     name = f"step_{step:06d}"
-    file = OUT / f"{name}.pt"
+    file = _root(step) / f"{name}.pt"
     validate_history(trainer.history, step)
     trainer.save(file)
     if dist.get_rank() == 0:
         digest = sha256_file(file)
         receipt: Record = {
-            "name": RUN,
+            "name": _root(step).name,
             "step": step,
             "sha256": digest,
             "parent": parent,
@@ -341,7 +399,7 @@ def _persist(trainer: _Trainer, parent: str, trials: list[Record]) -> str:
             "torch": str(torch.__version__),
             "attempt": os.environ["ATTEMPT"],
             "schema": 1,
-            "train_slots": SLOTS,
+            "train_slots": _slots(step),
             "eod": 0,
             "warmup": 500,
             "seed": 717,
@@ -353,16 +411,16 @@ def _persist(trainer: _Trainer, parent: str, trials: list[Record]) -> str:
             "trials": trials,
             "dev": DEV,
             "byte_table": BYTES,
-            "manifest": pilot.RELEASES["main"],
+            "manifest": _release(step),
             "tokenizer": pilot.TOKENIZER,
             "world": 4,
             "batch": pilot.BATCH,
-            "seq_len": 512,
+            "seq_len": 2048 if step > FORK else 512,
         }
-        _ = atomic_write_json(OUT / f"{name}.json", receipt)
+        _ = atomic_write_json(_root(step) / f"{name}.json", receipt)
         _log({"saved": step, "sha256": digest})
     _ = dist.barrier()
-    return str(cast("Record", json.loads((OUT / f"{name}.json").read_bytes()))["sha256"])
+    return str(cast("Record", json.loads((_root(step) / f"{name}.json").read_bytes()))["sha256"])
 
 
 def _run() -> None:
@@ -377,12 +435,12 @@ def _run() -> None:
         torch.cuda.set_stream(torch.cuda.Stream())
         goal = int(os.environ["GOAL"])
         start = int(os.environ["START"])
-        trainer = _Trainer()
+        trainer = _Trainer(goal)
         if start == 0:
             trials = _sweep(trainer)
             _ = _persist(trainer, "init-717", trials)
             return
-        file = OUT / f"step_{start:06d}.pt"
+        file = _root(start) / f"step_{start:06d}.pt"
         receipt = cast("Record", json.loads(file.with_suffix(".json").read_bytes()))
         parent = str(receipt["sha256"])
         if rank == 0 and sha256_file(file) != parent:
@@ -394,7 +452,7 @@ def _run() -> None:
         while trainer.step < goal:
             end = min(goal, (trainer.step // 250 + 1) * 250)
             trainer.advance(end)
-            if end % 4000 == 0:
+            if end in CHECKPOINTS:
                 parent = _persist(trainer, parent, [])
     finally:
         dist.destroy_process_group()
@@ -420,12 +478,12 @@ def worker(goal: int) -> str:
     if goal not in GOALS:
         raise ValueError(goal)
     runs.reload()
-    OUT.mkdir(exist_ok=True, parents=True)
-    target = OUT / f"step_{goal:06d}.json"
+    _root(goal).mkdir(exist_ok=True, parents=True)
+    target = _root(goal) / f"step_{goal:06d}.json"
     start = _committed()
     if target.exists():
         return target.read_text(encoding="utf-8")
-    if start > goal or (start == 0) != (goal == TRIAL):
+    if (goal > FORK and start < FORK) or start > goal or (start == 0) != (goal == TRIAL):
         raise ValueError((start, goal))
     _ = mt.configure_triton_libdevice()
     attempt = uuid.uuid4().hex
@@ -481,7 +539,7 @@ def main(goal: int = TRIAL, output: str = "tmp/olmotrain") -> None:
             result = worker.remote(end)
             _ = atomic_write_json(dest, cast("Record", json.loads(result)))
         report = cast("Record", json.loads(dest.read_bytes()))
-        if report["name"] != RUN or report["step"] != end:
+        if report["name"] != _root(end).name or report["step"] != end:
             raise ValueError("Stale local output")
         validate_history(cast("list[Record]", report["history"]), end)
         print("MILESTONE", cast("list[Record]", report["history"])[-1], flush=True)  # noqa: T201

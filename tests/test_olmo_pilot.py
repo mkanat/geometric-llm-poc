@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.train.train_lm import BlockManifest, StridedBlock, StridedBlockReader
+from aro.train.train_lm import BlockManifest, StridedBlock, StridedBlockReader, wsd_lr
 from tools.modal_olmo_pilot import (
     PARAMS,
     RELEASES,
@@ -18,7 +18,7 @@ from tools.modal_olmo_pilot import (
     pilot_batch,
     project,
 )
-from tools.modal_olmo_train import metrics, validate_history
+from tools.modal_olmo_train import metrics, schedule, validate_history
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -114,3 +114,27 @@ def test_matched_checkpoint_replay() -> None:
         validate_history(history, 48000)
     with pytest.raises(ValueError, match="cadence"):
         validate_history(history[1:], 48000)
+
+    history[-1].update(result)
+    sched = schedule(0.0006)
+    assert wsd_lr(47999, sched) == pytest.approx(0.0006)
+    assert wsd_lr(48000, sched) == pytest.approx(0.0005999)
+    assert wsd_lr(53399, sched) == pytest.approx(0.00006)
+    for step in (*range(48250, 53400, 250), 53400):
+        entry = {
+            "step": step,
+            "tokens": step * 131072,
+            "peak": 0.0006,
+            "interval": step - previous,
+            "lr": wsd_lr(step - 1, sched),
+            "extension_steps": step - 48000,
+        }
+        if step % 500 == 0 or step == 53400:
+            entry.update(result)
+        history.append(entry)
+        if step in {52000, 53400}:
+            validate_history(history, step)
+        previous = step
+    history[-1]["extension_steps"] = 53400
+    with pytest.raises(ValueError, match="cooldown"):
+        validate_history(history, 53400)

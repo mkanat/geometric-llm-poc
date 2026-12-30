@@ -127,7 +127,9 @@ def probe(model: nn.Module, row: tuple[Tensor, ...], frequencies: Tensor) -> dic
 
 
 @torch.no_grad()
-def conditioning(model: nn.Module, before: list[Tensor], norm: float, rate: float, step: int) -> dict[str, object]:
+def conditioning(
+    model: nn.Module, before: list[Tensor], norm: float, rate: float, survival: float
+) -> dict[str, object]:
     """Compute sampled actual update, Adam and decay L2 norms after a fused AdamW step."""
     groups: dict[str, list[Tensor]] = {}
     for (name, param), old in zip(model.named_parameters(), before, strict=True):
@@ -161,8 +163,6 @@ def conditioning(model: nn.Module, before: list[Tensor], norm: float, rate: floa
             "adam": float(adam),
         }
     result["clip"] = clip
-    result["decay_survival"] = math.prod(1 - 0.1 * rate * i / 500 for i in range(1, 501)) * (1 - 0.1 * rate) ** (
-        step - 500
-    )
+    result["decay_survival"] = survival
     result["no_decay_survival"] = 1.0
     return result

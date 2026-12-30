@@ -1,0 +1,76 @@
+load("@rules_py//py:defs.bzl", "py_library")
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+load("//tools/bzl:py_test.bzl", "py_test")
+
+py_test(
+    name = "adapter_test",
+    size = "small",
+    srcs = ["adapter_test.py"],
+    data = [
+        "//configs/posttrain:posttrain_configs",
+        "//configs/posttrain:sft_v9",
+    ],
+    imports = ["."],
+    deps = [
+        ":aro_local_verifier",
+        ":aro_regrade",
+        ":export_aro_preferences",
+        "//src/aro/train:posttrain_sandbox",
+        "@post_training_skills//:preference_review",
+    ],
+)
+
+py_library(
+    name = "aro_local_verifier",
+    srcs = ["aro_local_verifier.py"],
+    imports = ["."],
+    deps = ["//src/aro/train:posttrain_sandbox"],
+)
+
+py_library(
+    name = "aro_regrade",
+    srcs = ["aro_regrade.py"],
+    imports = ["."],
+    deps = [
+        "//src/aro/data:posttrain_preferences",
+        "//src/aro/train:posttrain_sandbox",
+        "@post_training_skills//:preference_review",
+    ],
+)
+
+py_library(
+    name = "export_aro_preferences",
+    srcs = ["export_aro_preferences.py"],
+    imports = ["."],
+    deps = [
+        ":aro_local_verifier",
+        ":aro_regrade",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_preferences",
+        "//src/aro/data:posttrain_sources",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:posttrain_config",
+        "//src/aro/train:posttrain_eval",
+        "//src/aro/train:posttrain_observability",
+        "//src/aro/train:posttrain_runner",
+        "//src/aro/train:posttrain_sandbox",
+        "//src/aro/train:posttrain_worker",
+        "//src/aro/train:public_eval",
+        "//tools:modal_build_posttrain",
+        "@post_training_skills//:preference_review",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "preference_audit",
+    srcs = ["__init__.py"],
+)
+
+check_build_file()

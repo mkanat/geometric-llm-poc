@@ -26,13 +26,10 @@ _image = (
         "torch==2.16.0",
         "numpy",
         "tokenizers>=0.23.3,<1.0",
-        "tqdm",
-        "sympy>=1.14",
         "modal>=1.7.0",
         "pytest",
         "pytest-cov",
         "pytest-xdist",
-        "z3-solver>=5.5.0.0",
     )
     .add_local_dir(
         str(_REPO_ROOT / "src"),
@@ -44,6 +41,12 @@ _image = (
         remote_path="/repo/tests",
         ignore=["**/__pycache__", "**/*.pyc", "**/.pytest_cache"],
     )
+    .add_local_dir(
+        str(_REPO_ROOT / "tools"),
+        remote_path="/repo/tools",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(str(_REPO_ROOT / "configs"), remote_path="/repo/configs")
     .add_local_file(
         str(_REPO_ROOT / "pyproject.toml"), remote_path="/repo/pyproject.toml"
     )

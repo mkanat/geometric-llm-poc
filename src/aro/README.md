@@ -143,5 +143,5 @@ evaluation batches for those APIs.
 
 ### Quality gates
 
-Build, lint, type-check, test and coverage commands are in [`AGENTS.md`](AGENTS.md#bazel). Check the Lean proofs with
+Build, lint, type-check, test and coverage commands are in [`AGENTS.md`](../../AGENTS.md#bazel). Check the Lean proofs with
 `cd src/aro/lean && lake build`.

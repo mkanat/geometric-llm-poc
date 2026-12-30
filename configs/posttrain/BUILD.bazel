@@ -23,7 +23,10 @@ filegroup(
         "sft.json",
         "sft_maintenance.json",
     ],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools/preference_audit:__pkg__",
+    ],
 )
 
 filegroup(
@@ -43,7 +46,10 @@ filegroup(
         "sft_v9/template_checks.json",
         "sft_v9/tokenizer.json.gz",
     ],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools/preference_audit:__pkg__",
+    ],
 )
 
 check_build_file()

@@ -89,6 +89,55 @@ py_library(
 )
 
 py_library(
+    name = "eval_explorer",
+    srcs = ["eval_explorer.py"],
+    data = ["eval_explorer_ui.html"],
+    deps = [
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "generate_compare",
+    srcs = ["generate_compare.py"],
+    deps = [
+        ":eval_explorer",
+        "//src/aro/data:scaling_corpus",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "inspect_run",
+    srcs = ["inspect_run.py"],
+    deps = ["//src/aro/train:sota_717m"],
+)
+
+py_library(
+    name = "modal_benchmark",
+    srcs = ["modal_benchmark.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:sota_717m",
+        "//src/aro/train:train_lm",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_build_corpus",
     srcs = ["modal_build_corpus.py"],
     visibility = ["//tests:__pkg__"],
@@ -110,7 +159,10 @@ py_library(
 py_library(
     name = "modal_build_posttrain",
     srcs = ["modal_build_posttrain.py"],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools/preference_audit:__pkg__",
+    ],
     deps = [
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
@@ -249,6 +301,15 @@ py_library(
 )
 
 py_library(
+    name = "modal_pytest",
+    srcs = ["modal_pytest.py"],
+    deps = [
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_retrieval_eval",
     srcs = ["modal_retrieval_eval.py"],
     visibility = ["//tests:__pkg__"],
@@ -356,6 +417,10 @@ pyright_test(
         ":compare_base_evals",
         ":compare_retrieval",
         ":eval_developer_sft",
+        ":eval_explorer",
+        ":generate_compare",
+        ":inspect_run",
+        ":modal_benchmark",
         ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_cd2_sft",
@@ -365,6 +430,7 @@ pyright_test(
         ":modal_olmo_train",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
+        ":modal_pytest",
         ":modal_retrieval_eval",
         ":modal_train_sota",
         ":olmo_observe",

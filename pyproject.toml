@@ -9,9 +9,7 @@ requires-python = ">=3.15.0rc3"
 dependencies = [
     "torch",
     "numpy",
-    "sympy>=1.14",
     "tokenizers>=0.23.3,<1.0",
-    "tqdm",
     "modal>=1.7.0",
 ]
 

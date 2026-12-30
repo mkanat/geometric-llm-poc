@@ -134,6 +134,7 @@ py_library(
     visibility = [
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":distributed",
@@ -179,6 +180,7 @@ py_library(
     visibility = [
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":posttrain_rollouts",
@@ -248,7 +250,10 @@ py_library(
     name = "posttrain_observability",
     srcs = ["posttrain_observability.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools/preference_audit:__pkg__",
+    ],
     deps = [
         ":distributed",
         "//src/aro/data:chat_format",
@@ -364,7 +369,10 @@ py_library(
     name = "posttrain_runner",
     srcs = ["posttrain_runner.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools/preference_audit:__pkg__",
+    ],
     deps = [
         ":distributed",
         ":posttrain_calibration",
@@ -389,6 +397,7 @@ py_library(
     visibility = [
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":posttrain_rewards",
@@ -456,6 +465,7 @@ py_library(
     visibility = [
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":distributed",
@@ -504,6 +514,7 @@ py_library(
     visibility = [
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":modal_train",

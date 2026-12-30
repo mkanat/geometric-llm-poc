@@ -41,3 +41,30 @@ use_repo(pypi, "pypi")
 multitool = use_extension("@rules_multitool//multitool:extension.bzl", "multitool")
 multitool.hub(lockfile = "//tools:multitool.lock.json")
 use_repo(multitool, "multitool")
+
+# --- Preference review skill for tools/preference_audit ---
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+POST_TRAINING_SKILLS_COMMIT = "8172ffe24c5035a77acc2c5ef65c0e0e6612e248"
+
+http_archive(
+    name = "post_training_skills",
+    build_file_content = """
+load("@rules_py//py:defs.bzl", "py_library")
+
+py_library(
+    name = "preference_review",
+    srcs = [
+        "skills/preference-review/scripts/audit_preferences.py",
+        "skills/preference-review/scripts/preference_metrics.py",
+    ],
+    imports = ["skills/preference-review/scripts"],
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "11cdeef40d46f5c8e200f2880a797a01b939d6002561fed3ba19166a5b9f6d60",
+    strip_prefix = "post-training-skills-" + POST_TRAINING_SKILLS_COMMIT,
+    type = "tar.gz",
+    urls = ["https://codeload.github.com/mkanat/post-training-skills/tar.gz/" + POST_TRAINING_SKILLS_COMMIT],
+)

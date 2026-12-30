@@ -214,7 +214,7 @@ Define $G_{\text{off}} = L_{128,\text{off}} - L_{1024,\text{off}}$ and $\Delta_{
 
 ## 6. Required Future Observability and Remaining Implementation Work
 
-[src/aro/SCALING.md](../src/aro/SCALING.md) §5 and [src/aro/AGENTS.md](../src/aro/AGENTS.md) now define the mandatory observability specification for all future runs, **but code-level enforcement is NOT yet implemented in `src/aro/`**. Specifically, Codex's code audit identified five existing implementation gaps that must be closed before Stage A/B or any new GPU runs:
+[src/aro/SCALING.md](../src/aro/SCALING.md) §5 and [AGENTS.md](../AGENTS.md) now define the mandatory observability specification for all future runs, **but code-level enforcement is NOT yet implemented in `src/aro/`**. Specifically, Codex's code audit identified five existing implementation gaps that must be closed before Stage A/B or any new GPU runs:
 
 1. **Inconsistent frequency buckets (`eval_scaling.py:224–236`):** Uses dynamic top-10%/bottom-50% buckets instead of frozen corpus-specific DEV top-256 vs complement.
 2. **Split-wide BPB & capped PPL (`eval_scaling.py:289–305,427–434`, `modal_eval.py:484–504`, `scaling_runner.py:892–907`, `run_step3a_recovery_l40s.py:691,743`, `run_step4_overwrite_l40s.py:399–410,796–797`):** Several evaluation paths retain split-wide byte ratios for subsets (making Step 3A/4 TinyStories DEV BPB values estimates rather than exact target-byte BPB) or cap PPL instead of reporting exact `math.exp(nll)`.

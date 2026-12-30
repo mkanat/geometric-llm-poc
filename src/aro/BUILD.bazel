@@ -65,6 +65,7 @@ py_library(
         "//src/aro:__subpackages__",
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":geometry",
@@ -83,6 +84,7 @@ py_library(
     visibility = [
         "//src/aro:__subpackages__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":_hopper_fp8",
@@ -118,6 +120,7 @@ py_library(
         "//src/aro:__subpackages__",
         "//tests:__pkg__",
         "//tools:__pkg__",
+        "//tools/preference_audit:__pkg__",
     ],
     deps = [
         ":_triton_ops",

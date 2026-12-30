@@ -14,33 +14,6 @@ bazel_dep(name = "rules_multitool", version = "1.11.1")
 # Transitive overrides
 bazel_dep(name = "with_cfg.bzl", version = "1.1.0")  # incompatible_stop_exporting_language_modules
 
-# Windows free-threaded CPython's headers need Py_GIL_DISABLED defined for
-# extensions to compile for the interpreter's ABI, which the free-threaded
-# headers patch adds.
-# TODO: Remove once rules_py merges https://github.com/aspect-build/rules_py/pull/1611.
-# The interpreter repository leaves out all bytecode, so every Python process
-# compiles the standard library from source. The precompiled stdlib patch
-# compiles the standard library once with bytecode that never goes stale.
-# TODO: Remove once rules_py merges https://github.com/aspect-build/rules_py/pull/1620.
-# A py_library with neither sources nor data puts nothing at its repository's
-# root, yet adds that root to sys.path, and Python 3.15 reports every .pth path
-# that does not exist. The empty library imports patch leaves that root out.
-# TODO: Remove once rules_py merges https://github.com/aspect-build/rules_py/pull/1673.
-# The win32 wheel tag means 32-bit x86, so it must not match x86_64 targets.
-git_override(
-    module_name = "rules_py",
-    commit = "0f6bd3be5095a2c2b7fcc4d532a07d5c498ca5dd",
-    patch_strip = 1,
-    patches = [
-        "//tools/patches:rules_py_windows_free_threaded_headers.patch",
-        "//tools/patches:rules_py_precompiled_stdlib.patch",
-        "//tools/patches:rules_py_empty_library_imports.patch",
-        "//tools/patches:rules_py_windows_wheel_arch.patch",
-        "//tools/patches:rules_py_include_project_deps.patch",
-    ],
-    remote = "https://github.com/aspect-build/rules_py.git",
-)
-
 # --- Python toolchain ---
 
 interpreters = use_extension("@rules_py//py:extensions.bzl", "python_interpreters")

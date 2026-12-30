@@ -19,6 +19,8 @@ dependencies = [
 dev = [
     "basedpyright",
     "coverage",
+    # rules_py resolves only this group, so it must include the project's dependencies.
+    "geometric-llm-poc",
     "pytest",
     "pytest-cov",
     "pytest-xdist",

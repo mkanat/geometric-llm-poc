@@ -1,0 +1,66 @@
+{
+  "model_kind": "gpt",
+  "num_params": 5927316,
+  "final_val_loss": 2.4548978209495544,
+  "final_val_ppl": 11.64524358815393,
+  "sim_invariance_error": null,
+  "elapsed_seconds": 191.60929518495686,
+  "tokens_seen": 6144000,
+  "history": [
+    {
+      "step": 1,
+      "train_loss": 8.36089038848877,
+      "val_loss": 8.338735580444336,
+      "val_ppl": 4182.7975853535045,
+      "tokens_per_sec": 654.4735575629928
+    },
+    {
+      "step": 250,
+      "train_loss": 3.4938881397247314,
+      "val_loss": 3.610160931944847,
+      "val_ppl": 36.97200231231458,
+      "tokens_per_sec": 33822.824881615685
+    },
+    {
+      "step": 500,
+      "train_loss": 3.159008026123047,
+      "val_loss": 3.1010887026786804,
+      "val_ppl": 22.222131410560287,
+      "tokens_per_sec": 33688.327666531666
+    },
+    {
+      "step": 750,
+      "train_loss": 2.7755002975463867,
+      "val_loss": 2.8151752948760986,
+      "val_ppl": 16.69610226500281,
+      "tokens_per_sec": 33634.54842067663
+    },
+    {
+      "step": 1000,
+      "train_loss": 2.4858884811401367,
+      "val_loss": 2.628037214279175,
+      "val_ppl": 13.84656537173774,
+      "tokens_per_sec": 33710.062352982495
+    },
+    {
+      "step": 1250,
+      "train_loss": 2.5049493312835693,
+      "val_loss": 2.5165477991104126,
+      "val_ppl": 12.385764626056474,
+      "tokens_per_sec": 33693.89191966479
+    },
+    {
+      "step": 1500,
+      "train_loss": 2.446657419204712,
+      "val_loss": 2.4548978209495544,
+      "val_ppl": 11.64524358815393,
+      "tokens_per_sec": 33618.86740836188
+    }
+  ],
+  "samples": {
+    "Once upon a time, a little girl named Lily": "Once upon a time, a little girl named Lily went to the park. She saw a big tree with a big tree. The tree was very pretty and had many colors",
+    "The big dog ran to the park and": "The big dog ran to the park and saw the dog. The dog was very happy. The dog was not happy. The dog was happy and thanked the dog",
+    "Tom was hungry, so his mom made him some warm": "Tom was hungry, so his mom made him some warmer. She said, \"Tom, you are not a good friend. You are a good friend.\"\nTom and",
+    "The apple was red and sweet, while the": "The apple was red and sweet, while the apple was gone. The apple was not a magic, but it was not a magic apple. The apple was not a"
+  }
+}

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="368" viewBox="0 0 960 368" style="font-family: system-ui, sans-serif; background: #f8fafc;">
+<text x="480" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">Track 2 (TinyStories): ARO-LM (Blue) vs. Matched GPT Baseline (Red)</text>
+<rect x="20.0" y="56.0" width="450.0" height="290.0" fill="#ffffff" stroke="#e2e8f0" rx="8"/>
+<text x="245.0" y="80.0" text-anchor="middle" font-size="14" font-weight="600" fill="#0f172a">Validation Cross-Entropy Loss</text>
+<line x1="72.0" y1="302.0" x2="450.0" y2="302.0" stroke="#94a3b8"/>
+<line x1="72.0" y1="98.0" x2="72.0" y2="302.0" stroke="#94a3b8"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="72.0,117.2 134.8,264.9 197.8,280.0 260.9,287.2 323.9,291.5 387.0,294.3 450.0,295.8"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.5" points="72.0,135.2 134.8,261.3 197.8,274.8 260.9,282.5 323.9,287.5 387.0,290.4 450.0,292.1"/>
+<text x="66.0" y="104.0" text-anchor="end" font-size="10" fill="#475569">9.73</text>
+<text x="66.0" y="302.0" text-anchor="end" font-size="10" fill="#475569">2.08</text>
+<text x="450.0" y="318.0" text-anchor="end" font-size="10" fill="#475569">step 1500</text>
+<rect x="490.0" y="56.0" width="450.0" height="290.0" fill="#ffffff" stroke="#e2e8f0" rx="8"/>
+<text x="715.0" y="80.0" text-anchor="middle" font-size="14" font-weight="600" fill="#0f172a">log10(Validation Perplexity)</text>
+<line x1="542.0" y1="302.0" x2="920.0" y2="302.0" stroke="#94a3b8"/>
+<line x1="542.0" y1="98.0" x2="542.0" y2="302.0" stroke="#94a3b8"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="542.0,117.2 604.8,264.9 667.8,280.0 730.9,287.2 793.9,291.5 857.0,294.3 920.0,295.8"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="2.5" points="542.0,135.2 604.8,261.3 667.8,274.8 730.9,282.5 793.9,287.5 857.0,290.4 920.0,292.1"/>
+<text x="536.0" y="104.0" text-anchor="end" font-size="10" fill="#475569">4.23</text>
+<text x="536.0" y="302.0" text-anchor="end" font-size="10" fill="#475569">0.90</text>
+<text x="920.0" y="318.0" text-anchor="end" font-size="10" fill="#475569">step 1500</text>
+</svg>

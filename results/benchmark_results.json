@@ -1,0 +1,47 @@
+{
+  "reversal": {
+    "aro_forward_acc": 1.0,
+    "aro_reverse_acc": 1.0,
+    "aro_mean_rel_angle_deg": 76.63366545771702,
+    "baseline_forward_acc": 1.0,
+    "baseline_reverse_acc": 0.71875
+  },
+  "transitivity": {
+    "unseen_multihop_acc": 1.0,
+    "consistent_mean_energy": 0.0,
+    "contradiction_mean_energy": 1.0,
+    "contradiction_detection_acc": 1.0
+  },
+  "geometric_ood": {
+    "spatial_dim": 10,
+    "aro_params": 5526,
+    "baseline_params": 70522,
+    "aro_val_rel_mse": 0.0006962548941373825,
+    "aro_ood_10x_rel_mse": 0.0029634488746523857,
+    "aro_ood_100x_rot_rel_mse": 0.00020264842896722257,
+    "baseline_val_rel_mse": 1.4128179550170898,
+    "baseline_ood_10x_rel_mse": 0.9784436225891113,
+    "baseline_ood_100x_rot_rel_mse": 9.115214347839355
+  },
+  "bisector": {
+    "spatial_dim": 12,
+    "aro_mean_drift": 5.958504674588799e-17,
+    "baseline_mean_drift": 0.01394919044200443
+  },
+  "soup_forests": {
+    "spatial_dim": 16,
+    "aro_id_acc": 0.99365234375,
+    "aro_distractor_100x_acc": 0.712890625,
+    "aro_discovered_indep_angle_deg": 83.77916060128895,
+    "aro_discovered_tilted_angle_deg": 34.86636991726344,
+    "aro_tilted_acc": 0.9912109375,
+    "baseline_id_acc": 0.99072265625,
+    "baseline_distractor_100x_acc": 0.568359375
+  },
+  "entity_binding": {
+    "aro_val_acc": 0.8203125,
+    "aro_non_coincidence_energy": 8.865972489502383e-08,
+    "baseline_val_acc": 0.29296875
+  },
+  "elapsed_seconds": 47.466895738150924
+}

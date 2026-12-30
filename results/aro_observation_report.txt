@@ -1,0 +1,111 @@
+=== Full Observation Report: ARO (5,876,509 params, top_k=5) ===
+
+[contradiction] acc=79.2% margin=+3.93 (showing up to 2 RIGHT and 2 WRONG)
+  [RIGHT] 'Lily lost the red ball, so Lily felt very' | right=' sad' (-1.00) vs wrong=' happy' (-1.79) | margin=+0.79
+      top-5: ' sad'(0.37, d=1.56), ' happy'(0.17, d=1.57), ' bad'(0.07, d=1.59), ' sorry'(0.05, d=1.59), ' proud'(0.03, d=1.60)
+      triangle (d/D_vocab): d(P,right)=1.558, d(P,wrong)=1.572, d(right,wrong)=0.885, gap=+0.014, angle=32.8deg, nc_E=0.00000
+      top attended: pos8:' felt'(w=0.41, d_hat=1.65), pos9:' very'(w=0.26, d_hat=0.24), pos5:','(w=0.10, d_hat=2.14), pos6:' so'(w=0.07, d_hat=2.45), pos7:' Lily'(w=0.05, d_hat=2.43)
+      bipolar poles: pair0[+r->' very'(0.37) / -r->' very'(0.54)], pair1[+r->' felt'(0.33) / -r->' felt'(0.29)], pair2[+r->' felt'(0.65) / -r->' felt'(0.68)]
+  [RIGHT] 'Lily was very hungry, so mom gave Lily some' | right=' food' (-1.84) vs wrong=' sleep' (-10.36) | margin=+8.52
+      top-5: ' food'(0.16, d=1.27), ' money'(0.06, d=1.29), ' yummy'(0.04, d=1.30), ' water'(0.03, d=1.30), ' of'(0.03, d=1.31)
+      triangle (d/D_vocab): d(P,right)=1.266, d(P,wrong)=1.445, d(right,wrong)=0.913, gap=+0.179, angle=38.7deg, nc_E=0.00000
+      top attended: pos9:' some'(w=0.54, d_hat=0.24), pos8:' Lily'(w=0.09, d_hat=2.54), pos3:' hungry'(w=0.08, d_hat=2.53), pos4:','(w=0.08, d_hat=2.42), pos1:' was'(w=0.05, d_hat=2.51)
+      bipolar poles: pair0[+r->' some'(0.42) / -r->' some'(0.87)], pair1[+r->' some'(0.54) / -r->' Lily'(0.30)], pair2[+r->' some'(0.40) / -r->' some'(0.82)]
+  [WRONG] 'Lily was very happy, so Lily was not' | right=' sad' (-3.28) vs wrong=' happy' (-3.12) | margin=-0.16
+      top-5: ' scared'(0.25, d=1.45), ' a'(0.05, d=1.48), ' happy'(0.04, d=1.48), ' sad'(0.04, d=1.48), ' hungry'(0.03, d=1.49)
+      triangle (d/D_vocab): d(P,right)=1.484, d(P,wrong)=1.481, d(right,wrong)=0.885, gap=-0.003, angle=34.7deg, nc_E=0.00000
+      top attended: pos7:' was'(w=0.30, d_hat=1.44), pos8:' not'(w=0.15, d_hat=0.24), pos2:' very'(w=0.14, d_hat=1.77), pos1:' was'(w=0.13, d_hat=1.74), pos4:','(w=0.09, d_hat=1.99)
+      bipolar poles: pair0[+r->' not'(0.26) / -r->' was'(0.26)], pair1[+r->','(0.19) / -r->' Lily'(0.23)], pair2[+r->' was'(0.28) / -r->' was'(0.80)]
+  [WRONG] 'Sam was very happy, so Sam was not' | right=' sad' (-3.26) vs wrong=' happy' (-3.22) | margin=-0.04
+      top-5: ' scared'(0.27, d=1.45), ' a'(0.06, d=1.48), ' happy'(0.04, d=1.49), ' sad'(0.04, d=1.49), ' sure'(0.03, d=1.49)
+      triangle (d/D_vocab): d(P,right)=1.487, d(P,wrong)=1.486, d(right,wrong)=0.885, gap=-0.001, angle=34.6deg, nc_E=0.00000
+      top attended: pos7:' was'(w=0.30, d_hat=1.45), pos8:' not'(w=0.15, d_hat=0.23), pos2:' very'(w=0.15, d_hat=1.75), pos1:' was'(w=0.14, d_hat=1.70), pos4:','(w=0.09, d_hat=2.05)
+      bipolar poles: pair0[+r->' not'(0.27) / -r->' very'(0.26)], pair1[+r->','(0.22) / -r->' Sam'(0.23)], pair2[+r->' was'(0.30) / -r->' was'(0.80)]
+
+[transitivity] acc=50.0% margin=+0.12 (showing up to 2 RIGHT and 2 WRONG)
+  [RIGHT] 'The bear was bigger than the dog. The dog was bigger than the cat. The smallest animal was the' | right=' cat' (-2.04) vs wrong=' bear' (-3.54) | margin=+1.50
+      top-5: ' dog'(0.42, d=1.20), ' cat'(0.13, d=1.22), ' bear'(0.03, d=1.26), ' best'(0.02, d=1.27), ' bird'(0.02, d=1.27)
+      triangle (d/D_vocab): d(P,right)=1.225, d(P,wrong)=1.259, d(right,wrong)=0.814, gap=+0.034, angle=38.2deg, nc_E=0.00001
+      top attended: pos19:' animal'(w=0.13, d_hat=1.63), pos21:' the'(w=0.12, d_hat=0.23), pos17:' small'(w=0.10, d_hat=1.67), pos13:' the'(w=0.08, d_hat=1.51), pos18:'est'(w=0.07, d_hat=1.81)
+      bipolar poles: pair0[+r->' the'(0.10) / -r->' the'(0.11)], pair1[+r->' bear'(0.09) / -r->'est'(0.17)], pair2[+r->' animal'(0.19) / -r->' the'(0.37)]
+  [RIGHT] 'The bear was taller than the dog. The dog was taller than the cat. The shortest animal was the' | right=' cat' (-2.16) vs wrong=' bear' (-3.26) | margin=+1.10
+      top-5: ' dog'(0.36, d=1.13), ' cat'(0.12, d=1.16), ' bear'(0.04, d=1.19), ' bird'(0.02, d=1.21), ' best'(0.01, d=1.21)
+      triangle (d/D_vocab): d(P,right)=1.160, d(P,wrong)=1.187, d(right,wrong)=0.814, gap=+0.027, angle=40.5deg, nc_E=0.00003
+      top attended: pos23:' the'(w=0.13, d_hat=0.22), pos21:' animal'(w=0.12, d_hat=1.64), pos20:'est'(w=0.10, d_hat=1.66), pos19:' short'(w=0.09, d_hat=1.67), pos15:' the'(w=0.07, d_hat=1.66)
+      bipolar poles: pair0[+r->' the'(0.11) / -r->' short'(0.12)], pair1[+r->' The'(0.08) / -r->' short'(0.16)], pair2[+r->' animal'(0.20) / -r->' the'(0.42)]
+  [WRONG] 'The bear was bigger than the dog. The dog was bigger than the cat. The biggest animal was the' | right=' bear' (-3.58) vs wrong=' cat' (-3.05) | margin=-0.53
+      top-5: ' dog'(0.32, d=1.12), ' best'(0.08, d=1.15), ' cat'(0.05, d=1.17), ' bear'(0.03, d=1.18), ' most'(0.01, d=1.20)
+      triangle (d/D_vocab): d(P,right)=1.181, d(P,wrong)=1.168, d(right,wrong)=0.814, gap=-0.013, angle=40.5deg, nc_E=0.00001
+      top attended: pos18:' animal'(w=0.14, d_hat=1.69), pos20:' the'(w=0.13, d_hat=0.23), pos17:' biggest'(w=0.13, d_hat=1.63), pos13:' the'(w=0.10, d_hat=1.56), pos16:' The'(w=0.07, d_hat=2.02)
+      bipolar poles: pair0[+r->' the'(0.11) / -r->' the'(0.15)], pair1[+r->' biggest'(0.09) / -r->' The'(0.18)], pair2[+r->' the'(0.20) / -r->' the'(0.37)]
+  [WRONG] 'The bear was taller than the dog. The dog was taller than the cat. The tallest animal was the' | right=' bear' (-3.43) vs wrong=' cat' (-2.12) | margin=-1.30
+      top-5: ' dog'(0.33, d=1.15), ' cat'(0.12, d=1.17), ' bear'(0.03, d=1.20), ' best'(0.03, d=1.21), ' bird'(0.02, d=1.21)
+      triangle (d/D_vocab): d(P,right)=1.203, d(P,wrong)=1.171, d(right,wrong)=0.814, gap=-0.031, angle=40.1deg, nc_E=0.00004
+      top attended: pos23:' the'(w=0.12, d_hat=0.23), pos21:' animal'(w=0.12, d_hat=1.64), pos20:'est'(w=0.09, d_hat=1.72), pos19:' tall'(w=0.09, d_hat=1.73), pos15:' the'(w=0.07, d_hat=1.60)
+      bipolar poles: pair0[+r->' the'(0.10) / -r->' the'(0.11)], pair1[+r->' bear'(0.08) / -r->'est'(0.17)], pair2[+r->' animal'(0.19) / -r->' the'(0.39)]
+
+[entity_binding] acc=65.6% margin=+0.45 (showing up to 2 RIGHT and 2 WRONG)
+  [RIGHT] 'Lily had a red ball. Tom had a blue hat. Ben had a green cup. Max had a yellow toy. Lily looked at the ball. The ball was' | right=' red' (-2.34) vs wrong=' blue' (-4.14) | margin=+1.80
+      top-5: ' very'(0.17, d=1.54), ' not'(0.11, d=1.55), ' red'(0.10, d=1.55), ' big'(0.05, d=1.56), ' shiny'(0.04, d=1.56)
+      triangle (d/D_vocab): d(P,right)=1.550, d(P,wrong)=1.583, d(right,wrong)=0.784, gap=+0.033, angle=29.0deg, nc_E=0.00013
+      top attended: pos31:' ball'(w=0.20, d_hat=1.90), pos32:' was'(w=0.16, d_hat=0.20), pos25:' looked'(w=0.15, d_hat=1.97), pos19:' had'(w=0.06, d_hat=2.17), pos28:' ball'(w=0.04, d_hat=2.19)
+      bipolar poles: pair0[+r->' was'(0.08) / -r->' was'(0.31)], pair1[+r->' looked'(0.21) / -r->' ball'(0.24)], pair2[+r->' looked'(0.41) / -r->' ball'(0.77)]
+  [RIGHT] 'Lily had a red ball. Tom had a blue hat. Ben had a green cup. Max had a yellow toy. Lily wanted to play with the red' | right=' ball' (-0.06) vs wrong=' cup' (-4.36) | margin=+4.30
+      top-5: ' ball'(0.95, d=1.59), ' hat'(0.01, d=1.67), ' cup'(0.01, d=1.67), ' toy'(0.00, d=1.69), ' blue'(0.00, d=1.69)
+      triangle (d/D_vocab): d(P,right)=1.593, d(P,wrong)=1.669, d(right,wrong)=0.902, gap=+0.075, angle=32.0deg, nc_E=0.00015
+      top attended: pos29:' the'(w=0.27, d_hat=1.20), pos30:' red'(w=0.11, d_hat=0.21), pos21:' yellow'(w=0.09, d_hat=1.79), pos22:' toy'(w=0.06, d_hat=1.93), pos15:' green'(w=0.06, d_hat=2.10)
+      bipolar poles: pair0[+r->' red'(0.07) / -r->' the'(0.16)], pair1[+r->' green'(0.13) / -r->' the'(0.27)], pair2[+r->' the'(0.32) / -r->' the'(0.80)]
+  [WRONG] 'Lily had a red ball. Tom had a blue hat. Ben had a green cup. Max had a yellow toy. Max looked at the toy. The toy was' | right=' yellow' (-5.74) vs wrong=' red' (-1.81) | margin=-3.93
+      top-5: ' red'(0.16, d=1.45), ' very'(0.12, d=1.45), ' not'(0.07, d=1.46), ' big'(0.05, d=1.47), ' shiny'(0.05, d=1.47)
+      triangle (d/D_vocab): d(P,right)=1.523, d(P,wrong)=1.448, d(right,wrong)=0.845, gap=-0.075, angle=32.9deg, nc_E=0.00016
+      top attended: pos32:' was'(w=0.17, d_hat=0.20), pos31:' toy'(w=0.13, d_hat=1.93), pos25:' looked'(w=0.12, d_hat=1.89), pos28:' toy'(w=0.06, d_hat=2.09), pos20:' a'(w=0.05, d_hat=2.17)
+      bipolar poles: pair0[+r->' was'(0.07) / -r->' was'(0.18)], pair1[+r->' looked'(0.15) / -r->' toy'(0.20)], pair2[+r->' looked'(0.33) / -r->' was'(0.44)]
+  [WRONG] 'Mia had a pink bag. Sam had a white boat. Anna had a black car. Tim had a brown book. Mia looked at the bag. The bag was' | right=' pink' (-6.42) vs wrong=' white' (-5.40) | margin=-1.02
+      top-5: ' red'(0.11, d=1.37), ' very'(0.09, d=1.38), ' big'(0.08, d=1.38), ' not'(0.06, d=1.39), ' blue'(0.05, d=1.39)
+      triangle (d/D_vocab): d(P,right)=1.456, d(P,wrong)=1.436, d(right,wrong)=0.982, gap=-0.020, angle=39.7deg, nc_E=0.00011
+      top attended: pos32:' was'(w=0.19, d_hat=0.19), pos25:' looked'(w=0.16, d_hat=1.92), pos31:' bag'(w=0.14, d_hat=2.08), pos20:' a'(w=0.05, d_hat=2.23), pos19:' had'(w=0.05, d_hat=2.22)
+      bipolar poles: pair0[+r->' was'(0.10) / -r->' was'(0.25)], pair1[+r->' looked'(0.18) / -r->' bag'(0.22)], pair2[+r->' looked'(0.47) / -r->' bag'(0.52)]
+
+[role_comprehension] acc=66.7% margin=+1.23 (showing up to 2 RIGHT and 2 WRONG)
+  [RIGHT] 'The big dog chased the little cat. The animal that ran away was the' | right=' cat' (-2.48) vs wrong=' dog' (-3.09) | margin=+0.61
+      top-5: ' cat'(0.08, d=1.22), ' little'(0.08, d=1.22), ' best'(0.07, d=1.22), ' big'(0.06, d=1.23), ' dog'(0.05, d=1.23)
+      triangle (d/D_vocab): d(P,right)=1.219, d(P,wrong)=1.233, d(right,wrong)=0.746, gap=+0.014, angle=35.4deg, nc_E=0.00000
+      top attended: pos14:' the'(w=0.17, d_hat=0.23), pos9:' animal'(w=0.10, d_hat=1.86), pos4:' the'(w=0.10, d_hat=1.71), pos10:' that'(w=0.09, d_hat=1.96), pos8:' The'(w=0.09, d_hat=2.05)
+      bipolar poles: pair0[+r->' the'(0.15) / -r->' the'(0.19)], pair1[+r->' big'(0.14) / -r->' that'(0.25)], pair2[+r->' the'(0.15) / -r->' the'(0.48)]
+  [RIGHT] 'The big dog helped the little cat. The animal that said thank you was the' | right=' cat' (-3.38) vs wrong=' dog' (-3.92) | margin=+0.54
+      top-5: ' best'(0.16, d=1.15), ' big'(0.05, d=1.18), ' little'(0.04, d=1.18), ' cat'(0.03, d=1.19), ' most'(0.03, d=1.19)
+      triangle (d/D_vocab): d(P,right)=1.187, d(P,wrong)=1.200, d(right,wrong)=0.746, gap=+0.013, angle=36.4deg, nc_E=0.00000
+      top attended: pos15:' the'(w=0.21, d_hat=0.26), pos14:' was'(w=0.11, d_hat=2.00), pos4:' the'(w=0.10, d_hat=2.04), pos9:' animal'(w=0.09, d_hat=2.03), pos8:' The'(w=0.07, d_hat=2.27)
+      bipolar poles: pair0[+r->' the'(0.20) / -r->' the'(0.23)], pair1[+r->' big'(0.14) / -r->' that'(0.20)], pair2[+r->' was'(0.21) / -r->' the'(0.52)]
+  [WRONG] 'The big bird chased the little frog. The animal that ran away was the' | right=' frog' (-3.77) vs wrong=' bird' (-2.83) | margin=-0.94
+      top-5: ' little'(0.16, d=1.21), ' big'(0.06, d=1.23), ' bird'(0.06, d=1.23), ' best'(0.04, d=1.24), ' frog'(0.02, d=1.25)
+      triangle (d/D_vocab): d(P,right)=1.252, d(P,wrong)=1.230, d(right,wrong)=0.877, gap=-0.022, angle=41.4deg, nc_E=0.00000
+      top attended: pos14:' the'(w=0.17, d_hat=0.23), pos9:' animal'(w=0.12, d_hat=1.80), pos8:' The'(w=0.10, d_hat=1.95), pos4:' the'(w=0.10, d_hat=1.68), pos5:' little'(w=0.08, d_hat=1.91)
+      bipolar poles: pair0[+r->' the'(0.15) / -r->' the'(0.18)], pair1[+r->' animal'(0.14) / -r->' that'(0.23)], pair2[+r->' animal'(0.20) / -r->' the'(0.50)]
+  [WRONG] 'The big bird helped the little frog. The animal that said thank you was the' | right=' frog' (-4.72) vs wrong=' bird' (-3.29) | margin=-1.43
+      top-5: ' best'(0.10, d=1.15), ' little'(0.07, d=1.15), ' big'(0.05, d=1.16), ' bird'(0.04, d=1.17), ' same'(0.02, d=1.18)
+      triangle (d/D_vocab): d(P,right)=1.206, d(P,wrong)=1.172, d(right,wrong)=0.877, gap=-0.034, angle=43.2deg, nc_E=0.00000
+      top attended: pos15:' the'(w=0.20, d_hat=0.26), pos14:' was'(w=0.11, d_hat=2.04), pos4:' the'(w=0.10, d_hat=2.01), pos9:' animal'(w=0.09, d_hat=2.00), pos8:' The'(w=0.07, d_hat=2.23)
+      bipolar poles: pair0[+r->' the'(0.18) / -r->' the'(0.26)], pair1[+r->' big'(0.14) / -r->' that'(0.18)], pair2[+r->' was'(0.20) / -r->' the'(0.48)]
+
+[nl_reversal] Forward & Reverse Observations:
+  [FORWARD/RIGHT] 'Lily is the best friend of' | expected=' Sam' predicted=' Sam' (rank=1/12)
+      top-5: ' Sam'(1.00, d=1.70), ' Emma'(0.00, d=1.89), ' Anna'(0.00, d=1.89), ' Lucy'(0.00, d=1.90), ' Max'(0.00, d=1.91)
+      triangle (d/D_vocab): d(P,right)=1.703, d(P,wrong)=1.890, d(right,wrong)=0.909, gap=+0.188, angle=28.7deg, nc_E=0.00000
+      top attended: pos5:' of'(w=0.43, d_hat=0.18), pos0:'Lily'(w=0.24, d_hat=1.79), pos4:' friend'(w=0.12, d_hat=2.23), pos1:' is'(w=0.09, d_hat=2.27), pos3:' best'(w=0.06, d_hat=2.47)
+      bipolar poles: pair0[+r->' of'(0.38) / -r->' of'(0.84)], pair1[+r->' friend'(0.26) / -r->' friend'(0.29)], pair2[+r->'Lily'(0.59) / -r->' of'(0.81)]
+  [FORWARD/RIGHT] 'Tom is the best friend of' | expected=' Mia' predicted=' Mia' (rank=1/12)
+      top-5: ' Mia'(1.00, d=2.19), ' Emma'(0.00, d=2.34), ' He'(0.00, d=2.36), ' Leo'(0.00, d=2.37), ' Anna'(0.00, d=2.37)
+      triangle (d/D_vocab): d(P,right)=2.186, d(P,wrong)=2.344, d(right,wrong)=0.953, gap=+0.158, angle=24.0deg, nc_E=0.00000
+      top attended: pos5:' of'(w=0.39, d_hat=0.18), pos0:'Tom'(w=0.17, d_hat=1.93), pos4:' friend'(w=0.14, d_hat=2.00), pos1:' is'(w=0.12, d_hat=2.08), pos2:' the'(w=0.09, d_hat=2.18)
+      bipolar poles: pair0[+r->' of'(0.34) / -r->' of'(0.65)], pair1[+r->' is'(0.22) / -r->' friend'(0.30)], pair2[+r->' of'(0.39) / -r->' of'(0.77)]
+  [REVERSE/WRONG] 'Sam is the best friend of' | expected=' Lily' predicted=' Sam' (rank=9/12)
+      top-5: ' Sam'(0.97, d=1.83), ' Anna'(0.01, d=1.90), ' Mia'(0.01, d=1.90), ' Emma'(0.00, d=1.92), ' Max'(0.00, d=1.95)
+      triangle (d/D_vocab): d(P,right)=1.998, d(P,wrong)=1.832, d(right,wrong)=0.861, gap=-0.166, angle=25.5deg, nc_E=0.00000
+      top attended: pos5:' of'(w=0.39, d_hat=0.19), pos0:'Sam'(w=0.24, d_hat=1.76), pos4:' friend'(w=0.14, d_hat=2.14), pos1:' is'(w=0.10, d_hat=2.20), pos3:' best'(w=0.08, d_hat=2.37)
+      bipolar poles: pair0[+r->' of'(0.34) / -r->' of'(0.61)], pair1[+r->' friend'(0.29) / -r->' friend'(0.30)], pair2[+r->'Sam'(0.52) / -r->' of'(0.78)]
+  [REVERSE/WRONG] 'Mia is the best friend of' | expected=' Tom' predicted=' Mia' (rank=9/12)
+      top-5: ' Mia'(0.92, d=2.05), ' Emma'(0.07, d=2.09), ' Sam'(0.00, d=2.13), ' Leo'(0.00, d=2.15), ' Anna'(0.00, d=2.17)
+      triangle (d/D_vocab): d(P,right)=2.281, d(P,wrong)=2.054, d(right,wrong)=0.927, gap=-0.227, angle=24.0deg, nc_E=0.00000
+      top attended: pos5:' of'(w=0.43, d_hat=0.20), pos0:'Mia'(w=0.20, d_hat=1.91), pos4:' friend'(w=0.15, d_hat=2.15), pos1:' is'(w=0.09, d_hat=2.26), pos3:' best'(w=0.08, d_hat=2.42)
+      bipolar poles: pair0[+r->' of'(0.38) / -r->' of'(0.66)], pair1[+r->' friend'(0.30) / -r->' friend'(0.35)], pair2[+r->' of'(0.53) / -r->' of'(0.76)]

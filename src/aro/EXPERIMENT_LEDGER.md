@@ -1111,3 +1111,63 @@ PY
 ```
 
 Modal reported $2.49 for the four evaluation apps, including CPU verification and controls. No active containers remained.
+
+### Retrieving a specific answer beyond 2,048 tokens (2026-12-30)
+
+**Result.** The frozen ARO 717M checkpoint can copy a highlighted number from beyond its longest training window. It sometimes does so in ordinary book text. Both models struggle to retrieve a person's latest location. These results complement the PG-19 language modeling comparison above. Shortening ordinary book contexts to 2,048 tokens still improves average BPB on that panel.
+
+Use the same two 7B-token checkpoints at step 53,400 and the same B01 tokenizer. No adaptation, positional changes or sampling. In each pair, change the correct answer in the old text while preserving prompt length and all of the last 2,048 tokens. Count a **paired success** only when the model produces the exact answer on *both* versions. A deterministic model using just those last 2,048 tokens cannot succeed on both. The [score archive](../../configs/retrieval_b01_7b.json) contains the original, edited and paired scores for every split, including short controls, plus the input and prediction digests.
+
+| Cases with the answer entirely beyond 2,048 tokens | ARO original | OLMo original | ARO both | OLMo both | Difference on both, percentage points [95% interval] |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Landmark Attention passkey | 47/118 | 6/118 | 46/118 | 2/118 | +37.3 [28.8, 45.8] |
+| Same passkey task with PG-19 filler | 26/73 | 11/73 | 21/73 | 9/73 | +16.4 [2.8, 29.7] |
+| BABILong QA1 | 2/81 | 0/81 | 1/81 | 0/81 | +1.2 [0.0, 3.9] |
+
+**Passkeys.** Use the [Landmark Attention generator](https://github.com/epfml/landmark-attention/blob/d963e504fa2424687c6cbd412b54f1626e832292/llama/run_test.py#L96-L117) wording and placement scheme with 50 random numbers per selected character budget, from 1 to 50,000. The prompt gives the number twice in a single passage. Measure distance to the *last digit of the second copy*, counting the immediately preceding token as distance one. The edited number has the same length and a different first digit. Replace both copies. Measure strict greedy completion of the entire number followed by a non-digit, a stricter criterion than extracting the first number anywhere in a response. This is a paired diagnostic using public tasks, with no leaderboard comparisons.
+
+| Input tokens | Distance in distant subset | Distant pairs | ARO both | OLMo both | ARO both with books | OLMo both with books |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,728–2,732 | 2,068–2,681 | 14 | 14 | 2 | 6 | 7 |
+| 3,795–3,800 | 2,180–3,605 | 29 | 29 | 0 | 15 | 2 |
+| 5,395–5,399 | 2,086–5,334 | 30 | 3 | 0 | 0 | 0 |
+| 10,194–10,199 | 2,192–9,907 | 45 | 0 | 0 | — | — |
+
+Both models got 50/50 pairs at about 1,400 input tokens. At greater lengths, the farthest observed unaided ARO pair was 4,207 tokens back with repetitive filler and 3,589 with books. Individual successes do not define a reliable context window. The total input length and the distance to the answer vary together.
+
+The book variant is a follow-up control. Replace only the two filler spans using distinct portions of the same 29 PG-19 validation windows as above. Keep all 50 draws at each of the selected budgets, preserving each key, its position, the query and the input length. Each number occurs exactly twice. In a successful example verified separately with incremental CPU decoding (`book-14000`, zero-based index 3), the last digit was 3,039 tokens back. ARO generated `48312`, then `35314` after the edit. Truncation gave a generic phrase.
+
+**Answer format matters.** After inspecting the errors, we also restricted just the first generated token to a digit from 1 to 9. The model chooses the digit and is given neither the correct prefix nor the answer length. Every subsequent step uses the entire vocabulary. On the 30 distant passkeys at about 5,400 tokens this raised ARO from 3 to 29 paired successes and OLMo from 0 to 2. Both scored 1/30 with book text under that constraint. At about 10,200 tokens even this diagnostic yielded just 1/45 for ARO and 0/45 for OLMo. The archive calls this score `both_formatted`.
+
+**Locations.** Use all 100 [BABILong QA1](https://huggingface.co/datasets/RMT-team/babilong/tree/ee0d588794c7ac098062ee0d247c733d62e94fe2/data/qa1) examples at each of 0k, 1k, 2k, 4k and 8k. Align the original movement sentences in order and verify the latest update for the named person against the supplied answer. Append a base-model answer stem ending in the person's name and “is in the”. Grade the next token. All six possible rooms are one token. At 0k, ARO got 54/100 and OLMo 32/100. Always selecting the room from the last movement sentence gets 53/100. Only 23 of 100 questions at 4k and 58 at 8k have a distant answer. Among those 81, restricting the output to the six rooms gave 14 and 16 correct originals, close to the 13.5 expected from random guessing. The edits swap rooms with another person's distant fact in 61 cases, preserving word counts, and change the single room in the other 20. Reliable person-specific recall remains unproven.
+
+**First-token evidence.** Average the correct answer's first-token log probability over both versions of each pair. Subtract the mean under the common rolling 2,048-token context or under the opposite edit, in nats. Positive values indicate a benefit. These measurements capture probability changes even if greedy decoding fails.
+
+| Distant subset | ARO vs rolling | ARO vs opposite edit | OLMo vs rolling | OLMo vs opposite edit |
+| --- | ---: | ---: | ---: | ---: |
+| Passkey | +4.124 | +2.278 | +3.713 | +0.933 |
+| Passkey with books | +5.343 | +2.182 | +3.785 | +1.132 |
+| BABILong QA1 | −0.033 | +0.071 | −0.480 | +0.028 |
+
+The archive reports means and 95% percentile intervals from 50,000 paired resamples by random key draw, book, or common opening pair of bAbI sentences across splits. QA1 with frequency-preserving swaps alone gives ARO +0.028 [−0.019, +0.081] nats against the opposite edit. Intervals describe variation across these examples, conditional on one training run per model, the prompt, and the chosen lengths. The passkey and book variants share keys, so keep their totals separate.
+
+**Verification and replay.** Each model scored 1,050 originals, 1,050 edits and 272 rolling controls with strict FP32 on H100. Use one causal pass per sequence to check every greedy token against the target until the first mismatch, with CUDA graph replay checked against eager. Incremental CPU decoding reproduced the book example above, a free passkey 2,481 tokens back, failures at 4,613 and 6,590 tokens, and a digit-constrained success at 4,637. A clean source reconstruction reproduced all 32 panel/model results from cached predictions. Modal billed $1.91 for [the public tasks](https://modal.com/apps/avatraxiom/main/ap-4eBPnuQ9IWjyCLNehsTOOr) and [the book control](https://modal.com/apps/avatraxiom/main/ap-0B628Yluek5w710Y7kDJrR). Both apps terminated and the container list was empty.
+
+Open the interactive comparison by rendering the checked-in archive locally. This requires no network or GPU. The controls switch between prompt length and distance to the answer, and between unrestricted and first-token-restricted scoring.
+
+```bash
+PYTHONPATH=src:. .venv/bin/python -m tools.compare_retrieval \
+    --archive configs/retrieval_b01_7b.json --root tmp/retrieval
+# Open tmp/retrieval/recall.html in a browser.
+```
+
+Use a fresh directory for a new measurement. Reusing it validates existing splits and runs only missing work. The first invocation caches digest-checked public sources and PG-19 windows locally. The analysis step uses those files and saved predictions without requesting a GPU.
+
+```bash
+export PYTHONPATH=src:.
+root=tmp/retrieval-b01-7b
+mkdir -p "$root"
+test -f "$root/tokenizer.json" || .venv/bin/modal volume get aro-data scaling_v5/sota_v5_21b/b01/tokenizer.json "$root/tokenizer.json"
+.venv/bin/modal run -m tools.modal_retrieval_eval --root "$root" --tokenizer "$root/tokenizer.json"
+.venv/bin/python -m tools.compare_retrieval --root "$root" --tokenizer "$root/tokenizer.json"
+```

@@ -39,10 +39,35 @@ py_library(
 )
 
 py_library(
+    name = "build_retrieval_panel",
+    srcs = ["build_retrieval_panel.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":build_context_panel",
+        "//src/aro/data:scaling_corpus",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
     name = "compare_base_evals",
     srcs = ["compare_base_evals.py"],
     visibility = ["//tests:__pkg__"],
     deps = ["@pypi//numpy"],
+)
+
+py_library(
+    name = "compare_retrieval",
+    srcs = ["compare_retrieval.py"],
+    data = ["retrieval_report.html"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":build_context_panel",
+        ":build_retrieval_panel",
+        ":modal_context_eval",
+        ":modal_retrieval_eval",
+        "@pypi//numpy",
+    ],
 )
 
 py_library(
@@ -224,6 +249,21 @@ py_library(
 )
 
 py_library(
+    name = "modal_retrieval_eval",
+    srcs = ["modal_retrieval_eval.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":build_retrieval_panel",
+        ":modal_context_eval",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro/train:modal_train",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_train_sota",
     srcs = ["modal_train_sota.py"],
     visibility = ["//tests:__pkg__"],
@@ -323,7 +363,9 @@ pyright_test(
         ":basedpyright_cli",
         ":build_context_panel",
         ":build_developer_sft",
+        ":build_retrieval_panel",
         ":compare_base_evals",
+        ":compare_retrieval",
         ":eval_developer_sft",
         ":modal_build_corpus",
         ":modal_build_posttrain",
@@ -334,6 +376,7 @@ pyright_test(
         ":modal_olmo_train",
         ":modal_posttrain",
         ":modal_posttrain_public_eval",
+        ":modal_retrieval_eval",
         ":modal_train_sota",
         ":olmo_observe",
         ":recover_sft",

@@ -956,6 +956,20 @@ py_test(
 )
 
 py_test(
+    name = "test_retrieval",
+    size = "small",
+    srcs = ["test_retrieval.py"],
+    deps = [
+        "//tools:build_retrieval_panel",
+        "//tools:compare_retrieval",
+        "//tools:modal_context_eval",
+        "//tools:modal_retrieval_eval",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
     name = "test_review_sft",
     size = "small",
     srcs = ["test_review_sft.py"],
@@ -1226,6 +1240,7 @@ pyright_test(
         ":test_rational_ffn_gate",
         ":test_readout_hopper_opt",
         ":test_recover_sft",
+        ":test_retrieval",
         ":test_review_sft",
         ":test_scaling_corpus",
         ":test_scaling_runner",

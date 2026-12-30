@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Distant recall · ARO and OLMo 3</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f6f6f0;
+      color: #152c35;
+      font:
+        16px/1.5 system-ui,
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      max-width: 1080px;
+      margin: auto;
+      padding: 36px 36px 55px;
+    }
+    h1 {
+      font-size: clamp(28px, 4vw, 44px);
+      line-height: 1.1;
+      letter-spacing: -0.045em;
+      margin: 12px 0;
+    }
+    p {
+      margin: 0 0 16px;
+      max-width: 900px;
+    }
+    small,
+    .foot {
+      font-size: 13px;
+      color: #50636a;
+    }
+    header small {
+      font-size: 12px;
+      font-weight: 750;
+      letter-spacing: 0.15em;
+      color: #365f66;
+    }
+    nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin: 22px 0 12px;
+    }
+    label {
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    select {
+      font: inherit;
+      color: inherit;
+      padding: 7px 9px;
+      background: #fff;
+      border: 1px solid #a7b2af;
+      border-radius: 6px;
+    }
+    nav div {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    select:focus {
+      outline: 2px solid teal;
+    }
+    #caption {
+      color: #455959;
+      font-size: 14px;
+      min-height: 24px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.07fr 1.1fr 1.6fr 1.6fr;
+      align-items: center;
+      column-gap: 24px;
+      padding: 6px 21px;
+    }
+    .grid div {
+      min-width: 0;
+    }
+    article {
+      background: #fff;
+      border: 1px solid #d4dbd8;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    section {
+      margin-bottom: 11px;
+    }
+    .col {
+      font-size: 12px;
+      color: #50636a;
+      letter-spacing: 0.05em;
+      font-weight: 650;
+      padding-block: 12px;
+    }
+    .task {
+      background: #e7eeeb;
+      padding-block: 11px;
+      font-size: 16px;
+      font-weight: 700;
+      line-height: 1.25;
+    }
+    .task span {
+      grid-column: span 2;
+    }
+    .data {
+      font-size: 14px;
+    }
+    .bar {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      justify-content: space-between;
+    }
+    .track {
+      height: 10px;
+      background: #f0f2f0;
+      border-radius: 2px;
+      flex: 1;
+      position: relative;
+    }
+    .track:before {
+      position: absolute;
+      content: "";
+      height: 100%;
+      width: 1px;
+      background: #dde4df;
+      left: 50%;
+    }
+    .bar i {
+      display: block;
+      height: 100%;
+      border-radius: 2px;
+      position: relative;
+    }
+    .b {
+      color: #3351a1;
+    }
+    .a {
+      color: #007264;
+    }
+    .a i {
+      background: #008d79;
+    }
+    .b i {
+      background: #516dc2;
+    }
+    .bar b {
+      font-size: 13px;
+      width: 56px;
+      text-align: right;
+      font-weight: 600;
+    }
+    .data + .data {
+      border-top: 1px solid #eff1ee;
+    }
+    .callout {
+      display: flex;
+      gap: 20px;
+      align-items: center;
+      margin: 22px 0;
+    }
+    .example {
+      border-left: 3px solid #008d79;
+      padding-left: 18px;
+      font-size: 15px;
+    }
+    .example b {
+      color: #007264;
+    }
+    .foot {
+      border-top: 1px solid #cedbd7;
+      padding-top: 13px;
+    }
+    .foot p {
+      margin: 0 0 8px;
+    }
+    a {
+      color: #08685e;
+    }
+    #summary {
+      font-size: 13px;
+      margin: 16px 0;
+      color: #465e64;
+    }
+    code {
+      color: #23505a;
+      white-space: nowrap;
+    }
+    h2 {
+      font-size: 18px;
+      margin: 0 0 7px;
+    }
+    strong {
+      font-weight: 650;
+    }
+    @media (max-width: 725px) {
+      main {
+        padding: 20px 12px;
+      }
+      .grid {
+        padding: 8px 10px;
+        column-gap: 8px;
+        grid-template-columns: 1.2fr 1.2fr 1fr 1fr;
+      }
+      .bar {
+        flex-direction: column-reverse;
+        gap: 3px;
+        align-items: stretch;
+      }
+      .bar b {
+        text-align: left;
+        font-size: 12px;
+      }
+      .bar .track {
+        flex: auto;
+        height: 7px;
+      }
+      .col {
+        font-size: 10px;
+      }
+      .task {
+        font-size: 13px;
+      }
+      .data {
+        font-size: 12px;
+      }
+      .example {
+        font-size: 14px;
+      }
+      nav div {
+        gap: 8px;
+      }
+      nav {
+        margin-top: 14px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <small>ARO · B01 &nbsp; / &nbsp; MATCHED PRETRAINING</small>
+      <h1>What survives past 2,048 tokens?</h1>
+      <p>
+        Two frozen models trained on the same 7 billion tokens. ARO and OLMo 3 each have about 718
+        million parameters. Their longest training sequences were 2,048 tokens.
+      </p>
+    </header>
+    <nav>
+      <div>
+        <label
+          >Score
+          <select id="metric">
+            <option value="both">Both versions correct</option>
+            <option value="exact">Original correct</option>
+            <option value="edited">Edited correct</option>
+            <option value="both_formatted">Both correct, first token restricted</option>
+          </select></label
+        ><label
+          >Group by
+          <select id="group">
+            <option value="length">Prompt length</option>
+            <option value="distance">Answer distance</option>
+          </select></label
+        >
+      </div>
+    </nav>
+    <p id="caption"></p>
+    <article id="chart" aria-live="polite"></article>
+    <p id="summary"></p>
+    <div class="callout">
+      <div class="example">
+        <h2>One verified example in book text</h2>
+        ARO generated <b>48312</b> with the final digit 3,039 tokens back. When both earlier copies
+        changed to <b>35314</b>, ARO generated <b>35314</b>. With only the shared last 2,048 tokens, it
+        started a generic sentence.
+      </div>
+    </div>
+    <div class="foot">
+      <p>
+        <strong>Counting rule.</strong> Every decisive fact or passkey in this chart comes before the
+        last 2,048 tokens. Numbers must match completely, with no extra digit. Greedy decoding uses the
+        entire vocabulary unless the restricted option is selected. The book control shares the
+        underlying passkeys, so results stay separate.
+      </p>
+      <p>
+        <strong>Sources.</strong> We used the
+        <a href="https://github.com/epfml/landmark-attention/blob/main/llama/run_test.py"
+          >Landmark Attention</a
+        >
+        prompt and <a href="https://huggingface.co/datasets/RMT-team/babilong">BABILong QA1</a> questions
+        with paired edits and base-model scoring. The passkey is shown twice in a single marked passage.
+        The PG-19 background substitution is a follow-up check. These are custom measurements on public
+        tasks.
+      </p>
+    </div>
+  </main>
+  <script>
+    const data = __ARCHIVE__;
+    const el = (id) => document.getElementById(id),
+      models = ["aro-7b", "olmo3-7b"],
+      suites = [
+        ["passkey", "Passkey · repeated filler"],
+        ["book", "Passkey · PG-19 book text"],
+        ["qa1", "BABILong · latest location"],
+      ];
+    const notes = {
+      both: "Count a pair when both answers are correct after changing only earlier text. The last 2,048 tokens are identical.",
+      exact: "Count the original answers alone. Correct guesses can contribute to this score.",
+      edited:
+        "Count the answers after editing the earlier number or location. The recent text stays the same.",
+      both_formatted:
+        "Follow-up check. Only the first token is restricted to digits 1–9 or the six room names. The model must still pick the right one.",
+    };
+    function fmt(x) {
+      return x.toLocaleString("en-US");
+    }
+    function range(ab) {
+      return ab.map(fmt).join("–");
+    }
+    function draw() {
+      const k = el("metric").value,
+        group = el("group").value;
+      el("caption").textContent = notes[k];
+      const cell = (r, i) => {
+        const n = r.n,
+          h = r[models[i]][k],
+          p = (h * 100) / n;
+        return (
+          '<div class="bar ' +
+          (i ? "b" : "a") +
+          '" title="' +
+          p.toFixed(1) +
+          '%"><div class="track"><i style="width:' +
+          p +
+          '%"></i></div><b>' +
+          h +
+          " / " +
+          n +
+          "</b></div>"
+        );
+      };
+      let html =
+        '<div class="grid col"><div>INPUT TOKENS</div><div>ANSWER DISTANCE</div><div class="a">ARO</div><div class="b">OLMo 3</div></div>';
+      for (const [prefix, title] of suites) {
+        const all = data.beyond_2048[prefix];
+        html +=
+          '<section><div class="grid task"><span>' +
+          title +
+          "</span>" +
+          models
+            .map(
+              (m, i) =>
+                '<div class="' +
+                (i ? "b" : "a") +
+                '">' +
+                ((all[m][k] * 100) / all.n).toFixed(1) +
+                "% &nbsp; <small>" +
+                all[m][k] +
+                "/" +
+                all.n +
+                "</small></div>",
+            )
+            .join("") +
+          "</div>";
+        function row(a, b, r) {
+          html +=
+            '<div class="grid data"><div>' +
+            a +
+            "</div><div>" +
+            b +
+            "</div>" +
+            cell(r, 0) +
+            cell(r, 1) +
+            "</div>";
+        }
+        if (group === "length")
+          for (const [s, v] of Object.entries(data.splits)) {
+            if (!v.distant || !s.startsWith(prefix + "-")) continue;
+            row(range(v.distant_length), range(v.distant_distance), {
+              n: v.distant,
+              ...Object.fromEntries(models.map((m) => [m, v[m].distant])),
+            });
+          }
+        else {
+          row("Pooled", "2,049–4,096", data.beyond_2048[prefix + "-2049-4096"]);
+          row("Pooled", "4,097+", data.beyond_2048[prefix + "-4097+"]);
+        }
+        html += "</section>";
+      }
+      el("chart").innerHTML = html;
+      el("summary").textContent =
+        k === "both"
+          ? "The book control uses the same keys and positions as the repeated-filler task. Only the background text changes."
+          : "Percentages pool the cases in each task. Bars show the fraction correct within each row.";
+    }
+    el("metric").onchange = el("group").onchange = draw;
+    draw();
+  </script>
+</html>

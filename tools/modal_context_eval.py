@@ -143,7 +143,8 @@ def _disable_gqa(*_args: object) -> bool:
     return False
 
 
-def _load(i: int) -> Forward | StaticInferenceSession:
+def load_context_model(i: int) -> Forward | StaticInferenceSession:
+    """Verify and restore one frozen checkpoint from the read-only evaluation mounts."""
     if MODELS[i] == "olmo3-7b":
         olmo = olmo_observe.load_cooled()
 
@@ -237,12 +238,25 @@ def _layerwise(session: StaticInferenceSession, rows: list[Row], total: int) -> 
 
 
 def _bucket(forward: Forward | StaticInferenceSession, rows: list[Row]) -> list[float]:
-    """Right padding never precedes a scored token. Replay a fixed graph for each document."""
     total = max(len(ids) for _, ids, _ in rows) - 1
     if isinstance(forward, StaticInferenceSession) and total > 24576:
         return _layerwise(forward, rows, total)
+    scores = score_continuations(forward, rows)
+    return [float(scores[j, 0, :k].sum()) for j, (_, _, k) in enumerate(rows)]
+
+
+def score_continuations(
+    forward: Forward | StaticInferenceSession, rows: list[Row], options: tuple[int, ...] = (),
+) -> torch.Tensor:
+    """Replay one graph per shape. Only right padding follows the scored tokens.
+
+    Channels are token NLL and log normalization, optionally followed by the
+    full-vocabulary argmax and one log probability per candidate token.
+    """
+    total = max(len(ids) for _, ids, _ in rows) - 1
     labels = max(k for _, _, k in rows)
     width = total - min(len(ids) - k - 1 for _, ids, k in rows)
+    choices = torch.tensor(options, device="cuda", dtype=torch.long)
     x = torch.full((1, total), 32, device="cuda", dtype=torch.long)
     pos = torch.empty(labels, device="cuda", dtype=torch.long)
     y = torch.empty((1, labels, 1), device="cuda", dtype=torch.long)
@@ -264,7 +278,10 @@ def _bucket(forward: Forward | StaticInferenceSession, rows: list[Row]) -> list[
             lp = tail.index_select(1, pos - (total - width))
         else:
             lp = forward(x, pos, width)
-        return torch.stack((-lp.gather(-1, y).flatten(), lp.logsumexp(-1).flatten()))
+        checks = torch.stack((-lp.gather(-1, y).flatten(), lp.logsumexp(-1).flatten()))
+        if not options:
+            return checks
+        return torch.cat((checks, lp.argmax(-1).float(), lp[0].index_select(-1, choices).T))
 
     feed(rows[0])
     reference = score()
@@ -283,7 +300,7 @@ def _bucket(forward: Forward | StaticInferenceSession, rows: list[Row]) -> list[
     scores = torch.stack(outputs).cpu().double()
     if not torch.isfinite(scores).all() or scores[:, 1].abs().max() > 1e-4:
         raise ValueError("Invalid distribution")
-    return [float(scores[j, 0, :k].sum()) for j, (_, _, k) in enumerate(rows)]
+    return scores
 
 
 def swap_prefix(rows: list[Row]) -> list[Row]:
@@ -347,7 +364,7 @@ def worker(i: int, payload: bytes, levels: list[Measurement]) -> Iterator[dict[s
     gpu = torch.cuda.get_device_name()
     if "H100" not in gpu:
         raise ValueError(gpu)
-    forward = _load(i)
+    forward = load_context_model(i)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     for n in dict.fromkeys([2048, *levels]):
@@ -499,6 +516,12 @@ def _cached(root: Path, file: str, digest: str, *, compressed: bool = False) -> 
     if not path.exists():
         _ = path.write_bytes(payload)
     return payload
+
+
+def pg19_windows(root: Path) -> list[Row]:
+    """Return the same 29 verified B01 windows used by the matched length sweep."""
+    payload = _cached(root, "aro.z", DIGESTS[0], compressed=True)
+    return cast("dict[str, list[Row]]", json.loads(zlib.decompress(payload)))["32768"]
 
 
 def _launch(root: Path, i: int, order: list[int], requested: tuple[Measurement, ...]) -> None:

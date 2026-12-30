@@ -583,11 +583,14 @@ def _collector(
 def _diverging_config(
     *, guard_limit: int, segment_end_batch: int | None = None, lineage_sha256: str = ""
 ) -> OnlineRlConfig:
-    """Pair a huge LR with a tight clip range, so every second minibatch violates the guard."""
+    """Pair a high LR with a tight clip range, so every second minibatch violates the guard.
+
+    A much higher LR overflows on some CPUs before the guard triggers.
+    """
     return OnlineRlConfig(
         num_rollout_batches=4,
         segment_end_batch=segment_end_batch,
-        peak_lr=5e-1,
+        peak_lr=1e-1,
         lineage_sha256=lineage_sha256,
         policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
         max_clip_frac=0.0,

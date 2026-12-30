@@ -192,7 +192,7 @@ require a separate panel.
 ## Replay the V5 checkpoint decision
 
 Use the configuration and [saved assessment digests](../../configs/posttrain/PREFERENCE_V2_AUDIT.md#v5-simpo-v3-results)
-for the run. Use revision `51052a2` for v2 replay or `9e84a89` for v3.
+for the run. Use revision `5369e90` for v2 replay or `e0b0d95` for v3.
 For the 64-step targeted run, point `PREF` at the training attempt's private
 `pref/` directory and `DEV32` and `DEV64` at the corresponding `eval/` directories.
 Only the JSON and JSONL artifacts are needed. Keep the directory names and

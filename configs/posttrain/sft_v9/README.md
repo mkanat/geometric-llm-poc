@@ -4,7 +4,7 @@ Fetch the [replay tag](../README.md#replay-a-historical-run) before exporting th
 
 ## Private two-pass trial
 
-The [trial](../SFT_V9_TRIAL.md) has a separate input snapshot at revision `3ce114928ff1`. Its parent, `b800cd3c96d6bd23714ef7e266818cc9f9d26aef`,
+The [trial](../SFT_V9_TRIAL.md) has a separate input snapshot at revision `0145a907b968`. Its parent, `2b8eac910d9fa0446f0cdc5e3011a0a7bb1761c5`,
 preserves the generated pool before trial exclusions. The original 50
 upstream files are still required. Use a private mirror or supply `--fetch`
 if a pinned upstream file is missing. From the repository root, run
@@ -13,7 +13,7 @@ if a pinned upstream file is missing. From the repository root, run
 umask 077
 mirror="$PWD/tmp/sft9/work/recovery-mirror"
 dst=$(mktemp -d)
-git archive 3ce114928ff1 | tar -x -C "$dst"
+git archive 0145a907b968 | tar -x -C "$dst"
 cd "$dst"
 PYTHONPATH="$PWD/src:$PWD" uv run --no-project --python 3.15.0rc3 \
   --with numpy==2.5.5 --with tokenizers==0.23.3 \
@@ -62,7 +62,7 @@ including the 137 rows withheld in that audit and the 350 additional
 [diagnostic holds](../SFT_V9_DIAGNOSIS.md). It cannot authorize training.
 The current generators have changed. Reproduce the historical corpus with
 the original adapters and generators on the frozen revision below.
-Its parent `92ffa5291584d0453234c62365953492474684d6` preserves the
+Its parent `4afc3430f2304fd1ae00dd446f032d495a2865a4` preserves the
 original recovery without the subsequent decisions or private order option.
 
 ## Offline decision replay
@@ -75,7 +75,7 @@ vote coverage, assignments, agreement checks, holds and supply calculation.
 ```sh
 umask 077
 dst=$(mktemp -d)
-git archive 40d33a4627a4 | tar -x -C "$dst"
+git archive 574fa5a83fe1 | tar -x -C "$dst"
 cd "$dst"
 export PYTHONPATH="$PWD/src:$PWD"
 python3 -B -m tools.review_sft --second-look --out "$dst/review-history"
@@ -140,7 +140,7 @@ python3 -B -m tools.review_sft --second-look \
 
 ## Repaired template diagnostic
 
-Use revision `b800cd3c96d6` for the
+Use revision `2b8eac910d9f` for the
 repaired generator. From the repository root export it to a new directory.
 This diagnostic needs the checked-in tokenizer and generator selections
 only. Once the interpreter and packages are cached it works offline.
@@ -148,7 +148,7 @@ only. Once the interpreter and packages are cached it works offline.
 ```sh
 umask 077
 dst=$(mktemp -d)
-git archive b800cd3c96d6 | tar -x -C "$dst"
+git archive 2b8eac910d9f | tar -x -C "$dst"
 cd "$dst"
 export PYTHONPATH="$PWD/src:$PWD"
 uv run --no-project --python 3.15.0rc3 --with numpy==2.5.5 --with tokenizers==0.23.3 \

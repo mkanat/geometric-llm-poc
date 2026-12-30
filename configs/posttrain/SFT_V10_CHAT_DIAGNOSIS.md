@@ -99,4 +99,4 @@ No training or locked scoring was performed for this diagnosis.
 The wording design digest begins `959c69aa56ba`. Local diagnostic scripts
 and private outputs are under `tmp/sft10/narrow/`. The historical panel
 digest begins `15ded07969ab`. Use the original source snapshot on
-`24fbe850560b` for historical replay.
+`6e9ce82e6bb9` for historical replay.

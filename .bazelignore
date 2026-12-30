@@ -5,6 +5,4 @@ checkpoints
 data
 results
 src/aro/lean/.lake
-src/observer/lean/.lake
-src/observer/lean/euclidean/.lake
 tmp

@@ -95,7 +95,7 @@ Among qualifying checkpoints compare the one with more correct generations to V5
 
 The production build on 29 December scanned all 823,088 user turns in the V5 parent, replaced seven matches and cleared all 4,096 branches against the public cache. The packing preview and production data matched. The older offline fixture above used different rows. Use the production manifest to reproduce the measurements below.
 
-- Use revision `f68ec02` for training and `d054a1d` for paired assessment. Follow the [training commands](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) at those revisions. The parent was V5 `f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643`.
+- Use revision `4603b5b` for training and `67c5528` for paired assessment. Follow the [training commands](../../src/aro/POST_TRAINING.md#9-aro-review-walkthroughs) at those revisions. The parent was V5 `f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643`.
 - The [build](https://modal.com/apps/avatraxiom/main/ap-Hdifh9c5irMUrrruzxh6bM) published `posttrain/data/pt_cd2_v5_pref_v2` on `aro-runs`, manifest SHA-256 `a8d034c80b5cac3f24351598c4a0d1cbbfe9e395d6d8f7be2fc087141bbb529f`.
 - The [training run](https://modal.com/apps/avatraxiom/main/ap-OirJSjgz7f7041IwCHGD84) used a single H100, peak LR 3 × 10⁻⁶, SimPO β = 2, γ = 0.5 and chosen anchor 0.1. It completed 64 of 64 updates with no skips, 2,048 unique pairs, 83,334 chosen and 82,543 rejected targets. Cropping padding reduced executed positions to 999,424. The worker used 143 seconds including startup, probes and saves. Gradients clipped on 51 updates, including all of the first 32 and none of the last six. All seven numerical probes passed.
 - Under `posttrain/aro717_v5_c8_cd2_pt_v5_pref_v2_90a16c43/pref/`, the SHA-256 digests of `checkpoint_step_000032.pt` and `checkpoint_step_000064.pt` are `5171612184223dd1c8bc0cef5952ab07864cfaa141b03791ae9990cefc05eaa0` and `f4c7a8e4da15845c835607bb809559727685bd16a5224759a431325245ea95cc`. The corresponding resume file digests are `cedff703933baa8bfdfda00c0f917904d30026266039691a4c21d3df42191525` and `87d5ba4f29d682f167f2b9a299c49af05db1006421bcf5601c514cb0686b36a1`.
@@ -130,7 +130,7 @@ Every training pair with a line break in only one answer preferred that answer (
 
 The strict FP32, readout v2 development panel with seed 42 and a 1,024-token cap has SHA-256 `6a2167192f207228db1b3eba8592e0f2669b276b2c3760248ccae7b3a8fb528d`. All three numerical and graph decode checks passed. Each model was scored once. Both comparisons used identical V5 reports and answers, verified retention evidence, 262,144 raw targets, and 10,000 paired resamples by prompt and by family. The independent grader agreed on all 384 distinct answers.
 
-[Replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) at revision `51052a2` using the private training metadata above and these directories under `aro-runs:/posttrain/`. Check each `assessment.json` against its digest.
+[Replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) at revision `5369e90` using the private training metadata above and these directories under `aro-runs:/posttrain/`. Check each `assessment.json` against its digest.
 
 | Attempt | SHA-256 |
 | --- | --- |
@@ -177,7 +177,7 @@ Per-token negative log likelihood averaged over the 128 prompts fell from 0.400 
 
 ### Training and replay
 
-Use revision `9e84a89` and the [preference training commands](../../src/aro/POST_TRAINING.md#preference-training-preference-review). For an existing run, [replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) using the saved files on `aro-runs`.
+Use revision `e0b0d95` and the [preference training commands](../../src/aro/POST_TRAINING.md#preference-training-preference-review). For an existing run, [replay the decision](../../tools/preference_audit/README.md#replay-the-v5-checkpoint-decision) using the saved files on `aro-runs`.
 
 - The [build](https://modal.com/apps/avatraxiom/main/ap-TIQASsDFVgPp7hfb6wRx2L) published `posttrain/data/pt_cd2_v5_pref_v3`, manifest SHA-256 `872a14b10be19fd2b1358cb68a8a992ffbc7162c61eedcacb0b2f9cd47c4304a`. All 4,096 branches cleared the public cache. The final packed masks and IDs matched the preview.
 - The [H100 run](https://modal.com/apps/avatraxiom/main/ap-4CuUsvgZ6EnZMotzuf8qPH) completed 64 updates without skips in 189.34 seconds. All seven numerical probes passed. The displacement warning was already present on V5. The gradient norm exceeded the clipping threshold on all 64 updates, including cooldown. The 83,305 chosen and 82,454 rejected targets reconcile with the 2,048 pairs. Trimming padding saved 76.2% of the 4,194,304 positions in a full-length run.
@@ -190,7 +190,7 @@ Use revision `9e84a89` and the [preference training commands](../../src/aro/POST
 | `checkpoint_step_000064.pt` | `421ebc6651bb0b65718bfb2aafc19eec098dda998a57ec455cc85816e82bd551` |
 | `resume_step_000064.pt` | `94235afcd83d2270ee2c73ef8cb3494a9b44c3b4e2181399d59d27b1a9c77c2b` |
 
-Both evaluations passed the numerical and graph decode checks. The prompt roster, V5 report and V5 preference answers matched the v2 baseline byte for byte. The independent grader agreed on all 384 preference generations across V5 and both v3 checkpoints. We verified the retention receipts against the same inputs, including 262,144 raw targets. The decision replay used 10,000 paired resamples by prompt and by family. Revision `4ff4b97` also blocks preference development decisions with missing retention scores. Replaying with that check produced the identical decision receipt.
+Both evaluations passed the numerical and graph decode checks. The prompt roster, V5 report and V5 preference answers matched the v2 baseline byte for byte. The independent grader agreed on all 384 preference generations across V5 and both v3 checkpoints. We verified the retention receipts against the same inputs, including 262,144 raw targets. The decision replay used 10,000 paired resamples by prompt and by family. Revision `1134e43` also blocks preference development decisions with missing retention scores. Replaying with that check produced the identical decision receipt.
 
 | Assessment under `aro-runs:/posttrain/` | SHA-256 of `assessment.json` |
 | --- | --- |

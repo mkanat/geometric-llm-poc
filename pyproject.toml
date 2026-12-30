@@ -1,7 +1,10 @@
 [project]
-name = "axiomatic-observer-ai"
+name = "geometric-llm-poc"
 version = "0.1.0"
 description = "Axiomatic Relational Observer (ARO) — Euclidean Sim(N)-equivariant AI architecture"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.15.0rc3"
 dependencies = [
     "torch",
@@ -20,8 +23,6 @@ dev = [
     "pytest-cov",
     "pytest-xdist",
     "ruff",
-    "space-ai",
-    "z3-solver>=5.5.0.0",
 ]
 
 [build-system]
@@ -32,7 +33,6 @@ build-backend = "hatchling.build"
 packages = ["src/aro"]
 
 [tool.uv.sources]
-space-ai = { url = "https://github.com/mkanat/space-ai/archive/ab9829b6d7572313090315448db5c202912fdd04.tar.gz" }
 torch = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
@@ -42,7 +42,7 @@ explicit = true
 
 [tool.ruff]
 # Each Bazel lint action sees a single source without sibling initializers.
-namespace-packages = ["src/observer", "src/aro"]
+namespace-packages = ["src/aro"]
 target-version = "py315"
 extend-exclude = [".venv", "data", "checkpoints", "results", "lean"]
 force-exclude = true
@@ -100,7 +100,7 @@ extend-select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["aro", "experiments", "observer", "space", "tests", "tools"]
+known-first-party = ["aro", "tests", "tools"]
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-type-checking]

@@ -29,7 +29,7 @@ Dev promotion is credible for its own tasks. On the 128-case domains, v4 → v5 
 
 ### The loose drop is a scoring artifact
 
-The old scorer at git revision `43fa2f4`, function `_ifeval_loose_variants`, supplied empty strings even when trimming a single-line answer. Current `src/aro/train/posttrain_public_eval.py` lines 96–148 require visible content and skip empty trims. I ran its `score_ifeval_item` on all 1,082 responses. It reproduces every stored v5 result. Base is shown as archived only.
+The old scorer at git revision `5f6f705`, function `_ifeval_loose_variants`, supplied empty strings even when trimming a single-line answer. Current `src/aro/train/posttrain_public_eval.py` lines 96–148 require visible content and skip empty trims. I ran its `score_ifeval_item` on all 1,082 responses. It reproduces every stored v5 result. Base is shown as archived only.
 
 | Same v2 scorer | v4 | v5 | Difference |
 |---|---:|---:|---:|

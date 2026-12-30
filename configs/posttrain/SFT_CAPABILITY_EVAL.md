@@ -57,7 +57,7 @@ about natural help, generalization or readiness for later stages.
 1. Use the same code, tokenizer, prompt roster, generation budget,
    precision and retention inputs for every checkpoint. Recompute the
    controls. Historical results use a different panel digest. For the
-   historical code use revision `24fbe850560b`.
+   historical code use revision `6e9ce82e6bb9`.
 2. Report the original primary statistic and thresholds alongside
    `capabilities` by domain and family. Inspect both-correct, one-correct
    and neither-correct pair counts. A constant preference can win half

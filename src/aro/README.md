@@ -1,6 +1,6 @@
 # Axiomatic Relational Observer (ARO)
 
-A prototype neural architecture in **arbitrary $N$ dimensions** ($\mathbb{R}^N$, $N \ge 1$) derived directly from the relational axioms of *Space From Reason Alone* (`../axioms/scalene_space/space_from_any_triangle.md`, §§1–24).
+A prototype neural architecture in **arbitrary $N$ dimensions** ($\mathbb{R}^N$, $N \ge 1$) derived directly from the relational axioms of [*Space From Reason Alone*](https://mkanat.github.io/axioms/space/space_from_reason_alone.html) (§§1–24). [The Mathematics of the Axiomatic Relational Observer](https://mkanat.github.io/axioms/ai/aro/aro_math.html) explains the model.
 
 Rather than handing a neural network a warped, basis-privileged representation space and hoping gradient descent approximates logic, ARO enforces the paper's geometric and relational axioms **by construction**—100% formally verified in **Lean 4** (`lean/AxiomaticAI.lean`, Parts 1–11, zero `sorry`s) and empirically evaluated head-to-head against parameter-matched Standard Transformers and GPT baselines on a CPU-only AMD Ryzen 9 9950X (Python 3.15, PyTorch 2.15 CPU, AVX-512 BF16 + `torch.compile`).
 
@@ -69,7 +69,7 @@ Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,09
 | **Final Step 1500 Val Loss / Perplexity** | `2.772` / `16.00` | `2.381` / `10.81` | `2.391` / `10.93` | **`2.314` / `10.11`** (`-1.54` ppl) | `2.455` / `11.65` |
 | End-to-End $\text{Sim}(8)$ Error ($50\times$ + `+100` + $O(8)$) | `7.25e-05` | `8.39e-05` | `3.81e-05` | **`3.81e-05`** (`< 1e-10` fp64) | Not invariant |
 
-### Track 2B: Observable Natural-Language Reasoning & Length Extrapolation (evaluator removed after `69aaffc`)
+### Track 2B: Observable Natural-Language Reasoning & Length Extrapolation (evaluator removed after `9f484bb`)
 
 Evaluating the trained `L = 128` checkpoints head-to-head with baked-in per-item geometric observation reports for **both right and wrong answers** (`top_k = 5`, full traces saved in [`results/track2b_reasoning.json`](../../results/track2b_reasoning.json) and [`results/aro_observation_report.txt`](../../results/aro_observation_report.txt)):
 

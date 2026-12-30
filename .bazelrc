@@ -13,8 +13,8 @@ build --verbose_failures
 test --test_output=errors
 test --test_summary=terse
 
-# Measure the two runtime trees and exclude type-checking targets.
-coverage --instrumentation_filter=^//src/(aro|observer)[/:]
+# Measure the runtime tree and exclude type-checking targets.
+coverage --instrumentation_filter=^//src/aro[/:]
 coverage --test_tag_filters=-no-coverage,-pyright
 
 # Opt into future Bazel defaults (green-field setup).

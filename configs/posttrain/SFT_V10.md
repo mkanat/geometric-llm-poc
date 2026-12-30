@@ -313,7 +313,7 @@ download into an empty directory reproduced all eight file hashes and the
 per-update mask schedule. This restores the exact training inputs without
 repeating the reviews. It depends on access to the private volume.
 
-Revision `9457a7511abf` preserves the reviewed runtime and plan. A clean checkout of that commit
+Revision `bf8cc85d121e` preserves the reviewed runtime and plan. A clean checkout of that commit
 with the project environment and volume access can verify the data as
 follows. Use a new working directory for the restored release.
 
@@ -340,7 +340,7 @@ PY
 
 ### Restoring the finished model
 
-Revision `4dffa26f6b3a`
+Revision `500c3ad16f72`
 contains the optimized source, corrected kernel, pilot evidence, both
 training plans, step logs, final milestone, probe reports and checkpoint
 receipts. A clean export reproduced the full audit and CPU model reload.
@@ -366,7 +366,7 @@ file=checkpoint_step_004260.pt
 ```
 
 The scoring summary, scripts and billing receipts are at revision
-`24fbe850560b`. The private volume holds the
+`6e9ce82e6bb9`. The private volume holds the
 complete development evidence in
 `posttrain/aro717-cd2-v10-hopper2/evaluations/v10-dev01/`. See
 `tmp/sft10/eval/README.md` at that revision for the frozen scorer and

@@ -85,7 +85,7 @@ comparison includes the earlier development samples.
 ## Run record
 
 The [original Modal app](https://modal.com/apps/avatraxiom/main/ap-F2tEAui37EW5VmsJTE4Q74)
-used revision `895245e`. Both ARO archives were saved before the local
+used revision `0c58383`. Both ARO archives were saved before the local
 entrypoint exited with a network error while fetching the controls.
 The [L4 retry](https://modal.com/apps/avatraxiom/main/ap-W0fptbgX66x3Zait0Yg3rc)
 reverified all inputs and changed only network availability for result

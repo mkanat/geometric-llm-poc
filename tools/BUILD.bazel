@@ -318,20 +318,9 @@ py_library(
     deps = ["//src/aro/train:posttrain_confirmation"],
 )
 
-py_library(
-    name = "run_observer",
-    srcs = ["run_observer.py"],
-)
-
 exports_files(
-    [
-        "modal_train_sota.py",
-        "run_observer.py",
-    ],
-    visibility = [
-        "//src/observer:__pkg__",
-        "//tests:__pkg__",
-    ],
+    ["modal_train_sota.py"],
+    visibility = ["//tests:__pkg__"],
 )
 
 py_library(
@@ -382,7 +371,6 @@ pyright_test(
         ":recover_sft",
         ":replay_sft_preview",
         ":review_sft",
-        ":run_observer",
         ":runfiles",
         ":tools",
         ":update_lock",

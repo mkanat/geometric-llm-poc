@@ -4,7 +4,7 @@ Read with [the experiment ledger](EXPERIMENT_LEDGER.md) and [scaling protocol](S
 
 ## Stage 5 audit
 
-Use the `stage5_olmo3_wave5*` artifacts in `tmp/scripts/p1_p2_results/` at revision `8b3e15d`, plus the Stage 3B control and P3 L states. Preserve the earlier comparator ruling and qualification attempts.
+Use the `stage5_olmo3_wave5*` artifacts in `tmp/scripts/p1_p2_results/` at revision `125b528`, plus the Stage 3B control and P3 L states. Preserve the earlier comparator ruling and qualification attempts.
 
 - 5A v3 passed 9/9 eager and 9/9 SDPA steps. Across both paths the maxima for gradient relative L2, relative loss and absolute probability error were 3.024e−6, 1.490e−7 and 5.409e−8 (rounded up). The instantiated Z15 M/L totals are 15,370,402 and 46,230,022. Replace the hard-coded ARO references in the next audit. OLMo 3 totals 15,397,248 and 46,218,816 differ by +0.175% and −0.024%. XL 73,769,600 is the OLMo target only.
 - The OLMo comparator used unfused AdamW. Stage 2b ARO uses StrictFusedAdamW. P3 L and Stage 3B M are historical controls with different runtimes. Their pure throughputs of 27.5k and 100.4k tok/s compare with OLMo L/M 54.6k and 148.2k. The Stage 2b L 54.5k figure is a profile. Measure entire runs before claiming parity.

@@ -278,13 +278,6 @@ py_test(
 )
 
 py_test(
-    name = "test_observer_index",
-    size = "small",
-    srcs = ["test_observer_index.py"],
-    data = ["//src/observer:index_sources"],
-)
-
-py_test(
     name = "test_olmo_pilot",
     size = "small",
     srcs = ["test_olmo_pilot.py"],
@@ -1196,7 +1189,6 @@ pyright_test(
         ":test_kernels",
         ":test_modal_cd2_sft",
         ":test_modal_train",
-        ":test_observer_index",
         ":test_olmo_pilot",
         ":test_packed_eod",
         ":test_phase3_core",

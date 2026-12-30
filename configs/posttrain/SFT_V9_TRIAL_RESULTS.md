@@ -98,7 +98,7 @@ audits, charges and serialized schedule and checked the revised decoder
 and transfer controls. All 110 selected tests passed. Approval
 `bd416680ba7f4600f481dfd7b256c1c0840f06b188c52500d6bca3c061b1c3dc`
 requires new end-to-end measurements. The source is at revision
-`597ec7ca89e9`.
+`1f6247919424`.
 
 Use strict FP32 and cooled CD2. Preserve checkpoints
 at steps 395, 790, 1,185 and 1,580. Only step 1,580 can challenge v5.
@@ -144,7 +144,7 @@ refused the optimizer trial. Keep these receipts. A faster decoder must
 earn independent approval and new measured rates before use.
 
 The original implementation is preserved at revision
-`3c8ec848ac0c`. Later uploads of this same corpus
+`6b107346efde`. Later uploads of this same corpus
 use `posttrain/aro717-cd2-v9/releases/APPROVAL/pt_cd2_v9_trial_01` so
 each reviewed implementation retains its original evidence and costs.
 

@@ -310,7 +310,7 @@ do not estimate defects in the candidate.
 
 The [recovery bundle](sft_v9/README.md) records source coordinates,
 ballots, exclusions, test additions, generator draws, B01 and the exact
-preview order. Revision `8de4556702e1`
+preview order. Revision `fd45b11b46fb`
 retains preview 2. I verified all 50 public source revisions, file sizes and
 digests and separately fetched a missing HelpSteer2 shard. From a clean
 export of that commit I recovered the 12 input streams, configuration,
@@ -467,7 +467,7 @@ These small, intentionally difficult panels test the procedure. They give
 no estimate of corpus quality or certainty about unseen families. Replaying the old ballots reproduces all 25 source cells,
 including 1,070 records without second judgments. The revised gate rejects them.
 
-The [recovery snapshot](sft_v9/README.md) at `92ffa5291584` restored 16 files totaling 517,585,862 bytes from
+The [recovery snapshot](sft_v9/README.md) at `4afc3430f230` restored 16 files totaling 517,585,862 bytes from
 the pinned sources, including the input preview before these holds. It
 preserves historical decisions without raw reviewer notes. No bulk recheck,
 packed release or SFT run follows from this audit.

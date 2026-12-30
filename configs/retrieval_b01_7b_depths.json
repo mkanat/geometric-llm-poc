@@ -1,0 +1,1264 @@
+{
+  "weights": {
+    "aro717_v5_c8_7b_ext/step_053400.pt": "14a8232b2daae3f66df9c1d7b6b0d894ebc40d8290b60956468a16f301d87dcb"
+  },
+  "tokenizer": "0201d164423dff8948a319242d84011791257e485091bdeeca1e4b0d31889849",
+  "sources": {
+    "landmark": "80d1c8b50e27bd35e5f183d23d2dde2aeabbcf995600e89d040c2a53a355bee6",
+    "pg19": "579ea551ad6623dc6c4eceddd53bad3efa0416652ac007373c9035418a93cfe8"
+  },
+  "splits": {
+    "landmark-512": {
+      "distance": 512,
+      "input_tokens": 607,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "1accf5bfd9e91820e0db96d6947368f6700c9d79f1d1e1b14d349f0467e7f1ae",
+      "scores_sha256": "117030a2a786ed716879a90f88a6adde6140160802e8c223ccce1c5c463f2123"
+    },
+    "landmark-1024": {
+      "distance": 1024,
+      "input_tokens": 1119,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "86390db4d76ffe36bcf071be3b2f42ff9977b34b398a78815cd7f3b3d5c666f0",
+      "scores_sha256": "a263fd5356e090e32bf494e863ab01a12c3ebd0eb5a2d1aaea54ccb445a75a02"
+    },
+    "landmark-2048": {
+      "distance": 2048,
+      "input_tokens": 2143,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "83f319974973b02b61e6062055bd8f1af88003d06dd827f8e5374c52eab59a0f",
+      "scores_sha256": "d7e5b8a0e188779303be8659b0dd5cd37682678cba29af7c7f3b632e19cfeaac"
+    },
+    "landmark-2560": {
+      "distance": 2560,
+      "input_tokens": 2655,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "f6aac8006313236dc979c86427dcde21a5f7fb44e8b66eafb80275115c9ca445",
+      "scores_sha256": "78ea6793b54ab52997f42b9009e74fc8e27ad883d1fbaa3e99033d9d8ac59e4e",
+      "causal_nats": [
+        3.924725,
+        3.799323,
+        4.044479
+      ],
+      "rolling_gain_nats": [
+        7.181995,
+        7.018249,
+        7.341288
+      ]
+    },
+    "landmark-3072": {
+      "distance": 3072,
+      "input_tokens": 3167,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "00f300b293155e140bc3f5e513f0340c6fe7a1cd0e7e92e8ec0b1a42a82a8e22",
+      "scores_sha256": "809bdde70696188e55aeee8ab2bc62bb73511b1e1969713efc6670e268e142ec",
+      "causal_nats": [
+        3.996197,
+        3.867388,
+        4.120701
+      ],
+      "rolling_gain_nats": [
+        7.176001,
+        7.011782,
+        7.335346
+      ]
+    },
+    "landmark-3584": {
+      "distance": 3584,
+      "input_tokens": 3679,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "0805cfa6cb1438a9f91f1c9a99336a46d0bed05336c5b1fbfbd9a8aa7d1d91fa",
+      "scores_sha256": "c64fb7207528dcdfeb5da8e20a70af955b5b1d5f09a7e78a3bfee385d8e9ddf0",
+      "causal_nats": [
+        4.014804,
+        3.888101,
+        4.135512
+      ],
+      "rolling_gain_nats": [
+        7.137999,
+        6.971833,
+        7.299018
+      ]
+    },
+    "landmark-3840": {
+      "distance": 3840,
+      "input_tokens": 3935,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "341ac0309544fec2bbd575d76414f69883ea41f1ad79590eaddf2365fe550af5",
+      "scores_sha256": "9b69f693593be83e9a6e5412eb77b8c00e392c13a30748df81f7d7187a6869a5",
+      "causal_nats": [
+        4.002217,
+        3.876099,
+        4.122792
+      ],
+      "rolling_gain_nats": [
+        7.12125,
+        6.954739,
+        7.283978
+      ]
+    },
+    "landmark-4096": {
+      "distance": 4096,
+      "input_tokens": 4191,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "440f2faa031e5bd1515df50722042e055975254cf05491c4b5d6a2abf98eebb3",
+      "scores_sha256": "5c714a0d6bb089fd82b91d7a3168b2ba80e63cb8099312042045a2de4755a311",
+      "causal_nats": [
+        4.025689,
+        3.901262,
+        4.142706
+      ],
+      "rolling_gain_nats": [
+        7.120125,
+        6.951509,
+        7.284888
+      ]
+    },
+    "landmark-4352": {
+      "distance": 4352,
+      "input_tokens": 4447,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "f4968d88a347268b6656d644001a8fc2751aa34f4a5055bd45ffa5b80f104bfd",
+      "scores_sha256": "b172bfb05a50c2cdcf2b1660c81e3fa41a9838ae30e8545224322c947ed9c4d8",
+      "causal_nats": [
+        4.069598,
+        3.941534,
+        4.189394
+      ],
+      "rolling_gain_nats": [
+        7.106206,
+        6.934732,
+        7.273164
+      ]
+    },
+    "landmark-4480": {
+      "distance": 4480,
+      "input_tokens": 4575,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "f5438efc9660b2533f23302800acd715d4387d8054b8ab89c26679c321565e31",
+      "scores_sha256": "93e4e4227eef7f9faeefae0deaeabc76b9ffc85744c1d759004706a53d8780d7",
+      "causal_nats": [
+        4.073666,
+        3.945808,
+        4.191032
+      ],
+      "rolling_gain_nats": [
+        7.073364,
+        6.90034,
+        7.242533
+      ]
+    },
+    "landmark-4608": {
+      "distance": 4608,
+      "input_tokens": 4703,
+      "attempts": 58,
+      "correct": 57,
+      "pairs": 29,
+      "both": 28,
+      "formatted": 57,
+      "both_formatted": 28,
+      "panel": "4cc6b1ba1bcaceb34b88a46bb05005176fa3a2be87132007db9582c1f4c68d1b",
+      "scores_sha256": "9d74931d8b667e275f9ccd73a8851bdc02409d2f5e53fe8afedc6e88d42bb2af",
+      "causal_nats": [
+        4.046403,
+        3.916123,
+        4.167643
+      ],
+      "rolling_gain_nats": [
+        7.008311,
+        6.833158,
+        7.179649
+      ]
+    },
+    "landmark-4864": {
+      "distance": 4864,
+      "input_tokens": 4959,
+      "attempts": 58,
+      "correct": 51,
+      "pairs": 29,
+      "both": 23,
+      "formatted": 56,
+      "both_formatted": 27,
+      "panel": "b044f321382d11d318c20470eb9069bcb6ed3c12b7643cdcb3675ab95d75e5f8",
+      "scores_sha256": "49430f6fea8b3648a6c5447ed0edfc947e6992a5bda7ec7d8fa6d8b0811d281f",
+      "causal_nats": [
+        3.827171,
+        3.693672,
+        3.949868
+      ],
+      "rolling_gain_nats": [
+        6.698432,
+        6.50699,
+        6.886966
+      ]
+    },
+    "landmark-5120": {
+      "distance": 5120,
+      "input_tokens": 5215,
+      "attempts": 58,
+      "correct": 30,
+      "pairs": 29,
+      "both": 12,
+      "formatted": 56,
+      "both_formatted": 27,
+      "panel": "b67ec1c5978d911101a79dff2a29334fe46ccdac1de6c0e795402770fbff8769",
+      "scores_sha256": "b15268000d38d660e658dd97c502ab2f46e9ce6b6843ad4a876df353457d54f3",
+      "causal_nats": [
+        3.263207,
+        3.134132,
+        3.387377
+      ],
+      "rolling_gain_nats": [
+        5.908268,
+        5.693017,
+        6.123136
+      ]
+    },
+    "landmark-5376": {
+      "distance": 5376,
+      "input_tokens": 5471,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 51,
+      "both_formatted": 23,
+      "panel": "2e776eb3ac29492618094685d93b2233c24b89523b3f862f5c4d9fc2cdd3c917",
+      "scores_sha256": "6804d5891e2ccf054dc25d9fe7c22455476ef6f459205c14b2f6458907d8cc32",
+      "causal_nats": [
+        2.512952,
+        2.404737,
+        2.625608
+      ],
+      "rolling_gain_nats": [
+        4.799611,
+        4.60232,
+        4.995749
+      ]
+    },
+    "landmark-5632": {
+      "distance": 5632,
+      "input_tokens": 5727,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 37,
+      "both_formatted": 12,
+      "panel": "793369563565824f4f74ceca4fae3e7685153d5f3f468d4394a398d8c620928d",
+      "scores_sha256": "eb6890b5a9fb5e7b35ae87a8d87fc7cc2de66ea76a3b63d4fd4f0351eceeb58d",
+      "causal_nats": [
+        1.209894,
+        1.033402,
+        1.396225
+      ],
+      "rolling_gain_nats": [
+        2.910574,
+        2.613098,
+        3.214426
+      ]
+    },
+    "landmark-5888": {
+      "distance": 5888,
+      "input_tokens": 5983,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 15,
+      "both_formatted": 1,
+      "panel": "440cd001488508a0e6ccc0e6d3d0a1ae2b9d9839c70a4dac953e2e27fd6cc534",
+      "scores_sha256": "f09762d8ed90bb42c5bfadb37533da869aa882437701c771c1716e740e009e9c",
+      "causal_nats": [
+        0.357434,
+        0.299726,
+        0.420825
+      ],
+      "rolling_gain_nats": [
+        1.466375,
+        1.330731,
+        1.60914
+      ]
+    },
+    "landmark-6144": {
+      "distance": 6144,
+      "input_tokens": 6239,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 4,
+      "both_formatted": 0,
+      "panel": "669fcda47ac58e38edb173ed3556443f09f5d467bc0e7425e3c06951dfaab749",
+      "scores_sha256": "994952834e76da9ada50430e1017944f12c8fb11666d719a88fe6bd86984a440",
+      "causal_nats": [
+        0.167203,
+        0.15119,
+        0.184403
+      ],
+      "rolling_gain_nats": [
+        1.027111,
+        0.957597,
+        1.095633
+      ]
+    },
+    "landmark-8192": {
+      "distance": 8192,
+      "input_tokens": 8287,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "4dae289c7bb00d03b0bcdeb1f229786353fe75807e0f5910503775f15616949b",
+      "scores_sha256": "ad441df1155a498a1fb49036aab842b066d0de78df5bdc474c8c94dd1be775b7",
+      "causal_nats": [
+        0.049416,
+        0.043423,
+        0.05563
+      ],
+      "rolling_gain_nats": [
+        0.344147,
+        0.286011,
+        0.402206
+      ]
+    },
+    "landmark-16384": {
+      "distance": 16384,
+      "input_tokens": 16479,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "355e0226b639e193b6294e9046b7d941803fd3cdbcc6b03e3abd14a0d35f7ff6",
+      "scores_sha256": "8d7035071f2af960387faf39251662d190fe799a25f44f56f90359b163e32168",
+      "causal_nats": [
+        -0.001579,
+        -0.001711,
+        -0.001454
+      ],
+      "rolling_gain_nats": [
+        -0.146604,
+        -0.209032,
+        -0.08343
+      ]
+    },
+    "landmark-32768": {
+      "distance": 32768,
+      "input_tokens": 32863,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "9752f65fb5a3654dd7d0766dd6076c52fd01735d5d52219e35176478c972abc6",
+      "scores_sha256": "1e62776436f2e12ecf6f8b0271a07517d698c24bf3e6e1f92cf8ff9331c6dd8a",
+      "causal_nats": [
+        -0.000845,
+        -0.001002,
+        -0.00068
+      ],
+      "rolling_gain_nats": [
+        -0.00167,
+        -0.073204,
+        0.071021
+      ]
+    },
+    "prose-512": {
+      "distance": 512,
+      "input_tokens": 607,
+      "attempts": 58,
+      "correct": 51,
+      "pairs": 29,
+      "both": 22,
+      "formatted": 51,
+      "both_formatted": 22,
+      "panel": "af60dee8d40c3bf6563fd3f798a71ba64dd3617467f251436d800e4f930a1415",
+      "scores_sha256": "0adb8a2234d906bc424dec06c0743a2bd17e9934a977ab847e763dff7d1087ae"
+    },
+    "prose-1024": {
+      "distance": 1024,
+      "input_tokens": 1119,
+      "attempts": 58,
+      "correct": 43,
+      "pairs": 29,
+      "both": 18,
+      "formatted": 43,
+      "both_formatted": 18,
+      "panel": "bd29a829e28fd36a98a176083eacec2009f50b2f32b02dee31acb6e5dff9b2e6",
+      "scores_sha256": "5cc5ab50c86f77a18c92befc26726c1c70b32597ec1ab58121767d9e7df56fc9"
+    },
+    "prose-2048": {
+      "distance": 2048,
+      "input_tokens": 2143,
+      "attempts": 58,
+      "correct": 55,
+      "pairs": 29,
+      "both": 26,
+      "formatted": 55,
+      "both_formatted": 26,
+      "panel": "75f20efc77cb5abc74dfedac5ab7a77c914b3b7b6c8ec26520473a7c3b70211a",
+      "scores_sha256": "d6fbaed8a00cc3dbd9ef68c61088be6e99ee7bfe1a8b5b68c9d8f44e93bcdbd4"
+    },
+    "prose-2560": {
+      "distance": 2560,
+      "input_tokens": 2655,
+      "attempts": 58,
+      "correct": 58,
+      "pairs": 29,
+      "both": 29,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "b2bb4b7db72338a37c162497e0e27d83f1da3586b1a8da0d3e258f1157b65f5e",
+      "scores_sha256": "865e89f77cd6a3f24561f46002c0310653929780c8d5b1024857b3d1931de1d3",
+      "causal_nats": [
+        3.64862,
+        3.525783,
+        3.767729
+      ],
+      "rolling_gain_nats": [
+        8.805475,
+        8.517068,
+        9.091569
+      ]
+    },
+    "prose-3072": {
+      "distance": 3072,
+      "input_tokens": 3167,
+      "attempts": 58,
+      "correct": 54,
+      "pairs": 29,
+      "both": 27,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "82d6c38ba66edff51db2afa3d33fc7010188302027881374fd5c53f4e4ba4529",
+      "scores_sha256": "1fd3b6a3c6b656b2a988572e9a109e6552e60f678e6211094f604046b8303ee8",
+      "causal_nats": [
+        3.732634,
+        3.598326,
+        3.860099
+      ],
+      "rolling_gain_nats": [
+        8.495584,
+        8.172143,
+        8.800308
+      ]
+    },
+    "prose-3584": {
+      "distance": 3584,
+      "input_tokens": 3679,
+      "attempts": 58,
+      "correct": 19,
+      "pairs": 29,
+      "both": 9,
+      "formatted": 53,
+      "both_formatted": 25,
+      "panel": "948db06902e5adb7540727d3978619f17fe4bb568f2fd6b9a1e9eb3b915dedf0",
+      "scores_sha256": "dc2ab48b9420e9e7dee65e6ea5edba37dd756e54babaf74b53000f9b46c20bc6",
+      "causal_nats": [
+        2.701723,
+        2.337557,
+        3.060302
+      ],
+      "rolling_gain_nats": [
+        5.677943,
+        4.833745,
+        6.50529
+      ]
+    },
+    "prose-3840": {
+      "distance": 3840,
+      "input_tokens": 3935,
+      "attempts": 58,
+      "correct": 10,
+      "pairs": 29,
+      "both": 5,
+      "formatted": 43,
+      "both_formatted": 17,
+      "panel": "f95073167b6b2f6fdedbe7a35984f5f63da18f97312ad693c1e025428ec7038f",
+      "scores_sha256": "9ba793b5d7eed232b6a6c9481118fc396f2ca4300ef835f635343d83b3a3cf43",
+      "causal_nats": [
+        1.741958,
+        1.315702,
+        2.190229
+      ],
+      "rolling_gain_nats": [
+        3.624665,
+        2.713858,
+        4.590581
+      ]
+    },
+    "prose-4096": {
+      "distance": 4096,
+      "input_tokens": 4191,
+      "attempts": 58,
+      "correct": 5,
+      "pairs": 29,
+      "both": 2,
+      "formatted": 22,
+      "both_formatted": 7,
+      "panel": "a9a19822651cb1752e5edea6cc5a7d20afd027593aa3baf71a4eea7962d950c3",
+      "scores_sha256": "c19e1dca84e4a0e24757752cdc9b82d687710ba7ed1785496b3680b5f1abeda9",
+      "causal_nats": [
+        0.990715,
+        0.637245,
+        1.404411
+      ],
+      "rolling_gain_nats": [
+        2.164579,
+        1.431963,
+        3.011898
+      ]
+    },
+    "prose-4352": {
+      "distance": 4352,
+      "input_tokens": 4447,
+      "attempts": 58,
+      "correct": 2,
+      "pairs": 29,
+      "both": 1,
+      "formatted": 10,
+      "both_formatted": 4,
+      "panel": "585c98669a1061903e186621778f71583a9403cdf86cc8fad38be140cc1ad8ab",
+      "scores_sha256": "c7374c1cdbae88af94a15283debc5c35301b34984a578e8b0eef8d251228998d",
+      "causal_nats": [
+        0.460471,
+        0.237668,
+        0.778259
+      ],
+      "rolling_gain_nats": [
+        1.06185,
+        0.667355,
+        1.583759
+      ]
+    },
+    "prose-4480": {
+      "distance": 4480,
+      "input_tokens": 4575,
+      "attempts": 58,
+      "correct": 2,
+      "pairs": 29,
+      "both": 1,
+      "formatted": 6,
+      "both_formatted": 2,
+      "panel": "d0ba9299abc3a6b2ae1bce1f17a1676dbcfa61599f4bda39fea3e25b0c6cc8f0",
+      "scores_sha256": "1981856947a4fe62c3f1cf5c047e163d140f1e7687f63198c4abc2ece70156fd",
+      "causal_nats": [
+        0.326629,
+        0.145337,
+        0.622864
+      ],
+      "rolling_gain_nats": [
+        0.788318,
+        0.469294,
+        1.271744
+      ]
+    },
+    "prose-4608": {
+      "distance": 4608,
+      "input_tokens": 4703,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 5,
+      "both_formatted": 2,
+      "panel": "5a63319a8fcb6f4eacc4bca5bd8be71379987f96009e626bcc53341aa936bfbe",
+      "scores_sha256": "5c3e51e13ee39d3e421c6b37363542b9c8a8a49062b1dc236c74af0ca4d950e5",
+      "causal_nats": [
+        0.247607,
+        0.093271,
+        0.524494
+      ],
+      "rolling_gain_nats": [
+        0.616452,
+        0.338877,
+        1.062618
+      ]
+    },
+    "prose-4864": {
+      "distance": 4864,
+      "input_tokens": 4959,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 2,
+      "both_formatted": 1,
+      "panel": "5d429080e35bee147ba62b2eb2c2d91f597ced5b2a742af2db3f181fd2f04e40",
+      "scores_sha256": "1e63627cd7016806635023c8510de0171ebe96fd9c4528dfa581ef2f95528205",
+      "causal_nats": [
+        0.158669,
+        0.04477,
+        0.375977
+      ],
+      "rolling_gain_nats": [
+        0.422766,
+        0.192674,
+        0.790466
+      ]
+    },
+    "prose-5120": {
+      "distance": 5120,
+      "input_tokens": 5215,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "edbe3ac44c819134836032d05699dc86d5aac4d2c1afa036e055ff3ae3fcfe90",
+      "scores_sha256": "c45e8d5e4e9489a6f76ff792f9f0c39ca515749999be07d4e7121b2a429771eb",
+      "causal_nats": [
+        0.063195,
+        0.024191,
+        0.135399
+      ],
+      "rolling_gain_nats": [
+        0.238768,
+        0.121611,
+        0.374807
+      ]
+    },
+    "prose-5376": {
+      "distance": 5376,
+      "input_tokens": 5471,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "b02d6d55460d0ed33eba03ba3ff0ed2bf709d3a4feeecf35f232b745ff500d14",
+      "scores_sha256": "a65e5dc22b1b198783ee28d62010f5979085912ee926cdb3fb3874946e68e884",
+      "causal_nats": [
+        0.019514,
+        0.013503,
+        0.027896
+      ],
+      "rolling_gain_nats": [
+        0.153443,
+        0.06674,
+        0.234429
+      ]
+    },
+    "prose-5632": {
+      "distance": 5632,
+      "input_tokens": 5727,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "234e641f6e4da91769ff5f153b1fba1eddf1ece0eec43d1be02950c692ab88ba",
+      "scores_sha256": "78b3c490c7a3783bb79e9a09889bf0864b2fda2a5feb94ba59c31b6c665041c4",
+      "causal_nats": [
+        0.010516,
+        0.007605,
+        0.014188
+      ],
+      "rolling_gain_nats": [
+        0.128224,
+        0.041383,
+        0.209332
+      ]
+    },
+    "prose-5888": {
+      "distance": 5888,
+      "input_tokens": 5983,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "04e7e7b5fa7717309ce8a75641bb977c7c26a267ec14a561f5254f51b47d9caf",
+      "scores_sha256": "6778095a7e7e6be2345a5f2de26f74ca1060359a85a1c5202827ab60838cf2a8",
+      "causal_nats": [
+        0.00594,
+        0.004223,
+        0.008062
+      ],
+      "rolling_gain_nats": [
+        0.113267,
+        0.02641,
+        0.194707
+      ]
+    },
+    "prose-6144": {
+      "distance": 6144,
+      "input_tokens": 6239,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "ca6e4b46a18588ae61936009d7a123f8b853017fec095c63227c0f32b77e088d",
+      "scores_sha256": "60546a4173ac64ec8e45efc707dc7b0de57dbc14b194b6f0ca6e3343a97df7da",
+      "causal_nats": [
+        0.0033,
+        0.002179,
+        0.004681
+      ],
+      "rolling_gain_nats": [
+        0.103422,
+        0.016251,
+        0.185373
+      ]
+    },
+    "prose-8192": {
+      "distance": 8192,
+      "input_tokens": 8287,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "2bcdf52a85569b7ba4ff8584b1ddf98dbfe793f84923b8c6b6da37aa1ea51eca",
+      "scores_sha256": "bb11bbc409ed49ff181fe68db95fbc1faed332f3c7fe1fb6979942c76f8e3cec",
+      "causal_nats": [
+        -0.000996,
+        -0.001192,
+        -0.000775
+      ],
+      "rolling_gain_nats": [
+        0.065834,
+        -0.024424,
+        0.149958
+      ]
+    },
+    "single-512": {
+      "distance": 512,
+      "input_tokens": 598,
+      "attempts": 58,
+      "correct": 33,
+      "pairs": 29,
+      "both": 12,
+      "formatted": 33,
+      "both_formatted": 12,
+      "panel": "2d2e439ba1f65655966364314c930631711f8eca811de801b25bab54a9f6d772",
+      "scores_sha256": "9444d545ef857893eccfa9f8afaba6d339287710d3bd872a5ff1ed24d5b1347f"
+    },
+    "single-1024": {
+      "distance": 1024,
+      "input_tokens": 1110,
+      "attempts": 58,
+      "correct": 31,
+      "pairs": 29,
+      "both": 10,
+      "formatted": 31,
+      "both_formatted": 10,
+      "panel": "bd38e9bf51e029ae4cfd918e8e0729aafde6c2cab1a54dd4567aa8832d2d5e64",
+      "scores_sha256": "4f80c8334c0ef3eec5ac6a9cef0d5118b41094049beaffdbcc796f71c35ded4c"
+    },
+    "single-2048": {
+      "distance": 2048,
+      "input_tokens": 2134,
+      "attempts": 58,
+      "correct": 49,
+      "pairs": 29,
+      "both": 21,
+      "formatted": 49,
+      "both_formatted": 21,
+      "panel": "98938f0e619e4d7ffef78bc71ff15bd0919bee045a847426f878b031bb80e92c",
+      "scores_sha256": "f00ab264a09e559ef756ecb47dd5f7768bd7c5f62c6640dc6f28abf47e1d82d6"
+    },
+    "single-2560": {
+      "distance": 2560,
+      "input_tokens": 2646,
+      "attempts": 58,
+      "correct": 56,
+      "pairs": 29,
+      "both": 27,
+      "formatted": 56,
+      "both_formatted": 27,
+      "panel": "7afcd64ac6d3ffddca70b81996f83ed7e5bd5b5d68927e307b2b3a4ac3f04843",
+      "scores_sha256": "2e64d271ef2d7820c8d304c797dab301ce8696c72edfa3963cae36977811da92",
+      "causal_nats": [
+        3.602262,
+        3.477594,
+        3.72378
+      ],
+      "rolling_gain_nats": [
+        8.842702,
+        8.551838,
+        9.131104
+      ]
+    },
+    "single-3072": {
+      "distance": 3072,
+      "input_tokens": 3158,
+      "attempts": 58,
+      "correct": 53,
+      "pairs": 29,
+      "both": 26,
+      "formatted": 57,
+      "both_formatted": 28,
+      "panel": "89a39a3fe37a2e2d4612c07db268009dc9c523c87c26bc6807eb193e27258417",
+      "scores_sha256": "0fcf62fca09726521ce61d17fc9f5457e9790b050dac730ace9737f106925f39",
+      "causal_nats": [
+        3.702783,
+        3.566506,
+        3.831894
+      ],
+      "rolling_gain_nats": [
+        8.531247,
+        8.200896,
+        8.840722
+      ]
+    },
+    "single-3584": {
+      "distance": 3584,
+      "input_tokens": 3670,
+      "attempts": 58,
+      "correct": 19,
+      "pairs": 29,
+      "both": 9,
+      "formatted": 53,
+      "both_formatted": 25,
+      "panel": "ad96491907b454638548bce1dca09a95b10315226523d70d84a8f49be506fcef",
+      "scores_sha256": "ac2a990988c5a38556273feed609df717c69f43a8128d56b0f586369a4e63a7e",
+      "causal_nats": [
+        2.652202,
+        2.284895,
+        3.016436
+      ],
+      "rolling_gain_nats": [
+        5.621895,
+        4.765304,
+        6.466804
+      ]
+    },
+    "single-3840": {
+      "distance": 3840,
+      "input_tokens": 3926,
+      "attempts": 58,
+      "correct": 10,
+      "pairs": 29,
+      "both": 5,
+      "formatted": 43,
+      "both_formatted": 17,
+      "panel": "ce805915d386f80526dbfb3d72bf32784af877a6f507a2d4725109b09a82503b",
+      "scores_sha256": "278a05b088fd9cefda25bf1cf649b49d7456a79ac1299f5a358a0ddf56ae0a78",
+      "causal_nats": [
+        1.707468,
+        1.28322,
+        2.155867
+      ],
+      "rolling_gain_nats": [
+        3.580574,
+        2.664185,
+        4.554269
+      ]
+    },
+    "single-4096": {
+      "distance": 4096,
+      "input_tokens": 4182,
+      "attempts": 58,
+      "correct": 4,
+      "pairs": 29,
+      "both": 2,
+      "formatted": 22,
+      "both_formatted": 7,
+      "panel": "27fb0ddd1e209a93ce26ba3b870dbda062527d6f573eb11aaefcdd577a5ce88d",
+      "scores_sha256": "b685bf3cd427c1b56a356c358b70c3385ea90e3a4ec18f9cf953b999402c74aa",
+      "causal_nats": [
+        0.96168,
+        0.614875,
+        1.368773
+      ],
+      "rolling_gain_nats": [
+        2.124416,
+        1.398196,
+        2.968654
+      ]
+    },
+    "single-4352": {
+      "distance": 4352,
+      "input_tokens": 4438,
+      "attempts": 58,
+      "correct": 2,
+      "pairs": 29,
+      "both": 1,
+      "formatted": 10,
+      "both_formatted": 4,
+      "panel": "ddfe0c17b3c377dec5d278c7d7d8fc10c08afe7c6a05517e78d86f0510f877c1",
+      "scores_sha256": "1700c842ca14c55b4c2879fd53a311b5ad9b8a92879586e48785e6010dc6e3e4",
+      "causal_nats": [
+        0.44719,
+        0.230964,
+        0.756168
+      ],
+      "rolling_gain_nats": [
+        1.045322,
+        0.655104,
+        1.568067
+      ]
+    },
+    "single-4480": {
+      "distance": 4480,
+      "input_tokens": 4566,
+      "attempts": 58,
+      "correct": 2,
+      "pairs": 29,
+      "both": 1,
+      "formatted": 6,
+      "both_formatted": 2,
+      "panel": "6ee5f126f909766e45a4ef7504cc35ff0178b250a3aff45879eb9958990f197e",
+      "scores_sha256": "95c782f8b3e4e57cd9b27f2ecb1464c7cf467ac20fbdc215ba08ddb4388e7513",
+      "causal_nats": [
+        0.316828,
+        0.142435,
+        0.602104
+      ],
+      "rolling_gain_nats": [
+        0.778917,
+        0.462129,
+        1.262996
+      ]
+    },
+    "single-4608": {
+      "distance": 4608,
+      "input_tokens": 4694,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 5,
+      "both_formatted": 2,
+      "panel": "e9f61ba8c6815f8f917dcebacd7f5a8ac6172bbb211c5be3f893b316a0051363",
+      "scores_sha256": "5e29a54fa064cbb6b5fb846316914c5183ba05a039eb029408db434f3be3cee0",
+      "causal_nats": [
+        0.238945,
+        0.092372,
+        0.502164
+      ],
+      "rolling_gain_nats": [
+        0.605551,
+        0.335215,
+        1.038328
+      ]
+    },
+    "single-4864": {
+      "distance": 4864,
+      "input_tokens": 4950,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 2,
+      "both_formatted": 1,
+      "panel": "ddc4fb281b0123ae59dddee021319bbffcd65c90d725e98edc904c89b554675f",
+      "scores_sha256": "c8943e98f8d23e6231e2fbcf4d73392fcda340e144a95797aefde4872db953a5",
+      "causal_nats": [
+        0.156292,
+        0.045359,
+        0.36776
+      ],
+      "rolling_gain_nats": [
+        0.42134,
+        0.19274,
+        0.786189
+      ]
+    },
+    "single-5120": {
+      "distance": 5120,
+      "input_tokens": 5206,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "9de16e823cb7f8b09d3448b27cbe1deac1de747451021a7689023a9aab493b5f",
+      "scores_sha256": "2f7f7299065dfa2b08f8b971b50f48d70f692175c5919af028b46ea8be4c7287",
+      "causal_nats": [
+        0.061467,
+        0.025048,
+        0.128467
+      ],
+      "rolling_gain_nats": [
+        0.235783,
+        0.122279,
+        0.364491
+      ]
+    },
+    "single-5376": {
+      "distance": 5376,
+      "input_tokens": 5462,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "c154073095be40316f3d216ece9d813aa0f173333dffaf16ca177f8bfc096077",
+      "scores_sha256": "c1d11761726ed7972fd6483317517aae44206601702e7cdfc6566c90db075f77",
+      "causal_nats": [
+        0.02011,
+        0.014436,
+        0.02778
+      ],
+      "rolling_gain_nats": [
+        0.153922,
+        0.067656,
+        0.23468
+      ]
+    },
+    "single-5632": {
+      "distance": 5632,
+      "input_tokens": 5718,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "9ace49f3b8a8d5872a73d94bc33acaf395cf3690e31b87192f8f63f4ad4ddf5e",
+      "scores_sha256": "29e82fab80577f22a6f0e522aaba425cce651a69e432a69c5025efe835a9e11e",
+      "causal_nats": [
+        0.011408,
+        0.008577,
+        0.014927
+      ],
+      "rolling_gain_nats": [
+        0.129258,
+        0.042624,
+        0.210307
+      ]
+    },
+    "single-5888": {
+      "distance": 5888,
+      "input_tokens": 5974,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "a081088ee54ef3848fa9c8fc6e0ac6f6b0f36211f037e6622917a68b6656775c",
+      "scores_sha256": "3387fbe929a33367da1e3059eef40b6eadc0f9057f6aa11b0435cb942b1b05b2",
+      "causal_nats": [
+        0.006819,
+        0.005155,
+        0.00886
+      ],
+      "rolling_gain_nats": [
+        0.114261,
+        0.02753,
+        0.195594
+      ]
+    },
+    "single-6144": {
+      "distance": 6144,
+      "input_tokens": 6230,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "7a276b6a06ac13250e21ad7b5bae9711f0fe69da20d8b000379c9e8da1acb1fe",
+      "scores_sha256": "b939bb59d07245ef5bae71a1e7daf813368c365c23e5710ebd375b7b7673506b",
+      "causal_nats": [
+        0.004215,
+        0.003136,
+        0.005541
+      ],
+      "rolling_gain_nats": [
+        0.104336,
+        0.017234,
+        0.186231
+      ]
+    },
+    "single-8192": {
+      "distance": 8192,
+      "input_tokens": 8278,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "1067e26b6c41a249ef1f8e130a0b5ba3d91a12a983e50f2739f4f9042096c13c",
+      "scores_sha256": "c03bc59206a3d680aa7b5d7a13c82db8f1e1c15d6164a12840fa7346fc871f2a",
+      "causal_nats": [
+        -0.000254,
+        -0.000418,
+        -5.4e-05
+      ],
+      "rolling_gain_nats": [
+        0.066682,
+        -0.023593,
+        0.150785
+      ]
+    },
+    "single-16384": {
+      "distance": 16384,
+      "input_tokens": 16470,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "09ecf37a6fe80545a22e633b238050f2cd39e433d149563ff25c4b5fc3f10604",
+      "scores_sha256": "ee0e9bb87dce4949c98f5185e53cc12e2ae8348d1d618a1c80c407e5de1eae66",
+      "causal_nats": [
+        -0.000414,
+        -0.000452,
+        -0.000377
+      ],
+      "rolling_gain_nats": [
+        0.045779,
+        -0.046787,
+        0.131268
+      ]
+    },
+    "single-32768": {
+      "distance": 32768,
+      "input_tokens": 32854,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 0,
+      "both_formatted": 0,
+      "panel": "00e228c8af3538ca1659d9ca6df3c67aaaba9b08734e096cd648d2b712a81a1d",
+      "scores_sha256": "47e7c2339310d31a6d36b65e996f0d744e7c9324f748bbd9442edfa555711cd7",
+      "causal_nats": [
+        -0.000206,
+        -0.000224,
+        -0.000187
+      ],
+      "rolling_gain_nats": [
+        0.034509,
+        -0.06016,
+        0.121178
+      ]
+    },
+    "landmark-3072-late": {
+      "distance": 3072,
+      "input_tokens": 5215,
+      "attempts": 58,
+      "correct": 24,
+      "pairs": 29,
+      "both": 10,
+      "formatted": 58,
+      "both_formatted": 29,
+      "panel": "5e2ab882b6caa6dc40e8fcb87cd39f8c01b7bd020a21da1b5c5f0e69703762f4",
+      "scores_sha256": "7f6d69d1ccb6639185ab4cbe29b5dff661138e2b2b896e573c073637582a0bb9",
+      "causal_nats": [
+        3.240912,
+        3.125166,
+        3.356255
+      ],
+      "rolling_gain_nats": [
+        5.913109,
+        5.735606,
+        6.087657
+      ]
+    },
+    "prose-3072-late": {
+      "distance": 3072,
+      "input_tokens": 5215,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 7,
+      "both_formatted": 2,
+      "panel": "7ad1edb0801ecd2f683b3f8c444a377b6342b8d2ade7042c665bf43440c6b071",
+      "scores_sha256": "db06cd1d7c806b7578a0a4ea11bec1bf41da6b18fbb54cc280e8fb86c50705eb",
+      "causal_nats": [
+        0.42206,
+        0.281811,
+        0.615864
+      ],
+      "rolling_gain_nats": [
+        1.090906,
+        0.85218,
+        1.363857
+      ]
+    },
+    "single-3072-late": {
+      "distance": 3072,
+      "input_tokens": 5206,
+      "attempts": 58,
+      "correct": 0,
+      "pairs": 29,
+      "both": 0,
+      "formatted": 7,
+      "both_formatted": 2,
+      "panel": "e7733c5373cdd081d659fea5cf2baf891557c2941b07da67e1d200b80538e0a9",
+      "scores_sha256": "959918158f3422445fae47196a08dc50c7fd95633014c0c222e4ec7ec1a3ba79",
+      "causal_nats": [
+        0.412576,
+        0.274191,
+        0.604366
+      ],
+      "rolling_gain_nats": [
+        1.079358,
+        0.84161,
+        1.352029
+      ]
+    }
+  }
+}

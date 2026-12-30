@@ -1171,3 +1171,51 @@ test -f "$root/tokenizer.json" || .venv/bin/modal volume get aro-data scaling_v5
 .venv/bin/modal run -m tools.modal_retrieval_eval --root "$root" --tokenizer "$root/tokenizer.json"
 .venv/bin/python -m tools.compare_retrieval --root "$root" --tokenizer "$root/tokenizer.json"
 ```
+
+### ARO needle scores at fixed distances through 32,768 tokens (2026-12-30)
+
+The frozen 717M ARO base model at step 53,400 (6,999,244,800 training positions) retrieved a five-digit number stated once in book text **2/58** times at 4,480 tokens. Both hits were on the same passage with different numbers. With the number stated twice amid repetitive filler, ARO got **30/58** at 5,120 tokens, including both versions of 12/29 pairs. These were the farthest exact hits with unrestricted greedy decoding in this sweep.
+
+**Scores out of 58.** Each cell gives exact answers with unrestricted decoding, followed in parentheses by exact answers when the first output token must be a digit from 1 to 9. In both cases the model chooses the digits and must immediately produce the entire number followed by a non-digit. A dash marks an untested condition.
+
+| Tokens back | Repeated filler, twice | Book, twice | Book, once |
+| ---: | ---: | ---: | ---: |
+| 512 | 58 (58) | 51 (51) | 33 (33) |
+| 1,024 | 58 (58) | 43 (43) | 31 (31) |
+| 2,048 | 58 (58) | 55 (55) | 49 (49) |
+| 2,560 | 58 (58) | 58 (58) | 56 (56) |
+| 3,072 | 58 (58) | 54 (58) | 53 (57) |
+| 3,584 | 58 (58) | 19 (53) | 19 (53) |
+| 3,840 | 58 (58) | 10 (43) | 10 (43) |
+| 4,096 | 58 (58) | 5 (22) | 4 (22) |
+| 4,352 | 58 (58) | 2 (10) | 2 (10) |
+| 4,480 | 58 (58) | 2 (6) | 2 (6) |
+| 4,608 | 57 (57) | 0 (5) | 0 (5) |
+| 4,864 | 51 (56) | 0 (2) | 0 (2) |
+| 5,120 | 30 (56) | 0 (0) | 0 (0) |
+| 5,376 | 0 (51) | 0 (0) | 0 (0) |
+| 5,632 | 0 (37) | 0 (0) | 0 (0) |
+| 5,888 | 0 (15) | 0 (0) | 0 (0) |
+| 6,144 | 0 (4) | 0 (0) | 0 (0) |
+| 8,192 | 0 (0) | 0 (0) | 0 (0) |
+| 16,384 | 0 (0) | — | 0 (0) |
+| 32,768 | 0 (0) | — | 0 (0) |
+
+**Design.** Adapt the [Landmark Attention passkey prompt](https://github.com/epfml/landmark-attention/blob/d963e504fa2424687c6cbd412b54f1626e832292/llama/run_test.py#L96-L117) to fixed distances. Reuse 29 pairs of five-digit numbers across conditions (seed 7172026). Each edit changes the first digit and preserves the length and all surrounding text. Count the two answers separately. Use either the repeated sentences or the same 29 PG-19 validation windows as above between the number and query. The two-mention conditions place both copies in the same statement. The single-mention condition keeps only its first sentence. We added 4,480, 5,376, 5,632 and 5,888 after inspecting the initial results.
+
+Distance counts back from the first output position to the last digit of the last mention. The immediately preceding token is one token back. The last digit is at input position 96 with two copies or 87 with one, counting from one. Vary the distance by removing text following the statement, preserving the end of the passage and the query. Beyond 2,048 tokens both versions have the same last 2,048 tokens. The [score archive](../../configs/retrieval_b01_7b_depths.json) also records paired hits and the first-token log probability contrasts with the opposite edit and the rolling 2,048-token window, using the same 50,000 paired resamples as above.
+
+**Placement control.** At a fixed distance of 3,072, inserting 2,048 tokens *before* the statement changed the three scores to 24 (58), 0 (7) and 0 (7) out of 58, in table order. Absolute position and total length changed together. The farthest observed hit depends on the prompt.
+
+**Verification.** Strict FP32 H100 inference with CUDA graph replay checked against eager produced 3,538 answers across 61 conditions. A separate count from predictions matched every score. Reconstructing all inputs from the pinned sources reproduced the archive byte for byte using the saved predictions. Incremental CPU decoding reproduced both book answers at 4,480 (`49486`, `38980`) and one pair at 5,120 with repetitive filler (`13046`, `40096`). With just the last 2,048 tokens, both prompts produced a generic phrase. Modal billed $7.16 across the [main sweep](https://modal.com/apps/avatraxiom/main/ap-LQDzmLX7VkGW30BLsUTScw), [long distances](https://modal.com/apps/avatraxiom/main/ap-ELy2BSEM6mRiR3h1r2om18), [placement control](https://modal.com/apps/avatraxiom/main/ap-CGLBbAH2O1J0KXBDdxtRQb) and [additional distances](https://modal.com/apps/avatraxiom/main/ap-0QxGUYR5ijzDmKU87wZtsT). All containers stopped.
+
+**Replay.** The Modal command validates and skips saved splits. The local command writes `depths.json` using the cached inputs and predictions.
+
+```bash
+export PYTHONPATH=src:.
+root=tmp/needle-b01-7b
+mkdir -p "$root"
+test -f "$root/tokenizer.json" || .venv/bin/modal volume get aro-data scaling_v5/sota_v5_21b/b01/tokenizer.json "$root/tokenizer.json"
+.venv/bin/modal run -m tools.modal_retrieval_eval --root "$root" --tokenizer "$root/tokenizer.json" --depth-max 32768
+.venv/bin/python -m tools.compare_retrieval --root "$root" --tokenizer "$root/tokenizer.json" --depth-max 32768
+```

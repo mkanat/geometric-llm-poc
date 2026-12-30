@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from tools.build_context_panel import TOKENIZERS
-from tools.build_retrieval_panel import SHA, WINDOW, prepare
+from tools.build_retrieval_panel import SHA, WINDOW, prepare, prepare_depths
 from tools.modal_context_eval import DIGESTS, MATCHED, MODELS, WEIGHTS, pg19_windows
-from tools.modal_retrieval_eval import panel_digest, read_results
+from tools.modal_retrieval_eval import depth_parts, panel_digest, read_results
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -31,11 +31,16 @@ class Recall:
     edited: bool
     choice: bool
     formatted: bool
-    both_formatted: bool
+    formatted_edit: bool
     causal: float
     rolling_top: bool | None
     rolling_choice: bool | None
     benefit: float | None
+
+    @property
+    def both_formatted(self) -> bool:
+        """Whether both answers match with only the first token restricted."""
+        return self.formatted and self.formatted_edit
 
 
 def greedy_match(tokens: list[int], target: list[int], digits: tuple[int, ...]) -> bool:
@@ -77,7 +82,7 @@ def measure(panel: Panel, outputs: list[Output]) -> list[Recall]:
             greedy_match(pred, probe.answer, panel.digits),
             greedy_match(changed, probe.other, panel.digits),
             base.index(max(base)) == i, formatted,
-            formatted and _formatted(panel, (changed, edit), probe.other),
+            _formatted(panel, (changed, edit), probe.other),
             correct - (edit[i] + base[j]) / 2, rolling_top, rolling_choice, benefit,
         ))
     if next(it, None) is not None:
@@ -190,6 +195,37 @@ def compare(root: Path, panels: dict[str, Panel]) -> Record:
     }
 
 
+def depth_report(root: Path, panels: dict[str, Panel]) -> Record:
+    """Collect all exact five-digit answers, counting each history separately and as pairs."""
+    name = MATCHED[0]
+    splits: Record = {}
+    for split, panel in panels.items():
+        outputs: list[Output] = []
+        for key, part in depth_parts(split, panel).items():
+            outputs.extend(read_results(root / f"{name}-{key}.json", name, key, part))
+        rows = measure(panel, outputs)
+        (distance,) = {p.distance for p in panel.probes}
+        (length,) = {len(p.prompt) for p in panel.probes}
+        entry: Record = {
+            "distance": distance, "input_tokens": length, "attempts": 2 * len(rows),
+            "correct": sum(r.original + r.edited for r in rows),
+            "pairs": len(rows), "both": sum(r.original and r.edited for r in rows),
+            "formatted": sum(r.formatted + r.formatted_edit for r in rows),
+            "both_formatted": sum(r.both_formatted for r in rows),
+            "panel": panel_digest(panel),
+            "scores_sha256": hashlib.sha256(json.dumps(outputs).encode()).hexdigest(),
+        }
+        if distance > WINDOW:
+            groups = [str(p.group) for p in panel.probes]
+            entry["causal_nats"] = paired_interval([r.causal for r in rows], groups)
+            entry["rolling_gain_nats"] = paired_interval([r.benefit for r in rows if r.benefit is not None], groups)
+        splits[split] = entry
+    return {
+        "weights": WEIGHTS[MODELS.index(name)], "tokenizer": TOKENIZERS["aro"],
+        "sources": {"landmark": SHA["landmark.txt"], "pg19": DIGESTS[0]}, "splits": splits,
+    }
+
+
 def render_report(summary: Record) -> str:
     """Embed the text-free archive in a standalone, offline comparison."""
     template = Path(__file__).with_name("retrieval_report.html").read_text(encoding="utf-8")
@@ -200,12 +236,21 @@ def render_report(summary: Record) -> str:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--root", type=Path, required=True)
+    _ = parser.add_argument("--depth-max", type=int, default=0)
     inputs = parser.add_mutually_exclusive_group(required=True)
     _ = inputs.add_argument("--tokenizer", type=Path, help="Recompute from the saved split results")
     _ = inputs.add_argument("--archive", type=Path, help="Render the published summary offline")
     args = parser.parse_args()
     directory = cast("Path", args.root)
     archive = cast("Path | None", args.archive)
+    maximum = cast("int", args.depth_max)
+    if maximum:
+        if archive is not None:
+            parser.error("--depth-max requires --tokenizer")
+        panels = prepare_depths(directory, cast("Path", args.tokenizer), pg19_windows(directory), maximum)
+        data = depth_report(directory, panels)
+        _ = (directory / "depths.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        raise SystemExit(0)
     if archive is None:
         summary = compare(directory, prepare(directory, cast("Path", args.tokenizer), pg19_windows(directory)))
         _ = (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -33,6 +33,11 @@ SHA = {
 ROOMS = ("bathroom", "bedroom", "garden", "hallway", "kitchen", "office")
 GARBAGE = (0, 1000, 5000, 10000, 14000, 20000, 38000)
 SEED = 718
+DEPTHS = (
+    512, 1024, 2048, 2560, 3072, 3584, 3840, 4096, 4352, 4480,
+    4608, 4864, 5120, 5376, 5632, 5888, 6144, 8192, 16384, 32768,
+)
+DEPTH_TASKS = ("landmark", "prose", "single")
 
 
 @dataclass(frozen=True)
@@ -137,11 +142,16 @@ def qa_probe(  # noqa: PLR0914
     return Probe(group, distance, ids, changed, [gold], [changed[target]], "swap" if eligible else "replace", marks[-1][2])
 
 
+def _template(lines: list[str]) -> tuple[str, str, str, str]:
+    # Read four string literals from the digest-pinned file without executing upstream code.
+    intro, noise, fact, query = (lines[i - 1].split('"')[1] for i in (101, 102, 108, 109))
+    return intro, noise, fact, query
+
+
 def _passkey(  # noqa: PLR0914
     tok: Tokenizer, lines: list[str], size: int, rng: random.Random, edits: random.Random,
 ) -> Panel:
-    # Only read four string literals from the digest-pinned file. Never import or execute upstream code.
-    intro, noise, fact, query = (lines[i - 1].split('"')[1] for i in (101, 102, 108, 109))
+    intro, noise, fact, query = _template(lines)
     filler = " ".join([noise] * 2000)
     probes: list[Probe] = []
     for group in range(50):
@@ -226,3 +236,103 @@ def _add_book_control(result: dict[str, Panel], books: list[tuple[int, list[int]
             variants.append(variant)
         result[f"book-{size}"] = replace(original, probes=variants)
         offset += width * ((len(original.probes) + len(books) - 1) // len(books))
+
+
+def _depth_case(
+    tok: Tokenizer, template: tuple[str, str, str, str], task: str, keys: tuple[str, str], book: tuple[int, list[int]],
+) -> Probe:
+    intro, noise, fact, question = template
+    index, passage = book
+    if task == "single":
+        fact = fact.partition(".")[0] + "."
+
+    def encode(text: str) -> list[int]:
+        return tok.encode(text, add_special_tokens=False).ids
+
+    # Only use whole noise sentences ahead of the fact. Keep the last digit at
+    # a fixed early position for each condition regardless of the requested gap.
+    lead = encode(intro + "\n" + " ".join([noise] * 2))
+    query = encode("\n" + question)
+
+    def prompt(key: str) -> tuple[list[int], list[int]]:
+        label = encode(" " + key)
+        statement = encode("\n" + fact.format(pass_key=key) + "\n")
+        end = max(i for i, t in enumerate(statement) if t == label[-1])
+        if len(label) != 5 or statement[end - 4:end + 1] != label:
+            raise ValueError("Unexpected key tokenization")
+        tail = statement[end + 1:]
+        needed = DEPTHS[-1] - 1 - len(tail) - len(query)
+        if len(passage) < needed:
+            raise ValueError("Short filler")
+        ids = lead + statement + passage[-needed:] + query
+        if tok.decode(ids).count(key) != (1 if task == "single" else 2):
+            raise ValueError("Extra occurrence of the key in the haystack")
+        return ids, label
+
+    ids, answer = prompt(keys[0])
+    changed, other = prompt(keys[1])
+    return Probe(index, DEPTHS[-1], ids, changed, answer, other, task)
+
+
+def at_distance(probe: Probe, distance: int) -> Probe:
+    """Shorten only the intervening text, keeping the question and recent suffix fixed."""
+    if not 512 <= distance <= probe.distance:
+        raise ValueError("Requested distance outside the available passage")
+    # Preserve the rest of the statement up through the newline in each variant.
+    keep = 1 if probe.edit == "single" else 5
+    first = len(probe.prompt) - probe.distance
+    stop = first + 1 + keep
+
+    def shorten(ids: list[int]) -> list[int]:
+        return ids[:stop] + ids[stop + probe.distance - distance:]
+
+    return replace(probe, distance=distance, prompt=shorten(probe.prompt), changed=shorten(probe.changed))
+
+
+def shift_needle(probe: Probe, offset: int, filler: list[int]) -> Probe:
+    """Insert extra context before the number without changing the number-to-question distance."""
+    if not 0 < offset < len(probe.prompt) - probe.distance - len(probe.answer):
+        raise ValueError("Offset must precede the needle")
+
+    def insert(ids: list[int]) -> list[int]:
+        return ids[:offset] + filler + ids[offset:]
+
+    return replace(probe, prompt=insert(probe.prompt), changed=insert(probe.changed))
+
+
+def prepare_depths(
+    root: Path, tokenizer: Path, books: list[tuple[int, list[int], int]], maximum: int,
+) -> dict[str, Panel]:
+    """Reuse 29 five-digit pairs and the same final passages across all distances."""
+    if maximum not in DEPTHS or len(books) != 29:
+        raise ValueError("Expected a supported distance and the 29 PG-19 windows")
+    tok = load_verified_tokenizer(tokenizer, expected_sha256=TOKENIZERS["aro"])
+    template = _template(_verified(root, "landmark.txt").decode().splitlines())
+    repeated = tok.encode(" ".join([template[1]] * 1500), add_special_tokens=False).ids
+    rng = random.Random(7172026)  # noqa: S311
+    base: dict[str, list[Probe]] = {task: [] for task in DEPTH_TASKS}
+    for i, (index, ids, k) in enumerate(books):
+        key = other = str(rng.randint(10000, 49999))
+        while other[0] == key[0]:
+            other = str(rng.randint(10000, 49999))
+        for task in DEPTH_TASKS:
+            # Vary the phase of the repeating passage, holding it fixed within each pair.
+            filler = repeated[:len(repeated) - i] if task == "landmark" else ids[:-k]
+            base[task].append(_depth_case(tok, template, task, (key, other), (index, filler)))
+    options = _tokens(tok, tuple("123456789"))
+    digits = _tokens(tok, tuple(string.digits), "")
+    panels = {
+        f"{task}-{d}": Panel(options, [at_distance(p, d) for p in probes], digits)
+        for task, probes in base.items() for d in DEPTHS
+        if d <= maximum and (d <= 8192 or task != "prose")
+    }
+    if maximum >= 3072:
+        offset = len(tok.encode(template[0] + "\n", add_special_tokens=False).ids)
+        for task in DEPTH_TASKS:
+            original = panels[f"{task}-3072"]
+            shifted = [
+                shift_needle(p, offset, (repeated if task == "landmark" else ids)[:WINDOW])
+                for p, (_, ids, _) in zip(original.probes, books, strict=True)
+            ]
+            panels[f"{task}-3072-late"] = replace(original, probes=shifted)
+    return panels

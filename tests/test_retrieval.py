@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -14,17 +14,20 @@ from tools.build_retrieval_panel import (
     WINDOW,
     Panel,
     Probe,
+    at_distance,
     insert_book,
     qa_probe,
+    shift_needle,
 )
 from tools.compare_retrieval import (
+    depth_report,
     greedy_match,
     measure,
     paired_interval,
     render_report,
 )
 from tools.modal_context_eval import MATCHED, MODELS, WEIGHTS
-from tools.modal_retrieval_eval import panel_digest, read_results, requests
+from tools.modal_retrieval_eval import depth_parts, panel_digest, read_results, requests
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -152,3 +155,43 @@ def test_offline_report() -> None:
     assert "__ARCHIVE__" not in page
     assert "</script><script>" not in page
     assert r"\u003c/script>" in page
+
+
+@pytest.mark.parametrize("kind", ["single", "landmark", "prose"])
+def test_needle_position_and_distance(kind: str) -> None:
+    """Changing the gap preserves the key, answer, and exact common tail."""
+    tail = [9] * 5 + [1] * 32762
+    p = Probe(7, 32768, [4, 4, 4, 5, 7, *tail], [4, 4, 4, 6, 8, *tail], [5, 7], [6, 8], kind)
+    shortened = at_distance(p, 3072)
+    later = shift_needle(shortened, 1, [3] * WINDOW)
+    for case in (shortened, later):
+        assert case.prompt[-3073:-3071] == case.answer
+        assert case.changed[-3073:-3071] == case.other
+        assert case.prompt[-WINDOW:] == p.prompt[-WINDOW:]
+        assert case.changed[-WINDOW:] == p.changed[-WINDOW:]
+    assert len(later.prompt) == WINDOW + len(shortened.prompt)
+    with pytest.raises(ValueError, match="outside"):
+        _ = at_distance(shortened, 4096)
+    panels = depth_parts("test", Panel((5, 6), [replace(p, group=i) for i in range(29)], (7, 8)))
+    assert [len(x.probes) for x in panels.values()] == [8, 8, 8, 5]
+    assert [row.group for part in panels.values() for row in part.probes] == list(range(29))
+
+
+def test_depth_denominator_keeps_half_correct_pair(tmp_path: Path) -> None:
+    """Count each answer when only one version of a pair is retrieved."""
+    p = _case()
+    panel = Panel((5, 6), [p], (7, 8))
+    model = MATCHED[0]
+    payload = {
+        "name": model, "split": "test", "panel": panel_digest(panel), "weights": WEIGHTS[MODELS.index(model)],
+        "results": [[[5, 7, 32], [-1.0, -5.0]], [[1, 8, 32], [-4.0, -1.5]], [[1], [-2.0, -3.0]]],
+    }
+    _ = (tmp_path / f"{model}-test.json").write_text(json.dumps(payload), encoding="utf-8")
+    report = depth_report(tmp_path, {"test": panel})
+    score = cast("dict[str, dict[str, object]]", report["splits"])["test"]
+    assert score["correct"] == 1
+    assert score["attempts"] == 2
+    assert score["pairs"] == 1
+    assert score["both"] == 0
+    assert score["formatted"] == 2
+    assert score["both_formatted"] == 1

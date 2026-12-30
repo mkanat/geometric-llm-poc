@@ -186,8 +186,17 @@ def load_context_model(i: int) -> Forward | StaticInferenceSession:
     return qwen
 
 
-def _layerwise(session: StaticInferenceSession, rows: list[Row], total: int) -> list[float]:
-    """Reuse a single layer graph over all 29 documents, then release its private pool."""
+def _token_stats(lp: torch.Tensor, y: torch.Tensor, choices: torch.Tensor) -> torch.Tensor:
+    checks = torch.stack((-lp.gather(-1, y).flatten(), lp.logsumexp(-1).flatten()))
+    if not choices.numel():
+        return checks
+    return torch.cat((checks, lp.argmax(-1).float(), lp[0].index_select(-1, choices).T))
+
+
+def _layerwise(
+    session: StaticInferenceSession, rows: list[Row], total: int, choices: torch.Tensor,
+) -> torch.Tensor:
+    """Reuse a single layer graph across documents, then release its private pool."""
     if any(session.eod_token_id in ids for _, ids, _ in rows):
         raise ValueError("Expected one contiguous document per sequence")
     tokens = torch.tensor([ids[:-1] + [32] * (total + 1 - len(ids)) for _, ids, _ in rows], device="cuda")
@@ -224,23 +233,23 @@ def _layerwise(session: StaticInferenceSession, rows: list[Row], total: int) -> 
         del graph, x, s, first_x, first_s
         if idx % 4 == 0:
             print("Completed layer", idx + 1, flush=True)  # noqa: T201
-    scores: list[float] = []
+    scores = torch.zeros((len(rows), 2 + int(choices.numel() > 0) + choices.numel(), max(r[2] for r in rows)), device="cuda")
     for j, (_, ids, k) in enumerate(rows):
         width = total + 1 - len(ids) + k
         pts = session.tail_points_from_states(xs[j:j + 1], ss[j:j + 1], starts, n_tail=width)
         lp = session._log_probs_from_points(pts)[:, :k]  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
         if j == 0 and not torch.equal(reference, lp):
             raise ValueError("Layerwise graph differs from eager output")
-        if not torch.isfinite(lp).all() or lp.logsumexp(-1).abs().max() > 1e-4:
-            raise ValueError("Invalid long-context distribution")
-        scores.append(float(-lp.gather(-1, tokens.new_tensor(ids[-k:]).view(1, k, 1)).double().sum()))
-    return scores
+        if not torch.isfinite(lp).all():
+            raise ValueError("Nonfinite long-context log probability")
+        labels = tokens.new_tensor(ids[-k:]).view(1, k, 1)
+        _ = scores[j, :, :k].copy_(_token_stats(lp, labels, choices))
+    if not torch.isfinite(scores).all() or scores[:, 1].abs().max() > 1e-4:
+        raise ValueError("Invalid long-context distribution")
+    return scores.cpu().double()
 
 
 def _bucket(forward: Forward | StaticInferenceSession, rows: list[Row]) -> list[float]:
-    total = max(len(ids) for _, ids, _ in rows) - 1
-    if isinstance(forward, StaticInferenceSession) and total > 24576:
-        return _layerwise(forward, rows, total)
     scores = score_continuations(forward, rows)
     return [float(scores[j, 0, :k].sum()) for j, (_, _, k) in enumerate(rows)]
 
@@ -257,6 +266,8 @@ def score_continuations(
     labels = max(k for _, _, k in rows)
     width = total - min(len(ids) - k - 1 for _, ids, k in rows)
     choices = torch.tensor(options, device="cuda", dtype=torch.long)
+    if isinstance(forward, StaticInferenceSession) and total > 24576:
+        return _layerwise(forward, rows, total, choices)
     x = torch.full((1, total), 32, device="cuda", dtype=torch.long)
     pos = torch.empty(labels, device="cuda", dtype=torch.long)
     y = torch.empty((1, labels, 1), device="cuda", dtype=torch.long)
@@ -278,10 +289,7 @@ def score_continuations(
             lp = tail.index_select(1, pos - (total - width))
         else:
             lp = forward(x, pos, width)
-        checks = torch.stack((-lp.gather(-1, y).flatten(), lp.logsumexp(-1).flatten()))
-        if not options:
-            return checks
-        return torch.cat((checks, lp.argmax(-1).float(), lp[0].index_select(-1, choices).T))
+        return _token_stats(lp, y, choices)
 
     feed(rows[0])
     reference = score()
